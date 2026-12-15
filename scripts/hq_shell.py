@@ -1,0 +1,648 @@
+"""PowerShell in Agent HQ: lets the PowerShell panel in the HQ open PowerShell on this PC.
+
+    python scripts\\hq_shell.py
+
+Leave it running (scripts\\autostart.ps1 can start it at login). It dials out to your HQ, so
+nothing on this PC is opened to the internet. When you open the PowerShell panel in the HQ it
+starts PowerShell here in a real console, and closing the panel ends that PowerShell.
+
+Safety:
+- The HQ only opens a shell for someone with your Cloudflare Access login AND the viewer password.
+- This helper connects with SHELL_TOKEN, a key only it and the Worker know
+  (scripts\\new-shell-token.ps1 makes one). The hooks' HQ_TOKEN can't connect as this PC.
+- A shell nobody types in for 30 minutes is closed. At most 3 shells at once.
+- Each shell opened and closed is written to logs\\shell.log (what you type is not).
+- Stop this helper (Ctrl+C, or end pythonw.exe in Task Manager) and the HQ can't open a shell.
+- Run now / Stop in the HQ: this helper lists, starts and ends only this PC's own Task Scheduler
+  tasks named "AgentHQ - ..." (never this helper's own task), with no other command. Each one
+  is written to logs\\shell.log.
+
+Needs HQ_URL and SHELL_TOKEN (setx), and on Windows:  pip install pywinpty
+Set HQ_SHELL to use another shell, for example  setx HQ_SHELL "pwsh.exe -NoLogo".
+"""
+from __future__ import annotations
+
+import base64
+import codecs
+import hashlib
+import json
+import os
+import queue
+import re
+import select
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from codex_hook import setting  # noqa: E402  (HQ_URL / SHELL_TOKEN, also from your saved Windows settings)
+
+LOG = HERE.parent / "logs" / "shell.log"
+IDLE_LIMIT = 30 * 60  # seconds with no typing before a shell is closed
+MAX_SHELLS = 3
+SID = re.compile(r"^[a-z0-9]{6,24}$")
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def log(text: str) -> None:
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S}  {text}"
+    print(line, flush=True)
+    try:
+        LOG.parent.mkdir(exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------
+# A small WebSocket client (RFC 6455), standard library only. One thread does all reading and
+# writing, so the TLS connection is never used from two threads at once.
+# ---------------------------------------------------------------------------------------------
+
+class Closed(Exception):
+    pass
+
+
+class Refused(Exception):
+    def __init__(self, status: int, body: str):
+        super().__init__(f"HTTP {status}")
+        self.status, self.body = status, body
+
+
+def _mask(data: bytes, key: bytes) -> bytes:
+    if not data:
+        return data
+    k = (key * (len(data) // 4 + 1))[: len(data)]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(k, "big")).to_bytes(len(data), "big")
+
+
+class WebSocket:
+    MAX_MESSAGE = 8 * 1024 * 1024
+
+    def __init__(self, url: str, headers: dict, timeout: float = 20):
+        u = urlsplit(url)
+        secure = u.scheme == "wss"
+        sock = socket.create_connection((u.hostname, u.port or (443 if secure else 80)), timeout=timeout)
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        lines = [f"GET {path} HTTP/1.1", f"Host: {u.netloc}", "Upgrade: websocket", "Connection: Upgrade",
+                 f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", "User-Agent: agent-hq-shell/1.0"]
+        lines += [f"{k}: {v}" for k, v in headers.items()]
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise Closed("the HQ closed the connection while connecting")
+            data += chunk
+            if len(data) > 65536:
+                sock.close()
+                raise Closed("the HQ sent an odd reply")
+        head, self.buf = data.split(b"\r\n\r\n", 1)
+        first, *rest = head.decode("latin-1").split("\r\n")
+        status = int(first.split()[1])
+        if status != 101:
+            body = self.buf
+            try:
+                sock.settimeout(3)
+                body += sock.recv(4096)
+            except OSError:
+                pass
+            sock.close()
+            raise Refused(status, body.decode("utf-8", "replace").strip()[:300])
+        got = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in rest)}
+        if got.get("sec-websocket-accept") != base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode():
+            sock.close()
+            raise Closed("the HQ's reply didn't check out")
+        sock.settimeout(15)
+        self.sock = sock
+        self.outbox: queue.SimpleQueue = queue.SimpleQueue()
+        self.wake_r, self.wake_w = socket.socketpair()
+        self.wake_r.setblocking(False)
+        self.parts: list[bytes] = []
+        self.closed = False
+
+    # any thread
+    def send_text(self, text: str) -> None:
+        if self.closed:
+            return
+        self.outbox.put(self._frame_bytes(0x1, text.encode("utf-8")))
+        try:
+            self.wake_w.send(b"x")
+        except OSError:
+            pass
+
+    def backlog(self) -> int:
+        return self.outbox.qsize()
+
+    @staticmethod
+    def _frame_bytes(opcode: int, payload: bytes) -> bytes:
+        head = bytearray([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            head.append(0x80 | n)
+        elif n < 65536:
+            head.append(0x80 | 126)
+            head += struct.pack("!H", n)
+        else:
+            head.append(0x80 | 127)
+            head += struct.pack("!Q", n)
+        key = os.urandom(4)
+        return bytes(head) + key + _mask(payload, key)
+
+    def _flush(self) -> None:
+        while True:
+            try:
+                data = self.outbox.get_nowait()
+            except queue.Empty:
+                return
+            self.sock.sendall(data)
+
+    def _next_frame(self):
+        """(fin, opcode, payload) from the buffer, or None if a whole frame hasn't arrived yet."""
+        b = self.buf
+        if len(b) < 2:
+            return None
+        n, i = b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, i = struct.unpack("!H", b[2:4])[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, i = struct.unpack("!Q", b[2:10])[0], 10
+        if n > self.MAX_MESSAGE:
+            raise Closed("the HQ sent a message that was too big")
+        masked = b[1] & 0x80
+        start = i + (4 if masked else 0)
+        if len(b) < start + n:
+            return None
+        payload = b[start:start + n]
+        if masked:
+            payload = _mask(payload, b[i:start])
+        self.buf = b[start + n:]
+        return b[0] & 0x80, b[0] & 0x0F, payload
+
+    # the I/O thread
+    def run(self, on_message, ping_every: float = 25, dead_after: float = 75) -> None:
+        last_in = last_ping = time.time()
+        while True:
+            self._flush()
+            frame = self._next_frame()
+            if frame:
+                last_in = time.time()
+                fin, op, payload = frame
+                if op == 0x8:
+                    raise Closed("the HQ closed the connection")
+                if op == 0x9:
+                    self.sock.sendall(self._frame_bytes(0xA, payload))
+                    continue
+                if op in (0x1, 0x2):
+                    self.parts = [payload]
+                elif op == 0x0:
+                    self.parts.append(payload)
+                else:
+                    continue
+                if fin:
+                    message, self.parts = b"".join(self.parts), []
+                    on_message(message.decode("utf-8", "replace"))
+                continue
+            pending = isinstance(self.sock, ssl.SSLSocket) and self.sock.pending()
+            if not pending:
+                ready, _, _ = select.select([self.sock, self.wake_r], [], [], 5)
+                if self.wake_r in ready:
+                    try:
+                        while self.wake_r.recv(4096):
+                            pass
+                    except OSError:
+                        pass
+                if self.sock not in ready:
+                    now = time.time()
+                    if now - last_in > dead_after:
+                        raise Closed("no reply from the HQ")
+                    if now - last_ping > ping_every:
+                        self.sock.sendall(self._frame_bytes(0x9, b"hq"))
+                        last_ping = now
+                    continue
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise Closed("the HQ closed the connection")
+            self.buf += chunk
+
+    def close(self, code: int = 1000) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.sock.sendall(self._frame_bytes(0x8, struct.pack("!H", code)))
+        except OSError:
+            pass
+        for s in (self.sock, self.wake_r, self.wake_w):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------------------------
+# PowerShell in a real console: ConPTY through pywinpty on Windows (a plain pty elsewhere, for tests)
+# ---------------------------------------------------------------------------------------------
+
+def shell_command() -> str:
+    if os.environ.get("HQ_SHELL"):
+        return os.environ["HQ_SHELL"]
+    if os.name == "nt":
+        return "pwsh.exe -NoLogo" if shutil.which("pwsh") else "powershell.exe -NoLogo"
+    return os.environ.get("SHELL") or "/bin/bash"
+
+
+def child_env() -> dict:
+    env = dict(os.environ)
+    env.pop("SHELL_TOKEN", None)  # the shell doesn't need this helper's key
+    env["AGENT_HQ_SHELL"] = "1"
+    return env
+
+
+class WinConsole:
+    def __init__(self, command: str, cwd: Path, rows: int, cols: int):
+        try:
+            from winpty import PtyProcess
+        except ImportError:
+            raise RuntimeError("pywinpty isn't installed on this PC. Run:  pip install pywinpty") from None
+        self.p = PtyProcess.spawn(command, cwd=str(cwd), env=child_env(), dimensions=(rows, cols))
+
+    def read(self, n: int) -> str:
+        data = self.p.read(n)
+        if not data:
+            if not self.p.isalive():
+                raise EOFError
+            time.sleep(0.01)
+        return data
+
+    def write(self, text: str) -> None:
+        self.p.write(text)
+
+    def resize(self, rows: int, cols: int) -> None:
+        self.p.setwinsize(rows, cols)
+
+    def kill(self) -> None:
+        try:
+            self.p.terminate(force=True)
+        except Exception:
+            pass
+
+    def exit_code(self):
+        return getattr(self.p, "exitstatus", None)
+
+
+class PosixConsole:
+    def __init__(self, command: str, cwd: Path, rows: int, cols: int):
+        import pty
+        self.master, slave = pty.openpty()
+        self.resize(rows, cols)
+        self.proc = subprocess.Popen(command.split(), cwd=str(cwd), stdin=slave, stdout=slave, stderr=slave,
+                                     env=child_env(), start_new_session=True, close_fds=True)
+        os.close(slave)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def read(self, n: int) -> str:
+        try:
+            data = os.read(self.master, n)
+        except OSError:
+            data = b""
+        if not data:
+            raise EOFError
+        return self.decoder.decode(data)
+
+    def write(self, text: str) -> None:
+        os.write(self.master, text.encode("utf-8"))
+
+    def resize(self, rows: int, cols: int) -> None:
+        import fcntl
+        import termios
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def kill(self) -> None:
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+    def exit_code(self):
+        return self.proc.poll()
+
+
+def open_console(cwd: Path, rows: int, cols: int):
+    cls = WinConsole if os.name == "nt" else PosixConsole
+    return cls(shell_command(), cwd, rows, cols)
+
+
+# ---------------------------------------------------------------------------------------------
+# The helper: keeps a connection to the HQ and runs the shells it asks for
+# ---------------------------------------------------------------------------------------------
+
+class Shell:
+    def __init__(self, helper: "Helper", sid: str, cwd: Path, rows: int, cols: int):
+        self.helper, self.sid = helper, sid
+        self.last_typed = time.time()
+        self.console = open_console(cwd, rows, cols)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        try:
+            while True:
+                data = self.console.read(8192)
+                if data:
+                    self.helper.send({"sid": self.sid, "t": "out", "d": data})
+                    while self.helper.backlog() > 500:  # let the network catch up with a flood of output
+                        time.sleep(0.05)
+        except EOFError:
+            pass
+        except Exception as exc:  # keep the helper alive whatever one shell does
+            log(f"shell {self.sid}: {exc}")
+        self.helper.ended(self)
+
+
+# ---------------------------------------------------------------------------------------------
+# Run now / Stop: this PC's "AgentHQ - ..." scheduled tasks, and nothing else
+# ---------------------------------------------------------------------------------------------
+
+TASK_PREFIX = "AgentHQ - "
+NOT_FROM_HQ = {"AgentHQ - PowerShell helper"}  # stopping it would cut the HQ off this PC
+TASK_NAME = re.compile(r"^AgentHQ - [\w .&()'-]{1,80}$")
+LIST_TASKS = (
+    "Get-ScheduledTask -TaskName 'AgentHQ - *' -ErrorAction SilentlyContinue | ForEach-Object { "
+    "$i = $_ | Get-ScheduledTaskInfo; [pscustomobject]@{ "
+    "name = $_.TaskName; state = [string]$_.State; "
+    "last = $(if ($i.LastRunTime -and $i.LastRunTime.Year -gt 2000) { $i.LastRunTime.ToString('o') } else { '' }); "
+    "result = $i.LastTaskResult; "
+    "next = $(if ($i.NextRunTime) { $i.NextRunTime.ToString('o') } else { '' }) } } | ConvertTo-Json -Compress"
+)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run(args: list, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW)
+
+
+class Tasks:
+    """List, run and stop this PC's AgentHQ scheduled tasks. `run` is swappable for tests."""
+
+    def __init__(self, run=_run, bots_dir: Path = HERE.parent / "bots", logs_dir: Path = HERE.parent / "logs"):
+        self.run = run
+        self.bots_dir = bots_dir
+        self.logs_dir = logs_dir
+
+    def list(self) -> list:
+        if os.name != "nt" and self.run is _run:
+            return []  # Task Scheduler is Windows-only
+        out = self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", LIST_TASKS])
+        try:
+            data = json.loads(out.stdout or "[]")
+        except ValueError:
+            data = []
+        if isinstance(data, dict):
+            data = [data]
+        tasks = []
+        for t in data if isinstance(data, list) else []:
+            name = str(t.get("name") or "")
+            if not TASK_NAME.match(name):
+                continue
+            tasks.append({
+                "name": name,
+                "bot": name[len(TASK_PREFIX):],
+                "state": str(t.get("state") or ""),          # Ready, Running, Disabled, Queued
+                "last": str(t.get("last") or ""),
+                "result": t.get("result"),                     # 0 is success
+                "next": str(t.get("next") or ""),
+                "control": name not in NOT_FROM_HQ,
+            })
+        return sorted(tasks, key=lambda t: t["name"])
+
+    def _bot_key(self, bot_name: str):
+        """bots\\<key>.json whose "name" is this bot, so a Run now isn't skipped as already done."""
+        for f in sorted(self.bots_dir.glob("*.json")):
+            try:
+                if json.loads(f.read_text(encoding="utf-8")).get("name") == bot_name:
+                    return f.stem
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def act(self, action: str, name: str) -> dict:
+        if action == "list":
+            return {"ok": True, "tasks": self.list()}
+        if action not in ("run", "stop") or not TASK_NAME.match(name):
+            return {"ok": False, "error": "Unknown request."}
+        if name in NOT_FROM_HQ:
+            return {"ok": False, "error": "The HQ can't stop or restart its own connection to this PC."}
+        known = {t["name"]: t for t in self.list()}
+        if name not in known:
+            return {"ok": False, "error": f"There's no scheduled task called {name!r} on this PC."}
+        note = ""
+        if action == "run":
+            key = self._bot_key(name[len(TASK_PREFIX):])
+            if key:
+                # bot.py skips a scheduled start if it already ran for today's time; Run now means now
+                try:
+                    self.logs_dir.mkdir(exist_ok=True)
+                    (self.logs_dir / f"bot-{key}.lastrun").write_text("0", encoding="utf-8")
+                except OSError:
+                    pass
+            if known[name]["state"] == "Running":
+                return {"ok": False, "error": f"{name[len(TASK_PREFIX):]} is already running."}
+            out = self.run(["schtasks", "/Run", "/TN", name])
+            note = "Started."
+        else:
+            out = self.run(["schtasks", "/End", "/TN", name])
+            note = "Stopped. It starts again at its next scheduled time (or Run now)."
+        if out.returncode != 0:
+            return {"ok": False, "error": (out.stderr or out.stdout or "Task Scheduler refused.").strip()[:300]}
+        return {"ok": True, "note": note, "tasks": self.list()}
+
+
+class Helper:
+    def __init__(self, hq_url: str, token: str):
+        base = hq_url.rstrip("/")
+        self.url = ("wss://" + base[8:] if base.startswith("https://") else "ws://" + base.split("://", 1)[-1]) + "/api/checkin?shell=pc"
+        self.token = token
+        self.link: WebSocket | None = None
+        self.shells: dict[str, Shell] = {}
+        self.lock = threading.Lock()
+        self.tasks = Tasks()
+        threading.Thread(target=self._reaper, daemon=True).start()
+
+    def send(self, msg: dict) -> None:
+        link = self.link
+        if link:
+            link.send_text(json.dumps(msg))
+
+    def backlog(self) -> int:
+        link = self.link
+        return link.backlog() if link else 0
+
+    def handle(self, text: str) -> None:
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(msg, dict) and msg.get("t") == "task":
+            # PowerShell calls take a second or two: answer from a worker thread
+            threading.Thread(target=self.task, args=(msg,), daemon=True).start()
+            return
+        if not isinstance(msg, dict) or not SID.match(str(msg.get("sid", ""))):
+            return
+        sid, kind = msg["sid"], msg.get("t")
+        with self.lock:
+            shell = self.shells.get(sid)
+        if kind == "open" and not shell:
+            self.open(sid, msg)
+        elif kind == "in" and shell:
+            shell.last_typed = time.time()
+            try:
+                shell.console.write(str(msg.get("d", "")))
+            except OSError:
+                pass
+        elif kind == "resize" and shell:
+            try:
+                shell.console.resize(int(msg.get("rows", 30)), int(msg.get("cols", 100)))
+            except (OSError, ValueError):
+                pass
+        elif kind == "close" and shell:
+            self.close(sid, "closed in the HQ")
+
+    def task(self, msg: dict) -> None:
+        action, name = str(msg.get("action", "")), str(msg.get("name", ""))
+        try:
+            answer = self.tasks.act(action, name)
+        except Exception as exc:  # Task Scheduler not available, timeout, ...
+            answer = {"ok": False, "error": f"Couldn't reach Task Scheduler: {exc}"}
+        if action in ("run", "stop"):
+            log(f"{action} {name} for {msg.get('email') or 'the HQ'}: {answer.get('note') or answer.get('error')}")
+        self.send({"t": "task", "id": str(msg.get("id", ""))[:32], **answer})
+
+    def open(self, sid: str, msg: dict) -> None:
+        with self.lock:
+            busy = len(self.shells) >= MAX_SHELLS
+        if busy:
+            self.send({"sid": sid, "t": "exit", "reason": f"{MAX_SHELLS} PowerShell windows are already open. Close one first."})
+            return
+        want = msg.get("cwd")
+        folder = Path(want) if isinstance(want, str) and want and Path(want).is_dir() else Path.home()
+        try:
+            rows, cols = max(5, min(200, int(msg.get("rows", 30)))), max(20, min(500, int(msg.get("cols", 100))))
+            shell = Shell(self, sid, folder, rows, cols)
+        except Exception as exc:
+            self.send({"sid": sid, "t": "exit", "reason": f"Couldn't start PowerShell: {exc}"})
+            log(f"couldn't start a shell for {msg.get('email') or 'the HQ'}: {exc}")
+            return
+        with self.lock:
+            self.shells[sid] = shell
+        log(f"opened shell {sid} in {folder} for {msg.get('email') or 'the HQ'}")
+
+    def close(self, sid: str, why: str) -> None:
+        with self.lock:
+            shell = self.shells.pop(sid, None)
+        if shell:
+            shell.console.kill()
+            log(f"closed shell {sid}: {why}")
+
+    def ended(self, shell: Shell) -> None:
+        with self.lock:
+            mine = self.shells.get(shell.sid) is shell
+            if mine:
+                del self.shells[shell.sid]
+        if mine:
+            log(f"shell {shell.sid} exited")
+        self.send({"sid": shell.sid, "t": "exit", "code": shell.console.exit_code()})
+
+    def _reaper(self) -> None:
+        while True:
+            time.sleep(30)
+            now = time.time()
+            with self.lock:
+                idle = [s for s in self.shells.values() if now - s.last_typed > IDLE_LIMIT]
+            for s in idle:
+                self.send({"sid": s.sid, "t": "exit", "reason": "Closed after 30 minutes with no typing."})
+                self.close(s.sid, "30 minutes with no typing")
+
+    def run(self) -> None:
+        wait = 2
+        while True:
+            try:
+                link = WebSocket(self.url, {"Authorization": f"Bearer {self.token}"})
+            except Refused as exc:
+                log(f"the HQ refused this PC: {explain(exc)}")
+                time.sleep(60)
+                continue
+            except (OSError, Closed, ValueError) as exc:
+                log(f"can't reach the HQ ({exc}); trying again in {wait} s")
+                time.sleep(wait)
+                wait = min(wait * 2, 60)
+                continue
+            wait = 2
+            self.link = link
+            with self.lock:
+                still_open = list(self.shells)
+            self.send({"t": "hello", "sids": still_open})
+            log("connected: you can open PowerShell from the HQ")
+            try:
+                link.run(self.handle)
+            except (OSError, Closed) as exc:
+                log(f"lost the HQ connection ({exc}); reconnecting")
+            finally:
+                self.link = None
+                link.close()
+            time.sleep(1)
+
+
+def explain(exc: Refused) -> str:
+    if exc.status == 401:
+        return "SHELL_TOKEN doesn't match the Worker's. Run scripts\\new-shell-token.ps1, then restart this helper in a new terminal."
+    if exc.status == 503:
+        return "the Worker has no SHELL_TOKEN yet. Run scripts\\new-shell-token.ps1."
+    if exc.status == 404:
+        return 'PowerShell is off in the Worker, or the new version isn\'t deployed. Check "SHELL": "on" in wrangler.jsonc and run npx wrangler deploy.'
+    if exc.status in (301, 302, 303, 307, 308) or "cloudflareaccess" in exc.body:
+        return "Cloudflare Access asked for a login. The Access bypass for /api/checkin must stay in place."
+    return f"HTTP {exc.status}: {exc.body[:200]}"
+
+
+def main() -> int:
+    url, token = setting("HQ_URL"), setting("SHELL_TOKEN")
+    if not url:
+        print("HQ_URL isn't set. Run:  setx HQ_URL https://agent-hq.<your-subdomain>.workers.dev  and open a new terminal.")
+        return 1
+    if not token:
+        print("SHELL_TOKEN isn't set. Run scripts\\new-shell-token.ps1 first, then open a new terminal.")
+        return 1
+    if os.name == "nt":
+        try:
+            import winpty  # noqa: F401
+        except ImportError:
+            print("pywinpty isn't installed. Run:  pip install pywinpty")
+            return 1
+    log(f"PowerShell helper started ({shell_command()}). Press Ctrl+C to stop.")
+    try:
+        Helper(url, token).run()
+    except KeyboardInterrupt:
+        log("PowerShell helper stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

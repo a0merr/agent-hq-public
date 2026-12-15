@@ -1,0 +1,30 @@
+{
+  "name": "Job Hunter",
+  "room": "Career",
+  "folder": "~/Documents/ai-job-search",
+  "save_to": "job_scraper/reports",
+  "timeout_minutes": 45,
+  "working_message": "Searching for new Summer 2027 internships",
+  "allow": [
+    "Read",
+    "Write(job_scraper/**)",
+    "Edit(job_scraper/**)",
+    "Glob",
+    "Grep",
+    "WebFetch",
+    "WebSearch",
+    "Agent",
+    "Skill(job-scraper)",
+    "Skill(scrape)",
+    "Skill(job-application-assistant)",
+    "Bash(bun --version)",
+    "Bash(bun run .agents/skills/linkedin-search/cli/src/cli.ts:*)",
+    "Bash(bun run .agents/skills/freehire-search/cli/src/cli.ts:*)",
+    "Bash(bun run .agents/skills/simplify-search/cli/src/cli.ts:*)",
+    "Bash(python tools/job_key.py:*)",
+    "Bash(python tools/fetch_page.py:*)",
+    "Bash(python tools/robots_check.py:*)",
+    "Bash(python tools/posting_guard.py:*)"
+  ],
+  "prompt": "/scrape\n\nThis run is unattended: nobody is there to answer questions, so never ask any. Use the defaults (the top 3 priority categories, postings from the last 14 days). Don't change any settings, portal `enabled` toggles, or files outside job_scraper/; just report portal problems. Don't apply anywhere, fill in forms, or contact anyone.\n\nPresent the Step 5 results as usual. Then finish with exactly one last line, in one of these forms:\nHQ-REPORT: review | <N> new matches; best: <Company - Role>, <Company - Role>, <Company - Role>\n(when there is at least one new High or Medium fit match)\nHQ-REPORT: done | No new matches worth a look (<N> new postings checked)\nHQ-REPORT: error | <what went wrong>\n(only when the search couldn't run at all)"
+}

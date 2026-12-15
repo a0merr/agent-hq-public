@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars for `npm run dev` (local only, never committed).
+# Use long random values. Generate one with:  python -c "import secrets; print(secrets.token_urlsafe(32))"
+HQ_TOKEN=change-me-agent-token
+VIEW_PASSWORD=change-me-viewer-password

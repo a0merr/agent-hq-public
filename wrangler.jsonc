@@ -1,0 +1,50 @@
+{
+	// Agent HQ — Cloudflare Worker config
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "agent-hq",
+	"main": "src/index.js",
+	"compatibility_date": "2025-10-01",
+	// The 3D office page. Files here are served before the Worker runs.
+	"assets": {
+		"directory": "./public"
+	},
+	// Small SQLite database for agent status. With no database_id here, `wrangler deploy`
+	// creates the database for you on the first deploy. Tables are created automatically.
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "agent-hq"
+		}
+	],
+	// Not secret. Secrets (HQ_TOKEN, VIEW_PASSWORD) are set with `npx wrangler secret put`.
+	"vars": {
+		"HQ_TITLE": "Agent HQ",
+		"WORKING_STALE_MIN": "15",
+		"ANSWERED_IDLE_MIN": "30",
+		"STICKY_HOURS": "12",
+		"STORE_PROMPTS": "false",
+		// "false" stops storing terminal lines (what each agent says and runs)
+		"TERMINAL": "true",
+		// PowerShell in the HQ (scripts/hq_shell.py on your PC). "off" turns it off completely.
+		"SHELL": "on",
+		// your Cloudflare Access team (the part before .cloudflareaccess.com); a shell needs that login
+		"ACCESS_TEAM": "",
+		// optional: only these Access emails may open PowerShell (comma-separated). Empty = anyone your Access policy lets in.
+		"SHELL_EMAILS": "",
+		// the morning summary on your phone: the hour it goes out (1-23, your time) or "off"
+		"SUMMARY_HOUR": "8",
+		"HQ_TZ": "America/New_York",
+		// this HQ's address (phone alerts sent by the cron say they come from here)
+		"HQ_URL": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev"
+	},
+	// every hour at :30; the Worker only sends the summary in the SUMMARY_HOUR hour, so 8:30 AM
+	"triggers": { "crons": ["30 * * * *"] },
+	// the PowerShell relay between this page and your PC (src/shell.js)
+	"durable_objects": {
+		"bindings": [{ "name": "SHELL_RELAY", "class_name": "ShellRelay" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShellRelay"] }],
+	"observability": {
+		"enabled": true
+	}
+}

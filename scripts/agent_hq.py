@@ -1,0 +1,107 @@
+"""Report a bot's status to Agent HQ. Standard library only; copy this file next to any bot.
+
+Does nothing unless HQ_URL and HQ_TOKEN are set in the environment, and never raises,
+so it can't break the bot it's in.
+
+    from agent_hq import checkin, log_lines, post_report
+    checkin("Kalshi scanner", "working", group="Trading", message="Scanning markets")
+    log_lines("Kalshi scanner", ["Fetched 42 markets", {"k": "tool", "t": "GET kalshi.com/markets"}])
+    post_report("Kalshi scanner", "Daily pick", open("report.md").read())
+
+Upload a report you already have (it shows under the bot's Report button in the office):
+    python scripts/agent_hq.py report "Job Hunter" job_scraper/reports/2026-12-14-1747.md
+
+Statuses: working, needs_approval, answered, error, idle.
+log_lines adds lines to the bot's terminal in the office (kinds: note, say, tool, ok, fail, ask, stop, error).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+STATUSES = ("working", "needs_approval", "answered", "error", "idle")
+_warned = False
+
+
+def _post(path: str, body: dict, timeout: float) -> bool:
+    global _warned
+    url = os.environ.get("HQ_URL", "").rstrip("/")
+    token = os.environ.get("HQ_TOKEN", "")
+    if not url or not token:
+        if not _warned:
+            print("agent-hq: HQ_URL or HQ_TOKEN not set, so this bot isn't reporting to Agent HQ", file=sys.stderr)
+            _warned = True
+        return False
+    req = urllib.request.Request(
+        url + path,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "agent-hq-checkin/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return 200 <= res.status < 300
+    except Exception as exc:  # never let reporting break the bot
+        print(f"agent-hq: {path} failed: {exc}", file=sys.stderr)
+        return False
+
+
+def log_lines(name: str, lines: list, *, timeout: float = 5) -> bool:
+    """Add lines to the bot's terminal. Each line is a string or {"k": kind, "t": text}. Max 50 per call."""
+    if "PYTEST_CURRENT_TEST" in os.environ or not lines:
+        return False
+    # through /api/checkin: the one path Cloudflare Access lets bots reach
+    return _post("/api/checkin?type=log", {"name": name, "lines": list(lines)[:50]}, timeout)
+
+
+def post_report(name: str, title: str, body: str, *, timeout: float = 15) -> bool:
+    """Upload a run's full report (Markdown) so it opens from the bot's Report button. The office keeps the last 10."""
+    if "PYTEST_CURRENT_TEST" in os.environ or not str(body).strip():
+        return False
+    return _post("/api/checkin?type=report", {"name": name, "title": str(title)[:140], "body": str(body)[:200_000]}, timeout)
+
+
+def checkin(name: str, status: str, *, group: str = "General", system: str = "Python",
+            message: str = "", detail: str = "", timeout: float = 5, log: bool = True,
+            next_run: float | None = None, schedule: str = "") -> bool:
+    """Send one status update. Returns True if Agent HQ accepted it.
+    It also shows as a line in the bot's terminal, unless log=False (use that for heartbeats).
+    Scheduled bots can add next_run (Unix seconds) and schedule ("Weekdays at 8:12 AM"); the office
+    shows them on the bot's card and flags the bot in Check-up if that run doesn't happen."""
+    if "PYTEST_CURRENT_TEST" in os.environ:  # stay quiet during test runs
+        return False
+    if status not in STATUSES:
+        return False
+    body = {"name": name, "group": group, "system": system, "status": status, "message": str(message)[:140]}
+    if detail:
+        body["detail"] = str(detail)[:500]
+    if not log:
+        body["log"] = False
+    if next_run:
+        body["next_run"] = int(next_run * 1000)
+    if schedule:
+        body["schedule"] = str(schedule)[:60]
+    return _post("/api/checkin", body, timeout)
+
+
+def _cli(argv: list) -> int:
+    if len(argv) == 3 and argv[0] == "report":
+        path = Path(argv[2])
+        if not path.is_file():
+            print(f"No such file: {path}", file=sys.stderr)
+            return 1
+        text = path.read_text(encoding="utf-8", errors="replace")
+        first = text.lstrip().splitlines()[0] if text.strip() else ""
+        title = first[2:].strip() if first.startswith("# ") else path.stem  # the report's own heading, if it has one
+        ok = post_report(argv[1], title, text)
+        print("Uploaded. Click the bot in the office, then Read report." if ok else "Upload failed (see the message above).")
+        return 0 if ok else 1
+    print('Usage: python agent_hq.py report "<bot name>" <report.md>', file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv[1:]))

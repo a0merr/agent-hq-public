@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en" data-theme="night">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Agent HQ</title>
+  <!-- add to home screen; the manifest is fetched with your login cookie so it works behind Cloudflare Access -->
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <meta name="theme-color" content="#0e1628">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Agent HQ">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+  <link rel="stylesheet" href="./style.css">
+  <!-- three.js comes from a pinned CDN version. If you edit this map, update its hash in public/_headers. -->
+  <script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/" } }</script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><h1 id="title">Agent HQ</h1></div>
+    <ul class="chips" id="chips" aria-label="Agents by status"></ul>
+    <div class="bar-right">
+      <p class="conn" id="conn" role="status" aria-live="polite">Connecting</p>
+      <div class="seg" role="group" aria-label="Lighting">
+        <button type="button" data-theme-btn="night" aria-pressed="true">Night</button>
+        <button type="button" data-theme-btn="day" aria-pressed="false">Day</button>
+        <button type="button" data-theme-btn="office" aria-pressed="false">Office</button>
+      </div>
+      <button type="button" class="btn" id="shell-btn" title="PowerShell on your PC"><span class="long">PowerShell</span><span class="short">Shell</span></button>
+      <button type="button" class="btn" id="list-btn" aria-pressed="false">List view</button>
+      <button type="button" class="btn" id="demo-btn" aria-pressed="false">Simulate work</button>
+      <button type="button" class="btn" id="logout-btn">Log out</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="scene" id="scene" aria-label="3D office. Each robot is an agent; its lights show the agent's status. Idle agents rest in the break room. Click a robot to see what it is doing. The panel beside it has the same information.">
+      <ul class="legend" id="legend" aria-hidden="true"></ul>
+      <button type="button" class="home-btn" id="home-btn" hidden title="Back to the whole office (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v9.5h13V10"/><path d="M10 19.5v-5h4v5"/></svg>
+        Home
+      </button>
+      <div class="empty" id="empty" hidden>
+        <h2>The office is empty</h2>
+        <p>Agents get a desk after their first check-in. Add the Claude Code hooks or run <code>scripts/checkin.py</code>, then wait for the next refresh.</p>
+        <button type="button" class="btn btn-solid" data-demo-on>Simulate work</button>
+      </div>
+    </section>
+    <section class="listview" id="listview" hidden aria-label="All agents"></section>
+
+    <aside class="panel">
+      <section class="card" id="card" hidden aria-label="Selected agent" aria-live="polite"></section>
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tab-team" aria-selected="true" aria-controls="team">Team</button>
+        <button type="button" role="tab" id="tab-usage" aria-selected="false" aria-controls="usage">Usage</button>
+        <button type="button" role="tab" id="tab-activity" aria-selected="false" aria-controls="activity">Activity</button>
+        <button type="button" role="tab" id="tab-checkup" aria-selected="false" aria-controls="checkup">Check-up</button>
+      </div>
+      <div class="filters" id="filters" role="group" aria-label="Filter by system"></div>
+      <div class="tabpanel" id="team" role="tabpanel" aria-labelledby="tab-team"></div>
+      <div class="tabpanel" id="usage" role="tabpanel" aria-labelledby="tab-usage" hidden></div>
+      <div class="tabpanel" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
+      <div class="tabpanel" id="checkup" role="tabpanel" aria-labelledby="tab-checkup" hidden>
+        <section class="push-box summary-box" aria-labelledby="summary-title">
+          <h3 id="summary-title">Morning summary</h3>
+          <p>What needs you, missed runs, what ran since yesterday evening and new reports. With phone alerts on, it comes to your phone at 8:30 AM.</p>
+          <div class="actions"><button type="button" class="btn btn-solid" id="summary-btn">Read today's summary</button></div>
+        </section>
+        <div id="push-slot"></div>
+        <div id="checkup-list"></div>
+      </div>
+    </aside>
+
+    <!-- live terminal for one agent: opened from its card -->
+    <section class="term" id="term" hidden aria-labelledby="term-title">
+      <header class="term-bar">
+        <h2 id="term-title">Terminal</h2>
+        <p class="term-state" id="term-state"></p>
+        <a class="term-btn term-live" id="term-live" href="https://claude.ai/code" target="_blank" rel="noopener noreferrer" hidden title="Type to it, approve and stop it on claude.ai/code">Open live session &#8599;</a>
+        <button type="button" class="term-btn" id="term-ps" title="Open PowerShell on your PC in this agent's folder">PowerShell here</button>
+        <button type="button" class="term-btn" id="term-size" aria-pressed="false">Taller</button>
+        <button type="button" class="term-x" id="term-close" aria-label="Close terminal">&times;</button>
+      </header>
+      <div class="term-body" id="term-body" role="log" aria-live="off" aria-label="Terminal output" tabindex="0"></div>
+      <button type="button" class="term-latest" id="term-latest" hidden>Jump to latest</button>
+      <p class="term-foot" id="term-foot" hidden></p>
+    </section>
+
+    <!-- PowerShell on your PC (scripts/hq_shell.py), through the relay in src/shell.js -->
+    <section class="term shell" id="shell" hidden aria-labelledby="shell-title">
+      <header class="term-bar">
+        <h2 id="shell-title"><span class="dot" id="shell-dot"></span>PowerShell on your PC</h2>
+        <p class="term-state" id="shell-state"></p>
+        <button type="button" class="term-btn" id="shell-new" hidden>New PowerShell</button>
+        <button type="button" class="term-btn" id="shell-size" aria-pressed="false">Taller</button>
+        <button type="button" class="term-x" id="shell-close" aria-label="Close PowerShell">&times;</button>
+      </header>
+      <div class="shell-screen" id="shell-screen"></div>
+      <p class="term-foot" id="shell-foot" hidden></p>
+    </section>
+  </main>
+
+  <!-- a bot's full report (from bot.py or scripts/agent_hq.py report) -->
+  <dialog class="report" id="report" aria-labelledby="report-title">
+    <div class="report-wrap">
+      <header class="report-bar">
+        <div class="report-head">
+          <h2 id="report-title">Report</h2>
+          <p class="report-meta" id="report-meta"></p>
+        </div>
+        <label class="report-pick" id="report-pick-label" hidden>
+          <span>Run</span>
+          <select id="report-pick"></select>
+        </label>
+        <button type="button" class="x" id="report-close" aria-label="Close report">&times;</button>
+      </header>
+      <article class="report-body md" id="report-body" tabindex="0" autofocus aria-label="Report text"></article>
+    </div>
+  </dialog>
+
+  <div class="login" id="login" hidden>
+    <form class="login-card" id="login-form">
+      <h2 id="login-title">Agent HQ</h2>
+      <p>Enter the viewer password to open the office.</p>
+      <label for="password">Viewer password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p class="login-error" id="login-error" role="alert"></p>
+      <button type="submit" class="btn btn-solid">Open office</button>
+      <button type="button" class="link" data-demo-on>Look around with simulated work</button>
+    </form>
+  </div>
+</body>
+</html>

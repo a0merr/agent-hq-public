@@ -1,0 +1,16 @@
+{
+  "name": "agent-hq",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "3D office dashboard for your AI agents, on Cloudflare Workers + D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "logs": "wrangler tail",
+    "test": "node --no-warnings test/smoke.mjs && node --no-warnings test/shell.mjs && node --no-warnings test/push.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}
