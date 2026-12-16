@@ -36,6 +36,8 @@
 		"HQ_TZ": "America/New_York",
 		// the day the summary adds the 14-day bot review
 		"REVIEW_DAY": "Friday",
+		// a session desk quiet this many hours (VS Code or the PC closed without a SessionEnd) leaves the office; "off" keeps it
+		"SESSION_GONE_HOURS": "3",
 		// this HQ's address (phone alerts sent by the cron say they come from here)
 		"HQ_URL": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev"
 	},

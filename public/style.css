@@ -183,6 +183,9 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
   white-space: nowrap;
 }
 
+/* which app a session runs in (VS Code, Terminal...) next to its system badge */
+.badge.app-badge { margin-left: 4px; background: transparent; color: var(--ink-soft); box-shadow: inset 0 0 0 1px var(--line); font-weight: 500; }
+
 .legend {
   position: absolute;
   left: 14px;

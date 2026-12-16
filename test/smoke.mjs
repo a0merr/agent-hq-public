@@ -450,7 +450,7 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   await rcHook("Stop", "");
   assert.equal(await rcNow(), "session_01ABCdefGHI", "kept between events");
   await rcHook("SessionEnd", "");
-  assert.equal(await rcNow(), undefined);
+  assert.ok(!(await (await go("/api/status", { headers: auth })).json()).agents.some((x) => x.id === "cc-pick-engine"), "a closed session leaves the office");
   assert.equal((await import("../src/index.js")).remoteId("bad id; rm -rf"), "");
 
   // TERMINAL=false stores nothing

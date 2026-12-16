@@ -20,6 +20,7 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - Phone alerts and a morning summary over Web Push, encrypted (RFC 8291) and signed (VAPID) with WebCrypto, no library.
 - Runs, tokens and cost per agent from Claude Code's OpenTelemetry metrics, and a 14-day review that flags bots nobody uses.
 - An Applications desk that reads a job-application tracker and alerts the day before a deadline.
+- Desks follow your sessions: each shows the app it runs in (VS Code, a terminal) and leaves the office when the session closes.
 - `npm test` runs the real Worker against in-memory SQLite, fake WebSockets and a simulated phone.
 
 ## Set up (about 15 minutes)
@@ -312,6 +313,21 @@ each bot is **Active** (ran on 5+ of the last 14 days), **Light use** (1-4 days,
 runs), **Quiet** (no check-in for 14 days) or **New** (first seen this week). Quiet bots are worth
 removing or fixing. Change the day with `REVIEW_DAY` in `wrangler.jsonc` (default `Friday`).
 
+## Sessions that close, and VS Code
+
+A Claude Code, Codex or Gemini CLI session's desk (and its subagents' desks, and their terminal lines)
+leaves the office when the session ends: you quit it, or close the VS Code window or panel it runs in.
+`/clear` and resume keep the desk, since a new session starts at once in the same folder, and so does
+a second session still open in that folder. The Activity tab keeps the history. If a session vanishes
+without saying so (VS Code was killed, the PC shut down), its desk is hidden after `SESSION_GONE_HOURS`
+quiet hours (default 3, or `"off"`) and swept by the hourly cron. Bots that report with plain check-ins
+are never swept.
+
+The hooks also send which app a session runs in (from `CLAUDE_CODE_ENTRYPOINT`, `TERM_PROGRAM` and
+`VSCODE_PID`), shown on its card as **App** and next to its name: VS Code, VS Code terminal, Terminal,
+Desktop app, Cursor and so on. After updating, run `python scripts\install_claude_hooks.py` again and
+restart Claude Code (and VS Code) so they load the new hook headers.
+
 ## Application deadlines
 
 `scripts\job_deadlines.py` keeps an **Applications** desk in the Career room. It reads the
@@ -419,6 +435,7 @@ scripts/checkin.py           check-in helper for any bot
 test/smoke.mjs               API test with an in-memory database
 test/push.mjs                reports and phone alert tests
 test/usage.mjs               usage, token metrics and bot review tests
+test/sessions.mjs            closed sessions, the sweep and the App label
 test/job_deadlines.py        application deadlines desk test
 wrangler.jsonc               Cloudflare config
 ```

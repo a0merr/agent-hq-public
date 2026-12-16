@@ -1,40 +1,40 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "PreToolUse": [
-      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "PostToolUse": [
-      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "PostToolUseFailure": [
-      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "MessageDisplay": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "PermissionRequest": [
-      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "matcher": "*", "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "StopFailure": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "SubagentStart": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "SubagentStop": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ],
     "SessionEnd": [
-      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID"] }] }
+      { "hooks": [{ "type": "http", "url": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev/api/checkin", "timeout": 5, "headers": { "Authorization": "Bearer $HQ_TOKEN", "X-HQ-Remote": "$CLAUDE_CODE_BRIDGE_SESSION_ID", "X-HQ-App": "$CLAUDE_CODE_ENTRYPOINT;$TERM_PROGRAM;$VSCODE_PID" }, "allowedEnvVars": ["HQ_TOKEN", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "TERM_PROGRAM", "VSCODE_PID"] }] }
     ]
   }
 }

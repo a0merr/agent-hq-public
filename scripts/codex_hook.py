@@ -72,7 +72,9 @@ def send(data, system="Codex"):
         f"{url}/api/checkin?system={urllib.parse.quote(system)}",
         data=data.encode("utf-8"),
         method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "agent-hq-hook/1.1"},
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "agent-hq-hook/1.1",
+                 # which app the session runs in (VS Code shows on the desk's card)
+                 "X-HQ-App": ";" + os.environ.get("TERM_PROGRAM", "")[:30] + ";" + os.environ.get("VSCODE_PID", "")[:12]},
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as res:

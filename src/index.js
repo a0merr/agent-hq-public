@@ -46,6 +46,13 @@
 // session; tool events from inside a subagent update that row. Finished subagents are removed
 // after 10 minutes.
 //
+// Closed sessions: when a Claude Code (or Codex/Gemini) session ends (you quit it, or close VS Code),
+// its desk, its subagents and their terminal lines leave the office; the Activity list keeps the history.
+// /clear and resume keep the desk, since a new session starts at once. A session that vanished without
+// a SessionEnd (VS Code or the PC shut down) is swept once it has been quiet for SESSION_GONE_HOURS
+// (default 3, "off" to keep them). The hooks also send which app the session runs in (X-HQ-App:
+// CLAUDE_CODE_ENTRYPOINT, TERM_PROGRAM and VSCODE_PID), shown on the desk's card as App.
+//
 // Alerts: set the DISCORD_WEBHOOK secret and the Worker posts to that Discord channel whenever an
 // agent changes to one of ALERT_ON (default: needs_approval, error), at most once a minute per agent.
 
@@ -61,6 +68,7 @@ const KEEP_EVENTS = 500;
 const ALERT_COOLDOWN_MS = 60_000;
 const SUB_DONE_TTL_MS = 10 * 60_000; // finished subagents leave the office after 10 minutes
 const SUB_MAX_AGE_MS = 2 * 3600_000; // subagents with no news for 2 hours are dropped
+const KEEP_DESK_ON_END = new Set(["clear", "resume"]); // a new session follows at once in the same folder
 const LOG_KEEP_PER_AGENT = 600; // terminal lines kept per agent
 const LOG_KEEP_MS = 2 * 24 * 3600_000; // and for at most 2 days
 const LOG_KINDS = new Set(["prompt", "say", "tool", "ok", "fail", "ask", "todo", "stop", "error", "start", "sub", "end", "note"]);
@@ -132,8 +140,14 @@ export default {
   },
 
   // the cron in wrangler.jsonc: sends the morning summary to your phone once a day
+  // and, every hour, sweeps away sessions that closed without saying so
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(morningSummary(env, event.scheduledTime).catch((err) => console.error("morning summary", err)));
+    ctx.waitUntil((async () => {
+      if (env.DB) {
+        await ensureSchema(env.DB).then(() => cleanupSessions(env.DB, Date.now(), env)).catch((err) => console.error("session sweep", err));
+      }
+      return morningSummary(env, event.scheduledTime).catch((err) => console.error("morning summary", err));
+    })());
   },
 };
 
@@ -235,6 +249,12 @@ async function ensureSchema(db) {
     await db.prepare("SELECT detail FROM agents LIMIT 0").all();
   } catch {
     await db.prepare("ALTER TABLE agents ADD COLUMN detail TEXT NOT NULL DEFAULT '{}'").run();
+  }
+  // sessions marks the ones that have ended, so a closed session doesn't keep its folder's desk open
+  try {
+    await db.prepare("SELECT ended FROM sessions LIMIT 0").all();
+  } catch {
+    await db.prepare("ALTER TABLE sessions ADD COLUMN ended INTEGER NOT NULL DEFAULT 0").run();
   }
   await backfillActivity(db);
   schemaReady = true;
@@ -371,8 +391,10 @@ async function checkin(request, env, url, ctx) {
     if (!map) return new Response(null, { status: 204 }); // events we don't track
     const [state, message] = map(body, env);
     const rc = remoteId(request.headers.get("X-HQ-Remote"));
+    const appName = appLabel(request.headers.get("X-HQ-App"));
     const info = {
       rc: rc || undefined,
+      app: appName || undefined,
       folder: clean(body.cwd, 200),
       session: clean(body.session_id, 64),
       mode: clean(body.permission_mode, 30),
@@ -383,7 +405,7 @@ async function checkin(request, env, url, ctx) {
     // remember which desk this session is, so its token counts (OpenTelemetry) land on it
     if (info.session && (ev === "SessionStart" || ev === "UserPromptSubmit")) {
       await env.DB.prepare(
-        "INSERT INTO sessions (session_id, agent_id, ts) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET agent_id = excluded.agent_id, ts = excluded.ts"
+        "INSERT INTO sessions (session_id, agent_id, ts, ended) VALUES (?, ?, ?, 0) ON CONFLICT(session_id) DO UPDATE SET agent_id = excluded.agent_id, ts = excluded.ts, ended = 0"
       ).bind(info.session, parentId, now).run();
     }
 
@@ -420,6 +442,14 @@ async function checkin(request, env, url, ctx) {
     }
     const res = await upsert(env.DB, rec, now, true, alertStates(env));
     if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), sendPush(env, rec, url.origin)]));
+    // a closed session leaves the office (its Activity history stays), unless another session
+    // in the same folder is still in use
+    if (ev === "SessionEnd" && !KEEP_DESK_ON_END.has(String(body.reason || "").toLowerCase())) {
+      if (info.session) await env.DB.prepare("UPDATE sessions SET ended = 1 WHERE session_id = ?").bind(info.session).run();
+      const other = await env.DB.prepare("SELECT 1 AS x FROM sessions WHERE agent_id = ? AND session_id != ? AND ended = 0 AND ts > ?")
+        .bind(parentId, info.session || "", now - 2 * 3600_000).first();
+      if (!other) await removeDesks(env.DB, [parentId]);
+    }
     return new Response(null, { status: 204 }); // empty 2xx = success, no effect on Claude Code
   }
 
@@ -464,6 +494,7 @@ const STATUS_TEXT = { working: "Working", needs_approval: "Needs approval", answ
 async function status(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   const now = Date.now();
+  if (Math.random() < 0.05) await cleanupSessions(env.DB, now, env);
   const [agents, events] = await env.DB.batch([
     env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents ORDER BY grp, name"),
     env.DB.prepare("SELECT agent_id, name, status, message, ts FROM events ORDER BY id DESC LIMIT 60"),
@@ -471,7 +502,7 @@ async function status(request, env) {
   return json({
     title: env.HQ_TITLE || "Agent HQ",
     now,
-    agents: agents.results.filter((a) => !isFinishedSubagent(a, now)).map((a) => ({
+    agents: agents.results.filter((a) => !isFinishedSubagent(a, now) && !isGoneSession(a, now, env)).map((a) => ({
       id: a.id,
       name: a.name,
       group: a.grp,
@@ -1293,6 +1324,70 @@ async function cleanupSubagents(db, now) {
     )
     .bind(now - SUB_DONE_TTL_MS, now - SUB_MAX_AGE_MS)
     .run();
+}
+
+// ---------- closed sessions ----------
+
+function sessionGoneMs(env) {
+  const v = String(env.SESSION_GONE_HOURS ?? "3").toLowerCase();
+  return v === "off" ? 0 : num(v, 3) * 3600_000;
+}
+
+// a session desk (it came from hooks: it has a session id) that has been quiet past SESSION_GONE_HOURS
+function isGoneSession(a, now, env) {
+  const ms = sessionGoneMs(env);
+  if (!ms || now - a.updated_at < ms) return false;
+  const d = parseDetail(a.detail);
+  return d.kind !== "subagent" && !!d.session;
+}
+
+// Remove desks with their subagents and terminal lines. Events (Activity) stay; so do reports.
+async function removeDesks(db, ids) {
+  for (const id of ids) {
+    const subs = (await db.prepare("SELECT id FROM agents WHERE json_extract(detail, '$.parent') = ?").bind(id).all()).results.map((r) => r.id);
+    const all = [id, ...subs];
+    const marks = all.map(() => "?").join(",");
+    await db.batch([
+      db.prepare(`DELETE FROM agents WHERE id IN (${marks})`).bind(...all),
+      db.prepare(`DELETE FROM log WHERE agent_id IN (${marks})`).bind(...all),
+    ]);
+  }
+}
+
+// The sweep: sessions that ended without a SessionEnd, and subagents whose session is gone.
+export async function cleanupSessions(db, now, env = {}) {
+  const ms = sessionGoneMs(env);
+  if (ms) {
+    const stale = (await db.prepare(
+      `SELECT id FROM agents WHERE json_extract(detail, '$.session') IS NOT NULL
+       AND COALESCE(json_extract(detail, '$.kind'), '') != 'subagent' AND updated_at < ?`
+    ).bind(now - ms).all()).results.map((r) => r.id);
+    if (stale.length) await removeDesks(db, stale);
+  }
+  await db.prepare(
+    `DELETE FROM agents WHERE json_extract(detail, '$.kind') = 'subagent'
+     AND json_extract(detail, '$.parent') NOT IN (SELECT id FROM agents)`
+  ).run();
+  await cleanupSubagents(db, now);
+}
+
+// Which app a session runs in, from the X-HQ-App hook header: "<CLAUDE_CODE_ENTRYPOINT>;<TERM_PROGRAM>;<VSCODE_PID>"
+export function appLabel(value) {
+  const [entry = "", term = "", vscodePid = ""] = String(value || "").toLowerCase().split(";").map((x) => x.trim());
+  if (!entry && !term && !vscodePid) return "";
+  if (/cursor/.test(entry + term)) return "Cursor";
+  if (/windsurf/.test(entry + term)) return "Windsurf";
+  if (/jetbrains|intellij|pycharm|webstorm/.test(entry + term)) return "JetBrains";
+  if (/vscode|vs-code/.test(entry)) return "VS Code";
+  if (/desktop/.test(entry)) return "Desktop app";
+  if (/remote|web|cloud/.test(entry)) return "Cloud";
+  if (/sdk/.test(entry)) return "SDK";
+  if (!entry || entry === "cli") {
+    if (term === "vscode") return "VS Code terminal";
+    if (vscodePid) return "VS Code";
+    return "Terminal";
+  }
+  return clean(entry, 30);
 }
 
 function isFinishedSubagent(a, now) {

@@ -1137,6 +1137,7 @@ function renderCard() {
     ["Report", d.report],
     ["Schedule", d.schedule ? scheduleText(a, d) : null],
     ["On your PC", taskFor(a) ? taskText(taskFor(a)) : null],
+    ["App", d.app],
     ["Folder", d.folder],
     ["Session", d.session ? d.session.slice(0, 8) : ""],
     ["Permissions", d.mode],
@@ -2149,7 +2150,7 @@ function renderTeam() {
               onclick: () => select(a.id, true),
             },
               h("span", { class: "dot", color: st.hex }),
-              h("span", { class: "top" }, h("span", { class: "name" }, nameOf(a)), badge(a.system)),
+              h("span", { class: "top" }, h("span", { class: "name" }, nameOf(a)), badge(a.system), a.detail?.app ? h("span", { class: "badge app-badge" }, a.detail.app) : null),
               live(a.updatedAt, { tag: "time", attrs: { datetime: new Date(a.updatedAt).toISOString(), title: new Date(a.updatedAt).toLocaleString() } }),
               h("span", { class: "msg" }, h("span", { class: "state", color: st.hex }, st.label), a.message || "")
             ));
@@ -2547,7 +2548,8 @@ function startDemo() {
     const updatedAt = now - Math.random() * 3.6e6;
     const code = system === "Claude Code" || system === "Codex";
     const detail = code
-      ? { folder: `C:\\Users\\you\\${name.split(": ")[1] ?? "project"}`, session: Math.random().toString(16).slice(2, 10), mode: "default", steps: [{ t: updatedAt, s: status, m: message }] }
+      ? { folder: `C:\\Users\\you\\${name.split(": ")[1] ?? "project"}`, session: Math.random().toString(16).slice(2, 10), mode: "default",
+          app: ["VS Code", "Terminal", "VS Code terminal"][i % 3], steps: [{ t: updatedAt, s: status, m: message }] }
       : { note: "Runs on a schedule and checks in after each run", steps: [{ t: updatedAt, s: status, m: message }] };
     return { id: `demo-${i}`, name, group, system, status, state: status, message, updatedAt, detail };
   });
