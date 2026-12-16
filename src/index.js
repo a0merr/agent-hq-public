@@ -18,6 +18,10 @@
 //   GET    /api/checkin      WebSocket from scripts/hq_shell.py on your PC (Bearer SHELL_TOKEN)
 //   GET    /api/shell/status can this browser open PowerShell, and is the PC connected?
 //   GET    /api/shell/connect WebSocket from the page's PowerShell panel (Access login + viewer cookie)
+//   POST   /api/checkin?type=otlp  Claude Code's (or Gemini CLI's) OpenTelemetry metrics as OTLP/JSON:
+//                            only token and cost counters are kept, by session (scripts/enable-usage.ps1)
+//   GET    /api/usage?days=1 runs, tokens and estimated cost per bot (today in HQ_TZ, or the last N days)
+//   GET    /api/review       each bot's last 14 days: active days, runs, reports; Active / Light use / Quiet / New
 //   GET    /api/summary      the morning summary: what needs you, missed runs, what ran overnight, new reports
 //   POST   /api/summary/send sends it to your phone now (it also goes out by itself at SUMMARY_HOUR, see wrangler.jsonc)
 //   GET    /api/tasks        your PC's "AgentHQ - ..." scheduled tasks; POST {action: run|stop, name}
@@ -92,6 +96,7 @@ export default {
       if (pathname === "/api/tasks" && (method === "GET" || method === "POST")) return await pcTasks(request, env, url);
       if (!pathname.startsWith("/api/")) return json({ error: "Not found" }, 404);
       if (!env.DB) return json({ error: "D1 binding DB is missing. Check wrangler.jsonc." }, 500);
+      zone = env.HQ_TZ || zone;
       await ensureSchema(env.DB);
 
       if (pathname === "/api/checkin" && method === "POST") return await checkin(request, env, url, ctx);
@@ -113,6 +118,8 @@ export default {
       if (pathname === "/api/push/unsubscribe" && method === "POST") return await pushUnsubscribe(request, env, url);
       if (pathname === "/api/push/test" && method === "POST") return await pushTest(request, env, url, ctx);
       if (pathname === "/api/summary" && method === "GET") return await summaryRoute(request, env);
+      if (pathname === "/api/usage" && method === "GET") return await usageRoute(request, env, url);
+      if (pathname === "/api/review" && method === "GET") return await reviewRoute(request, env);
       if (pathname === "/api/summary/send" && method === "POST") return await summarySend(request, env, url);
       const log = pathname.match(/^\/api\/log\/([a-z0-9-]{1,64})$/);
       if (log && method === "GET") return await readLog(request, env, log[1], url);
@@ -189,6 +196,29 @@ async function ensureSchema(db) {
         ua TEXT NOT NULL DEFAULT ''
       )`
     ),
+    // one row per bot per day (HQ_TZ): runs started and status changes, for Usage and the 14-day review
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS activity (
+        day TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        runs INTEGER NOT NULL DEFAULT 0,
+        changes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, agent_id)
+      )`
+    ),
+    // which desk an agent CLI session belongs to, so its token counts land on the right bot
+    db.prepare("CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, ts INTEGER NOT NULL)"),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS token_usage (
+        day TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, session_id, kind)
+      )`
+    ),
+    db.prepare("CREATE TABLE IF NOT EXISTS otel_last (k TEXT PRIMARY KEY, v REAL NOT NULL, ts INTEGER NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS push_msgs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -206,7 +236,45 @@ async function ensureSchema(db) {
   } catch {
     await db.prepare("ALTER TABLE agents ADD COLUMN detail TEXT NOT NULL DEFAULT '{}'").run();
   }
+  await backfillActivity(db);
   schemaReady = true;
+}
+
+// Daily activity starts now, but the events table already holds recent status changes: count those once.
+async function backfillActivity(db) {
+  if (await db.prepare("SELECT 1 FROM meta WHERE k = 'activity_since'").first()) return;
+  const rows = (await db.prepare("SELECT agent_id, status, ts FROM events").all()).results;
+  const days = new Map();
+  let first = Date.now();
+  for (const r of rows) {
+    const k = `${dayKey(r.ts)}|${r.agent_id}`;
+    const d = days.get(k) ?? { runs: 0, changes: 0 };
+    d.changes++;
+    if (r.status === "working") d.runs++;
+    days.set(k, d);
+    first = Math.min(first, r.ts);
+  }
+  const stmts = [...days].map(([k, d]) => {
+    const [day, agent] = k.split("|");
+    return db.prepare("INSERT OR IGNORE INTO activity (day, agent_id, runs, changes) VALUES (?, ?, ?, ?)").bind(day, agent, d.runs, d.changes);
+  });
+  stmts.push(db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('activity_since', ?)").bind(dayKey(first)));
+  for (let i = 0; i < stmts.length; i += 50) await db.batch(stmts.slice(i, i + 50));
+}
+
+// "Today" is your day, in HQ_TZ (set from env on each request)
+let zone = "America/New_York";
+function dayKey(ts) {
+  const p = localParts(ts, zone);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+function lastDays(n, now = Date.now()) {
+  const out = [];
+  for (let i = 0; out.length < n && i < n + 2; i++) {
+    const k = dayKey(now - i * 86_400_000);
+    if (!out.includes(k)) out.push(k);
+  }
+  return out;
 }
 
 // ---------- routes ----------
@@ -217,6 +285,7 @@ async function checkin(request, env, url, ctx) {
   const type = url.searchParams.get("type");
   if (type === "log") return writeLog(request, env);
   if (type === "report") return writeReport(request, env);
+  if (type === "otlp") return writeOtlp(request, env);
 
   let body;
   try {
@@ -310,6 +379,13 @@ async function checkin(request, env, url, ctx) {
       tool: clean(body.tool_name, 60),
       target: body.tool_input ? toolTarget(body.tool_name, body.tool_input) : undefined,
     };
+
+    // remember which desk this session is, so its token counts (OpenTelemetry) land on it
+    if (info.session && (ev === "SessionStart" || ev === "UserPromptSubmit")) {
+      await env.DB.prepare(
+        "INSERT INTO sessions (session_id, agent_id, ts) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET agent_id = excluded.agent_id, ts = excluded.ts"
+      ).bind(info.session, parentId, now).run();
+    }
 
     // events from inside a subagent go to its robot (only once SubagentStart has created it,
     // so a whole session started with `claude --agent` still reports as the main desk)
@@ -496,7 +572,13 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
     stmts.push(
       db
         .prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, ?, ?, ?)")
-        .bind(r.id, r.name, r.status, r.message, now)
+        .bind(r.id, r.name, r.status, r.message, now),
+      db
+        .prepare(
+          `INSERT INTO activity (day, agent_id, runs, changes) VALUES (?, ?, ?, 1)
+           ON CONFLICT(day, agent_id) DO UPDATE SET runs = runs + excluded.runs, changes = changes + 1`
+        )
+        .bind(dayKey(now), r.id, r.status === "working" ? 1 : 0)
     );
   }
   await db.batch(stmts);
@@ -786,6 +868,185 @@ async function pushMessage(env, msg, origin) {
   return sent;
 }
 
+// ---------- usage: runs and tokens per bot ----------
+
+const arr = (v) => (Array.isArray(v) ? v : []);
+function otelAttrs(list) {
+  const out = {};
+  for (const a of arr(list)) {
+    const v = a?.value || {};
+    out[String(a?.key)] = v.stringValue ?? v.intValue ?? v.doubleValue ?? v.boolValue ?? "";
+  }
+  return out;
+}
+
+// POST /api/checkin?type=otlp  OTLP/JSON metrics. Keeps only *.token.usage (by type) and *.cost.usage,
+// per session and day. Everything else (models, tool names, any account fields) is dropped.
+async function writeOtlp(request, env) {
+  if (!(request.headers.get("Content-Type") || "").includes("json")) {
+    return json({ error: "Send OTLP as JSON: set OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/json." }, 415);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Body must be JSON." }, 400);
+  }
+  const now = Date.now();
+  const day = dayKey(now);
+  const adds = new Map(); // "session|kind" -> amount
+  const cumulative = [];
+  let points = 0;
+  for (const rm of arr(body?.resourceMetrics)) {
+    const res = otelAttrs(rm?.resource?.attributes);
+    for (const sm of arr(rm?.scopeMetrics)) {
+      for (const m of arr(sm?.metrics)) {
+        const name = String(m?.name || "");
+        const isTokens = name.endsWith(".token.usage");
+        if (!isTokens && !name.endsWith(".cost.usage")) continue;
+        const sum = m.sum;
+        if (!sum) continue;
+        const cumul = sum.aggregationTemporality === 2 || sum.aggregationTemporality === "AGGREGATION_TEMPORALITY_CUMULATIVE";
+        for (const dp of arr(sum.dataPoints)) {
+          if (++points > 500) break;
+          const a = { ...res, ...otelAttrs(dp?.attributes) };
+          const session = clean(a["session.id"], 64) || "unknown";
+          const kind = isTokens ? clean(a.type, 20) || "tokens" : "cost";
+          const value = Number(dp?.asDouble ?? dp?.asInt ?? 0);
+          if (!Number.isFinite(value) || value < 0 || value > 1e10) continue;
+          const key = `${session}|${kind}`;
+          if (cumul) cumulative.push({ k: `${session}|${name}|${kind}|${clean(a.model, 60)}`, key, value });
+          else adds.set(key, (adds.get(key) ?? 0) + value);
+        }
+      }
+    }
+  }
+  // cumulative counters: add what grew since the last export (a restart starts again from 0)
+  for (let i = 0; i < cumulative.length; i += 50) {
+    const part = cumulative.slice(i, i + 50);
+    const prev = new Map((await env.DB.prepare(`SELECT k, v FROM otel_last WHERE k IN (${part.map(() => "?").join(",")})`)
+      .bind(...part.map((c) => c.k)).all()).results.map((r) => [r.k, r.v]));
+    for (const c of part) {
+      const last = prev.get(c.k);
+      const grew = last === undefined || c.value < last ? c.value : c.value - last;
+      adds.set(c.key, (adds.get(c.key) ?? 0) + grew);
+    }
+    await env.DB.batch(part.map((c) => env.DB.prepare(
+      "INSERT INTO otel_last (k, v, ts) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, ts = excluded.ts"
+    ).bind(c.k, c.value, now)));
+  }
+  const stmts = [...adds].filter(([, v]) => v > 0).map(([key, v]) => {
+    const [session, kind] = key.split("|");
+    return env.DB.prepare(
+      `INSERT INTO token_usage (day, session_id, kind, amount) VALUES (?, ?, ?, ?)
+       ON CONFLICT(day, session_id, kind) DO UPDATE SET amount = amount + excluded.amount`
+    ).bind(day, session, kind, v);
+  });
+  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  if (Math.random() < 0.02) {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM otel_last WHERE ts < ?").bind(now - 7 * 86_400_000),
+      env.DB.prepare("DELETE FROM sessions WHERE ts < ?").bind(now - 90 * 86_400_000),
+    ]);
+  }
+  return json({}); // an empty ExportMetricsServiceResponse = accepted
+}
+
+const TOKEN_KINDS = ["input", "output", "cacheRead", "cacheCreation"];
+
+export async function usageReport(env, days = 1, now = Date.now()) {
+  const keys = lastDays(days, now);
+  const marks = keys.map(() => "?").join(",");
+  const [agentRows, actRows, tokRows] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name, grp, system, detail FROM agents"),
+    env.DB.prepare(`SELECT agent_id, SUM(runs) AS runs FROM activity WHERE day IN (${marks}) GROUP BY agent_id`).bind(...keys),
+    env.DB.prepare(
+      `SELECT COALESCE(s.agent_id, '') AS agent_id, t.kind, SUM(t.amount) AS amount
+       FROM token_usage t LEFT JOIN sessions s ON s.session_id = t.session_id
+       WHERE t.day IN (${marks}) GROUP BY COALESCE(s.agent_id, ''), t.kind`
+    ).bind(...keys),
+  ]);
+  const agents = new Map(agentRows.results.map((a) => [a.id, a]));
+  const rows = new Map();
+  const row = (id) => {
+    if (!rows.has(id)) {
+      const a = agents.get(id);
+      const sub = a && parseDetail(a.detail).kind === "subagent";
+      rows.set(id, { id, name: a ? a.name : id ? "Removed bot" : "Sessions not matched to a desk", group: a?.grp || "", system: a?.system || "",
+        runs: 0, tokens: {}, total: 0, cost: 0, sub });
+    }
+    return rows.get(id);
+  };
+  for (const r of actRows.results) if (r.runs) row(r.agent_id).runs += r.runs;
+  for (const r of tokRows.results) {
+    const x = row(r.agent_id);
+    if (r.kind === "cost") x.cost += r.amount;
+    else {
+      x.tokens[r.kind] = (x.tokens[r.kind] ?? 0) + Math.round(r.amount);
+      x.total += Math.round(r.amount);
+    }
+  }
+  const list = [...rows.values()].filter((r) => !r.sub && (r.runs || r.total || r.cost))
+    .map(({ sub, ...r }) => ({ ...r, cost: Math.round(r.cost * 10000) / 10000 }))
+    .sort((a, b) => b.total - a.total || b.runs - a.runs || a.name.localeCompare(b.name));
+  const total = list.reduce((t, r) => ({ runs: t.runs + r.runs, total: t.total + r.total, cost: t.cost + r.cost }), { runs: 0, total: 0, cost: 0 });
+  total.cost = Math.round(total.cost * 10000) / 10000;
+  const tracking = await env.DB.prepare("SELECT COUNT(*) AS n FROM token_usage").first();
+  return { days, from: keys.at(-1), to: keys[0], tz: zone, rows: list, total, kinds: TOKEN_KINDS, tokensOn: (tracking?.n ?? 0) > 0 };
+}
+
+async function usageRoute(request, env, url) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  const days = Math.min(30, Math.max(1, Math.floor(Number(url.searchParams.get("days")) || 1)));
+  return json(await usageReport(env, days));
+}
+
+// ---------- the 14-day bot review ----------
+// Active: on 5+ of the last 14 days. Light use: 1-4 days, or checked in without a status change.
+// Quiet: no check-in at all for 14 days. New: first seen in the last 7 days (after tracking began).
+
+const REVIEW_DAYS = 14;
+const REVIEW_ORDER = { quiet: 0, light: 1, new: 2, active: 3 };
+
+export async function botReview(env, now = Date.now()) {
+  const keys = lastDays(REVIEW_DAYS, now);
+  const week = lastDays(7, now).at(-1);
+  const marks = keys.map(() => "?").join(",");
+  const since = now - REVIEW_DAYS * 86_400_000;
+  const [agentRows, actRows, firstRows, repRows, metaRow] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name, grp, system, updated_at, detail FROM agents ORDER BY grp, name"),
+    env.DB.prepare(`SELECT agent_id, COUNT(*) AS days, SUM(runs) AS runs FROM activity WHERE day IN (${marks}) AND changes > 0 GROUP BY agent_id`).bind(...keys),
+    env.DB.prepare("SELECT agent_id, MIN(day) AS first FROM activity GROUP BY agent_id"),
+    env.DB.prepare("SELECT agent_id, COUNT(*) AS n, MAX(ts) AS last FROM reports WHERE ts >= ? GROUP BY agent_id").bind(since),
+    env.DB.prepare("SELECT v FROM meta WHERE k = 'activity_since'"),
+  ]);
+  const act = new Map(actRows.results.map((r) => [r.agent_id, r]));
+  const first = new Map(firstRows.results.map((r) => [r.agent_id, r.first]));
+  const reps = new Map(repRows.results.map((r) => [r.agent_id, r]));
+  const today = keys[0];
+  const trackingSince = metaRow.results[0]?.v || today;
+  const bots = agentRows.results.filter((a) => parseDetail(a.detail).kind !== "subagent").map((a) => {
+    const d = parseDetail(a.detail);
+    const firstSeen = first.get(a.id) || trackingSince;
+    const activeDays = act.get(a.id)?.days ?? 0;
+    const label = firstSeen >= week && firstSeen > trackingSince ? "new"
+      : activeDays >= 5 ? "active" : activeDays >= 1 || a.updated_at >= since ? "light" : "quiet";
+    return {
+      id: a.id, name: a.name, group: a.grp, system: a.system, label, activeDays,
+      runs: act.get(a.id)?.runs ?? 0, reports: reps.get(a.id)?.n ?? 0,
+      lastReport: d.lastReport?.t || reps.get(a.id)?.last || 0, lastSeen: a.updated_at, firstSeen,
+    };
+  }).sort((x, y) => REVIEW_ORDER[x.label] - REVIEW_ORDER[y.label] || x.group.localeCompare(y.group) || x.name.localeCompare(y.name));
+  const counts = { active: 0, light: 0, quiet: 0, new: 0 };
+  for (const b of bots) counts[b.label]++;
+  return { days: REVIEW_DAYS, today, trackingSince, counts, bots };
+}
+
+async function reviewRoute(request, env) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  return json(await botReview(env));
+}
+
 // ---------- morning summary ----------
 // What needs you, missed runs, what ran since yesterday evening, and new reports.
 // GET /api/summary builds it now; the cron sends it to your phone at SUMMARY_HOUR (your time zone, HQ_TZ).
@@ -854,6 +1115,16 @@ export async function buildSummary(env, now = Date.now()) {
   if (reports.length) {
     sections.push({ heading: "New reports", lines: reports.map((r) => `- **${r.name}**: ${clean(r.title, 120)} (${when(r.ts)})`) });
   }
+  // once a week (REVIEW_DAY, Friday by default): the 14-day bot review
+  if (localTime(now, tz, { weekday: "long" }) === (env.REVIEW_DAY || "Friday")) {
+    zone = tz;
+    const rv = await botReview(env, now);
+    const c = rv.counts;
+    sections.push({ heading: "Weekly bot review", lines: [
+      `- Last 14 days: ${c.active} active, ${c.light} light use, ${c.quiet} quiet, ${c.new} new.`,
+      ...rv.bots.filter((b) => b.label === "quiet").map((b) => `- **${b.name}** hasn't done anything for two weeks. Still needed? Its card has Remove from office.`),
+    ] });
+  }
   const healthy = agents.length - needs.length;
   const headline = needs.length || missed.length
     ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missed.length, "missed run") : ""].filter(Boolean).join(", ")
@@ -888,6 +1159,7 @@ async function summarySend(request, env, url) {
 export async function morningSummary(env, now = Date.now()) {
   if (String(env.SUMMARY_HOUR ?? "8").toLowerCase() === "off" || !env.DB) return "off";
   const tz = env.HQ_TZ || "America/New_York";
+  zone = tz;
   const p = localParts(now, tz);
   if (Number(p.hour) !== num(env.SUMMARY_HOUR, 8)) return "not now";
   await ensureSchema(env.DB);

@@ -152,7 +152,7 @@ assert.ok(safeEqual("abc", "abc") && !safeEqual("abc", "abd") && !safeEqual("abc
 // redaction and tool targets
 assert.equal(redact('setx HQ_TOKEN "abc def"'), "setx HQ_TOKEN [hidden]");
 assert.equal(redact("$env:HQ_TOKEN = xyz123"), "$env:HQ_TOKEN = [hidden]");
-assert.equal(redact("python -c x FakeTokenForTestsOnly0000000000000000000000"), "python -c x [hidden]");
+assert.equal(redact("python -c x BZzOQwvkwiOEsNcLWDtV12nOMmP1zhX6UvDKohLXJ8M"), "python -c x [hidden]");
 assert.equal(redact("npm test"), "npm test");
 assert.equal(toolTarget("Edit", { file_path: "C:\\Users\\a\\proj\\src\\index.js" }), "proj/src/index.js");
 assert.equal(toolTarget("Grep", { pattern: "TODO", path: "/home/a/proj/src" }), "TODO in a/proj/src");

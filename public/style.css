@@ -144,6 +144,8 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
   white-space: nowrap;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
+/* a room sign over a robot's name tag fades and goes behind it */
+.room-tag.under { opacity: 0.3; }
 .room-tag.small { font-weight: 500; font-size: 12px; padding: 2px 9px 2px 7px; border-left-width: 3px; background: #dbe4f0; color: #1f2a3d; }
 
 .bot-tag {
@@ -533,6 +535,37 @@ a.btn:not(.btn-solid) { color: var(--ink); }
 .bars .track { height: 8px; background: var(--raise); border-radius: 4px; overflow: hidden; }
 .bars .fill { height: 100%; background: var(--c, var(--accent)); border-radius: 4px; }
 .bars .n { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
+
+/* runs and tokens per bot */
+.usage-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 8px; }
+.usage-head h3 { margin: 0; }
+.usage-head .seg button { padding: 3px 10px; font-size: 12.5px; }
+.usage-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-bottom: 8px; }
+.usage-table th { text-align: left; font-weight: 600; color: var(--ink-soft); padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.usage-table td { padding: 5px 6px; border-bottom: 1px solid var(--line); }
+.usage-table td:first-child { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.usage-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-table tfoot td { font-weight: 700; border-bottom: 0; }
+.usage .usage-note { font-size: 12px; }
+.pick { cursor: pointer; }
+.usage-table tr.pick:hover td, .checks li.pick:hover, .review-active li.pick:hover { background: var(--raise); }
+.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* the 14-day bot review in Check-up */
+.review { padding: 4px 0 12px; }
+.review h3 { margin: 16px 18px 8px; font-size: 13px; font-weight: 700; }
+.review > p { margin: 0 18px 8px; font-size: 12.5px; color: var(--ink-soft); }
+.review .ok { padding: 8px 18px; }
+.review-counts { list-style: none; margin: 0 18px 10px; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.review-counts li { border: 1px solid var(--line); border-top: 3px solid var(--c); border-radius: 8px; padding: 6px 8px; font-size: 12px; color: var(--ink-soft); }
+.review-counts b { display: block; font-size: 18px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.chip { display: inline-block; margin-left: 4px; padding: 0 7px; border-radius: 9px; font-size: 11px; font-weight: 600; color: var(--c); border: 1px solid var(--c); vertical-align: 1px; }
+.checks .chip { display: inline-block; }
+.review-active { margin: 8px 18px 0; font-size: 13px; }
+.review-active summary { cursor: pointer; color: var(--ink-soft); padding: 4px 0; }
+.review-active ul { list-style: none; margin: 4px 0 0; padding: 0; }
+.review-active li { display: flex; justify-content: space-between; gap: 10px; padding: 5px 6px; border-bottom: 1px solid var(--line); }
+.review-active .n { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
 
 .none { padding: 16px 18px; color: var(--ink-soft); margin: 0; }
 .ok { display: flex; gap: 10px; align-items: center; padding: 16px 18px; margin: 0; color: var(--ink-soft); }

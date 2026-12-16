@@ -268,7 +268,7 @@ assert.match(sum.markdown, /^# Morning summary, /);
 // the cron sends it once, in the 8 o'clock hour of HQ_TZ
 r = await call("/api/push/subscribe", { method: "POST", headers: page, body: JSON.stringify(sub) });
 assert.equal(r.status, 200);
-const cronEnv = { ...env, HQ_URL: base, HQ_TZ: "America/New_York", SUMMARY_HOUR: "8" };
+const cronEnv = { ...env, HQ_URL: base, HQ_TZ: "America/Kentucky/Louisville", SUMMARY_HOUR: "8" };
 const at = (iso) => new Date(iso).getTime();
 sent.length = 0;
 assert.equal(await morningSummary(cronEnv, at("2026-12-15T12:30:00Z")), "not now"); // 7:30 AM EST

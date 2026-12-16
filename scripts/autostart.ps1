@@ -22,6 +22,10 @@ $bots = @(
     @{ Name = "AgentHQ - Example bot"
        Script = "$HOME\my-bot\main.py"
        Log = "example-bot.log"; Port = 0 },
+    # the Applications desk in the Career room: drafted applications and their deadlines
+    @{ Name = "AgentHQ - Job deadlines"
+       Script = "$hq\scripts\job_deadlines.py"
+       Log = "job-deadlines.log"; Port = 0 },
     # lets the HQ's PowerShell panel reach this PC (needs SHELL_TOKEN and pywinpty)
     @{ Name = "AgentHQ - PowerShell helper"
        Script = "$hq\scripts\hq_shell.py"

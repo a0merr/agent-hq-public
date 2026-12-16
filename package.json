@@ -8,7 +8,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "logs": "wrangler tail",
-    "test": "node --no-warnings test/smoke.mjs && node --no-warnings test/shell.mjs && node --no-warnings test/push.mjs"
+    "test": "node --no-warnings test/smoke.mjs && node --no-warnings test/shell.mjs && node --no-warnings test/push.mjs && node --no-warnings test/usage.mjs"
   },
   "devDependencies": {
     "wrangler": "^4"

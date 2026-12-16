@@ -1028,12 +1028,19 @@ renderer.setAnimationLoop(() => {
   composer.render();
   labels.render(scene, camera);
   spreadTags();
-  for (const el of roomTags) el.style.zIndex = "100000";
 });
 
 // Robots resting side by side have tags in the same spot on screen. Each frame, a resting robot's tag
-// that would cover a tag nearer the bottom of the screen moves up until it's clear, at any zoom.
+// that would cover a tag nearer the bottom of the screen, or a room sign, moves up until it's clear, at
+// any zoom. A room sign that still covers a name tag (a robot at its desk can't move) fades behind it.
+const overlaps = (a, b, gap = 2) => a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
 function spreadTags() {
+  const rooms = [];
+  for (const el of roomTags) {
+    if (el.style.display === "none") continue;
+    const r = el.getBoundingClientRect();
+    if (r.width) rooms.push({ el, left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+  }
   const tags = [];
   for (const b of bots.values()) {
     if (b.el.style.display === "none") continue;
@@ -1044,12 +1051,13 @@ function spreadTags() {
   }
   tags.sort((p, q) => (p.movable - q.movable) || (q.bottom - p.bottom)); // fixed tags first, then from the bottom up
   const placed = [];
+  const blockers = (t) => (t.movable ? [...rooms, ...placed] : placed);
   for (const t of tags) {
     let bottom = t.bottom;
     if (t.movable) {
       for (let moved = true, tries = 0; moved && tries < 40; tries++) {
         moved = false;
-        for (const p of placed) {
+        for (const p of blockers(t)) {
           if (t.left < p.right + 3 && t.right > p.left - 3 && bottom > p.top - 2 && bottom - t.h < p.bottom + 2) {
             bottom = p.top - 2;
             moved = true;
@@ -1063,6 +1071,11 @@ function spreadTags() {
       t.b.shift = shift;
       t.b.el.style.marginTop = shift ? `${-shift}px` : "";
     }
+  }
+  for (const rm of rooms) {
+    const under = placed.some((p) => overlaps(p, rm, 0));
+    if (rm.el.classList.contains("under") !== under) rm.el.classList.toggle("under", under);
+    rm.el.style.zIndex = under ? "0" : "100000"; // the label renderer re-sorts depth every frame
   }
 }
 
@@ -1306,7 +1319,7 @@ I found **6 new postings**: 2 high, 3 medium and 1 low match. All of them are sa
 
 | # | Fit | Title | Company | Location | Link |
 |---|-----|-------|---------|----------|------|
-| 1 | High | Security Engineering Intern | Example Corp | Remote | [Link](https://example.com/jobs/1) |
+| 1 | High | Security Engineering Intern | Example Corp | Louisville, KY | [Link](https://example.com/jobs/1) |
 | 2 | High | AI Software Engineer Intern | Sample Labs | Remote (US) | [Link](https://example.com/jobs/2) |
 | 3 | Medium | Data Engineering Intern | Demo Health | Nashville, TN | [Link](https://example.com/jobs/3) |
 
@@ -2156,8 +2169,91 @@ function bars(rows, colorOf) {
     )));
 }
 
+// ---------- runs and tokens per bot (from the HQ), and the 14-day bot review ----------
+
+const usageView = { days: 1, data: null, at: 0, demo: null, loading: false, error: "" };
+const reviewView = { data: null, at: 0, demo: null, loading: false, error: "" };
+const KIND_NAMES = { input: "Input", output: "Output", cacheRead: "Cache read", cacheCreation: "Cache write" };
+const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}K` : String(n));
+const fmtCost = (c) => (c > 0 ? `$${c < 10 ? c.toFixed(2) : Math.round(c)}` : "");
+const dayName = (d) => new Date(`${d}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
+
+// fetch when the tab is open, at most once a minute (the review every 5 minutes)
+async function loadPanel(view, url, demoData, maxAge, then) {
+  if (view.loading) return;
+  if (view.demo === app.demo && Date.now() - view.at < maxAge) return;
+  view.loading = true;
+  try {
+    view.data = app.demo ? demoData() : await getJson(url());
+    view.error = "";
+  } catch (err) {
+    view.error = err.message.replace(" to read reports", "");
+  }
+  view.demo = app.demo;
+  view.at = Date.now();
+  view.loading = false;
+  then();
+}
+const loadUsage = () => loadPanel(usageView, () => `/api/usage?days=${usageView.days}`, () => demoUsage(usageView.days), 60_000, renderUsage);
+const loadReview = () => loadPanel(reviewView, () => "/api/review", demoReview, 300_000, renderReview);
+
+function demoUsage(days) {
+  const rows = app.agents.filter((a) => !isSub(a)).slice(0, 9).map((a, i) => {
+    const cc = /claude|codex|gemini/i.test(a.system);
+    const total = cc ? Math.round((900_000 / (i + 1)) * days) : 0;
+    const tokens = cc ? { input: Math.round(total * 0.04), output: Math.round(total * 0.03), cacheRead: Math.round(total * 0.85), cacheCreation: Math.round(total * 0.08) } : {};
+    return { id: a.id, name: a.name, system: a.system, group: a.group, runs: Math.max(1, (9 - i) * days), tokens, total, cost: cc ? Math.round(total * 0.0000024 * 100) / 100 : 0 };
+  }).sort((x, y) => y.total - x.total || y.runs - x.runs);
+  const total = rows.reduce((t, r) => ({ runs: t.runs + r.runs, total: t.total + r.total, cost: t.cost + r.cost }), { runs: 0, total: 0, cost: 0 });
+  return { days, rows, total, kinds: Object.keys(KIND_NAMES), tokensOn: true };
+}
+
+function demoReview() {
+  const labels = ["active", "active", "light", "active", "quiet", "active", "new", "light"];
+  const today = new Date().toISOString().slice(0, 10);
+  const bots = app.agents.filter((a) => !isSub(a)).map((a, i) => {
+    const label = labels[i % labels.length];
+    const activeDays = { active: 9 + (i % 5), light: 2, quiet: 0, new: 3 }[label];
+    return { id: a.id, name: a.name, group: a.group, system: a.system, label, activeDays, runs: activeDays * 2, reports: label === "quiet" ? 0 : 3, lastReport: 0, firstSeen: today };
+  });
+  const counts = { active: 0, light: 0, quiet: 0, new: 0 };
+  for (const b of bots) counts[b.label]++;
+  const order = { quiet: 0, light: 1, new: 2, active: 3 };
+  bots.sort((x, y) => order[x.label] - order[y.label]);
+  return { days: 14, today, trackingSince: "2026-01-01", counts, bots };
+}
+
+function usageTable() {
+  const d = usageView.data;
+  const pick = (days, label) => h("button", { type: "button", "aria-pressed": String(usageView.days === days),
+    onclick: () => { if (usageView.days !== days) { usageView.days = days; usageView.at = 0; usageView.data = null; renderUsage(); } } }, label);
+  const head = h("div", { class: "usage-head" }, h("h3", {}, "Runs and tokens per bot"), h("div", { class: "seg", role: "group", "aria-label": "Time range" }, pick(1, "Today"), pick(7, "7 days")));
+  if (usageView.error && !d) return [head, h("p", {}, usageView.error)];
+  if (!d) return [head, h("p", {}, "Loading\u2026")];
+  const note = d.tokensOn
+    ? "Tokens come from Claude Code, matched to each desk. Cost is what those tokens would cost at API prices; a Claude plan charges its plan price instead."
+    : "Runs are counted already. For tokens, run  python scripts\\enable_usage.py  once on the PC and restart Claude Code.";
+  if (!d.rows.length) return [head, h("p", {}, d.days === 1 ? "No runs yet today." : "No runs in the last 7 days."), h("p", {}, note)];
+  const known = new Set(app.agents.map((a) => a.id));
+  const cell = (r) => {
+    const parts = (d.kinds || Object.keys(KIND_NAMES)).filter((k) => r.tokens[k]).map((k) => `${KIND_NAMES[k] || k}: ${r.tokens[k].toLocaleString()}`);
+    return h("td", { class: "num", title: parts.join("\n") || null }, r.total ? fmtTokens(r.total) : "");
+  };
+  return [head,
+    h("table", { class: "usage-table" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Bot"), h("th", { class: "num" }, "Runs"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num", title: "At API prices" }, "API cost"))),
+      h("tbody", {}, d.rows.map((r) => h("tr", known.has(r.id) ? { class: "pick", tabindex: "0", onclick: () => select(r.id, true, true), onkeydown: (e) => { if (e.key === "Enter") select(r.id, true, true); } } : {},
+        h("td", {}, h("span", { class: "dot", color: systemColor(r.system) }), r.name),
+        h("td", { class: "num" }, r.runs ? String(r.runs) : ""),
+        cell(r),
+        h("td", { class: "num" }, fmtCost(r.cost))))),
+      h("tfoot", {}, h("tr", {}, h("td", {}, "All bots"), h("td", { class: "num" }, String(d.total.runs)), h("td", { class: "num" }, d.total.total ? fmtTokens(d.total.total) : ""), h("td", { class: "num" }, fmtCost(d.total.cost))))),
+    h("p", { class: "usage-note" }, note)];
+}
+
 function renderUsage() {
   const panel = $("usage");
+  if (!panel.hidden) loadUsage();
   const since = Date.now() - 24 * 3600 * 1000;
   const systemOf = Object.fromEntries(app.agents.map((a) => [a.id, a.system]));
   const recent = app.events.filter((e) => e.ts >= since);
@@ -2172,6 +2268,7 @@ function renderUsage() {
   for (const a of app.agents.filter((x) => !isSub(x))) agentsPerSystem.set(a.system, (agentsPerSystem.get(a.system) ?? 0) + 1);
   const sort = (m) => [...m.entries()].sort((a, b) => b[1] - a[1]);
   panel.replaceChildren(h("div", { class: "usage" },
+    usageTable(),
     h("h3", {}, "Activity in the last 24 hours, by system"),
     h("p", {}, "Counts status changes, such as starting work or finishing."),
     bySystem.size ? bars(sort(bySystem), systemColor) : h("p", {}, "Nothing yet today."),
@@ -2215,6 +2312,7 @@ function scheduleText(a, d) {
 function renderCheckup() {
   const panel = $("checkup-list");
   renderPushBox();
+  renderReview();
   const now = Date.now();
   const items = [];
   for (const a of app.agents) {
@@ -2235,6 +2333,44 @@ function renderCheckup() {
     h("li", {}, h("span", { class: "dot", color: STATES[st].hex }), h("span", {}, h("b", {}, title), h("span", { class: "sub" }, sub)), h("span", {}))
   )));
 }
+
+const REVIEW = {
+  quiet: { name: "Quiet", hex: STATES.error.hex },
+  light: { name: "Light use", hex: STATES.needs_approval.hex },
+  new: { name: "New", hex: "#6366f1" },
+  active: { name: "Active", hex: STATES.working.hex },
+};
+
+function renderReview() {
+  const slot = $("review-slot");
+  if (!$("checkup").hidden) loadReview();
+  const d = reviewView.data;
+  const head = h("h3", {}, "Bot review, last 14 days");
+  if (!d) {
+    slot.replaceChildren(h("section", { class: "review" }, head, h("p", {}, reviewView.error || "Loading\u2026")));
+    return;
+  }
+  const pickable = (b) => ({ tabindex: "0", onclick: () => select(b.id, true, true), onkeydown: (e) => { if (e.key === "Enter") select(b.id, true, true); } });
+  const why = (b) => {
+    if (b.label === "quiet") return "No check-in for two weeks. Still needed? Click it, then Remove from office.";
+    if (b.label === "new") return `First seen ${dayName(b.firstSeen)}. ${b.runs} run${b.runs === 1 ? "" : "s"} so far.`;
+    const report = b.lastReport ? ` Last report ${new Date(b.lastReport).toLocaleDateString([], { month: "short", day: "numeric" })}.` : "";
+    return b.activeDays ? `Ran on ${b.activeDays} of 14 days, ${b.runs} run${b.runs === 1 ? "" : "s"}.${report}` : `Checked in, but no runs counted yet.${report}`;
+  };
+  const watch = d.bots.filter((b) => b.label !== "active");
+  const active = d.bots.filter((b) => b.label === "active");
+  const since = d.trackingSince > lastFortnight(d.today) ? h("p", { class: "usage-note" }, `Counting since ${dayName(d.trackingSince)}, so a bot may look lighter than it is until two weeks have passed.`) : null;
+  slot.replaceChildren(h("section", { class: "review" }, head,
+    h("ul", { class: "review-counts" }, Object.entries(REVIEW).map(([k, v]) => h("li", { color: v.hex }, h("b", {}, String(d.counts[k] ?? 0)), v.name))),
+    watch.length ? h("ul", { class: "checks" }, watch.map((b) => h("li", { class: "pick", ...pickable(b) },
+      h("span", { class: "dot", color: REVIEW[b.label].hex }),
+      h("span", {}, h("b", {}, b.name), " ", h("span", { class: "chip", color: REVIEW[b.label].hex }, REVIEW[b.label].name), h("span", { class: "sub" }, why(b))),
+      h("span", {})))) : h("p", { class: "ok" }, "Every bot ran on at least 5 of the last 14 days."),
+    active.length ? h("details", { class: "review-active" }, h("summary", {}, `${active.length} active bot${active.length === 1 ? "" : "s"}`),
+      h("ul", {}, active.map((b) => h("li", { class: "pick", ...pickable(b) }, h("span", {}, b.name), h("span", { class: "n" }, `${b.activeDays} of 14 days`))))) : null,
+    since));
+}
+const lastFortnight = (today) => new Date(Date.parse(`${today}T12:00:00Z`) - 13 * 86_400_000).toISOString().slice(0, 10);
 
 function renderList() {
   if (app.view !== "list" || isPhone) return;
@@ -2583,6 +2719,8 @@ document.querySelectorAll('[role="tab"]').forEach((tab) =>
       $(t.getAttribute("aria-controls")).hidden = !on;
     });
     $("filters").hidden = tab.id !== "tab-team";
+    if (tab.id === "tab-usage") renderUsage();
+    if (tab.id === "tab-checkup") renderReview();
   })
 );
 

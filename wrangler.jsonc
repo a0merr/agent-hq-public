@@ -34,6 +34,8 @@
 		// the morning summary on your phone: the hour it goes out (1-23, your time) or "off"
 		"SUMMARY_HOUR": "8",
 		"HQ_TZ": "America/New_York",
+		// the day the summary adds the 14-day bot review
+		"REVIEW_DAY": "Friday",
 		// this HQ's address (phone alerts sent by the cron say they come from here)
 		"HQ_URL": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev"
 	},

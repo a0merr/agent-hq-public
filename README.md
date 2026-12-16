@@ -8,7 +8,9 @@ Grok / cron bots  ─┼─ POST /api/checkin ─▶ Cloudflare Worker + D1 ◀�
 Python scripts    ─┘     (HQ_TOKEN)                                      (viewer password)
 ```
 
-<!-- Screenshot or GIF here, recorded with "Simulate work" on -->
+![Agent HQ: the 3D office, a live terminal for one Claude Code session, and its card](docs/agent-hq.png)
+
+*Simulated work, from the page's "Simulate work" button.*
 
 **Highlights**
 
@@ -16,6 +18,8 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - A real PowerShell on your PC inside the page, over an outbound-only WebSocket relay (a Durable Object). It needs two logins: Cloudflare Access, whose token the Worker verifies itself, and the viewer password.
 - Run now and Stop for Task Scheduler bots, plus missed-run detection and catch-up.
 - Phone alerts and a morning summary over Web Push, encrypted (RFC 8291) and signed (VAPID) with WebCrypto, no library.
+- Runs, tokens and cost per agent from Claude Code's OpenTelemetry metrics, and a 14-day review that flags bots nobody uses.
+- An Applications desk that reads a job-application tracker and alerts the day before a deadline.
 - `npm test` runs the real Worker against in-memory SQLite, fake WebSockets and a simulated phone.
 
 ## Set up (about 15 minutes)
@@ -303,6 +307,45 @@ the hour (`SUMMARY_HOUR`, or `"off"`) and time zone (`HQ_TZ`) in `wrangler.jsonc
 cron runs every hour at :30 and only sends in that hour, once a day. Each alert is encrypted for your phone, so the push
 service (Google, Apple or Mozilla) only passes it along. To stop, press **Turn off** on that phone.
 
+**Weekly bot review**: on Fridays the summary adds a 14-day review, and **Check-up** always shows it:
+each bot is **Active** (ran on 5+ of the last 14 days), **Light use** (1-4 days, or checked in with no
+runs), **Quiet** (no check-in for 14 days) or **New** (first seen this week). Quiet bots are worth
+removing or fixing. Change the day with `REVIEW_DAY` in `wrangler.jsonc` (default `Friday`).
+
+## Application deadlines
+
+`scripts\job_deadlines.py` keeps an **Applications** desk in the Career room. It reads the
+ai-job-search tracker (`job_search_tracker.csv`) every hour and shows how many applications are
+drafted but not submitted, and the next deadline. The day before a deadline (or the same day) the
+desk turns to "needs approval", so your phone gets one alert and the morning summary lists it.
+When the list changes it posts a table of them to the desk's Report button. It only reads the
+tracker: it never applies or contacts anyone.
+
+```powershell
+python scripts\job_deadlines.py --once        # check now and print what the desk will show
+powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Job deadlines"   # keep it running
+```
+
+Settings: `JOB_TRACKER` (the CSV's path, default `~\Documents\ai-job-search\job_search_tracker.csv`)
+and `DEADLINE_DAYS` (how far ahead counts as due, default 1).
+
+## Usage: runs and tokens per bot
+
+The **Usage** tab shows each bot's runs today or over 7 days. Runs are counted for every bot. For
+token counts and an API-price cost estimate from Claude Code, run this once on the PC:
+
+```powershell
+cd $HOME\Documents\agent-hq
+python scripts\enable_usage.py            # python scripts\enable_usage.py --remove  to stop
+```
+
+Then restart Claude Code. It turns on Claude Code's OpenTelemetry metrics in
+`%USERPROFILE%\.claude\settings.json` and sends them to `/api/checkin?type=otlp` about once a minute while
+a session is busy. The HQ keeps only token and cost numbers per session and day; prompts, code, file
+names and account details are dropped. `HQ_TOKEN` isn't written into settings.json: Claude Code asks
+`scripts\otel_headers.py` for it. The cost column is what the tokens would cost at API prices, not
+what a Claude plan charges.
+
 ## Start your bots automatically
 
 `scripts\autostart.ps1` adds Task Scheduler entries so your bots start in the background (no windows) every time you log in, and restart if they crash:
@@ -315,7 +358,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Remove   # und
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "PowerShell helper"   # just one, the others keep running
 ```
 
-It covers an example bot (`$HOME\my-bot\main.py`: point it at your own script) and the PowerShell helper. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script. Give a bot that serves a web page its `Port`, so a copy already running in another window isn't started twice.
+It covers an example bot (`$HOME\my-bot\main.py`: point it at your own script), the PowerShell helper and the Job deadlines desk. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script. Give a bot that serves a web page its `Port`, so a copy already running in another window isn't started twice.
 
 ## Statuses
 
@@ -368,10 +411,14 @@ scripts/hq_shell.py          lets the HQ's PowerShell panel reach your PC
 scripts/new-shell-token.ps1  makes the PC's SHELL_TOKEN
 scripts/new-push-keys.ps1    makes the phone-alert keys (VAPID_PUBLIC, VAPID_PRIVATE)
 scripts/agent_hq.py          check-ins, terminal lines and reports from Python bots
+scripts/job_deadlines.py     the Applications desk: drafted job applications and deadlines
+scripts/enable_usage.py      sends Claude Code's token counts to the Usage tab (otel_headers.py adds the token)
 src/shell.js                 PowerShell relay (Durable Object) and Access login check
 test/shell.mjs               PowerShell relay and login tests
 scripts/checkin.py           check-in helper for any bot
 test/smoke.mjs               API test with an in-memory database
 test/push.mjs                reports and phone alert tests
+test/usage.mjs               usage, token metrics and bot review tests
+test/job_deadlines.py        application deadlines desk test
 wrangler.jsonc               Cloudflare config
 ```
