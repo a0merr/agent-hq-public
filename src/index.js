@@ -5,6 +5,13 @@
 //                            hook payload or a plain {name, group, status, message}.
 //   GET    /api/status       all agents + recent activity (viewer cookie or Bearer HQ_TOKEN)
 //   DELETE /api/agents/:id   remove a desk (Bearer HQ_TOKEN or viewer cookie)
+//   POST   /api/checkin      ... a bot that's waiting on you can add "ask": {do, items: [{t, s, u}], link: {t, u}, more}:
+//                            what to do, the things waiting (picks, applications, emails) and a link; the desk's card
+//                            and Check-up show it until the bot reports something else
+//   POST   /api/agents/:id/seen  you've seen what it's waiting on: the desk goes idle, and the same
+//                            "needs approval" message from that bot doesn't bring it back (viewer login only)
+//   POST   /api/agents/:id/snooze  {for: "hour" | "tonight" | "morning" | "now"}: hides what it's waiting on until
+//                            then (viewer login only); the cron brings it back with a phone alert ("now" brings it back)
 //   POST   /api/log          terminal lines from a bot (Bearer HQ_TOKEN): {name or id, lines: [{k, t}]}
 //   GET    /api/log/:id      one agent's terminal lines (viewer cookie); ?after=<line id> for new ones only
 //   POST   /api/checkin?type=log|report  the same terminal lines, or a run's full report (Bearer HQ_TOKEN).
@@ -12,6 +19,9 @@
 //   GET    /api/reports/:id  an agent's last 10 reports (titles); GET /api/report/:n one report (viewer cookie)
 //   GET    /api/push/key | POST /api/push/subscribe | /unsubscribe | /test   phone alerts (viewer cookie)
 //   GET    /api/push/latest  what the newest phone alert says (the service worker shows it)
+//   GET    /api/pc           is your PC connected, and when was it last heard from (viewer cookie)
+//   GET    /api/quiet | POST {on, from, to}  quiet hours for phone alerts (hours 0-23 in HQ_TZ; set: viewer login only).
+//                            Alerts in quiet hours wait and come as one message when they end.
 //   POST   /api/login        {password} -> sets the viewer cookie
 //   POST   /api/logout       clears the viewer cookie
 //   GET    /api/health       {ok: true}
@@ -21,11 +31,21 @@
 //   POST   /api/checkin?type=otlp  Claude Code's (or Gemini CLI's) OpenTelemetry metrics as OTLP/JSON:
 //                            only token and cost counters are kept, by session (scripts/enable-usage.ps1)
 //   GET    /api/usage?days=1 runs, tokens and estimated cost per bot (today in HQ_TZ, or the last N days)
+//   POST   /api/limits/:id   {daily_usd: 5} sets a desk's daily spending limit (API prices); {daily_usd: null} removes it.
+//                            Viewer login only: the agent token can't change a limit. Passing one never stops a bot.
+//   POST   /api/checkin?type=money  your P&L ledger's summary, from scripts/money.py (Bearer HQ_TOKEN)
+//   GET    /api/money        that summary plus this month's API spending per bot (viewer cookie)
 //   GET    /api/review       each bot's last 14 days: active days, runs, reports; Active / Light use / Quiet / New
 //   GET    /api/summary      the morning summary: what needs you, missed runs, what ran overnight, new reports
 //   POST   /api/summary/send sends it to your phone now (it also goes out by itself at SUMMARY_HOUR, see wrangler.jsonc)
-//   GET    /api/tasks        your PC's "AgentHQ - ..." scheduled tasks; POST {action: run|stop, name}
-//                            runs or stops one (same login checks as PowerShell; the PC only touches its own tasks)
+//   GET    /api/tasks        your PC's "AgentHQ - ..." scheduled tasks; POST {action: run|restart|stop|log, name}
+//                            runs, restarts or stops one, or reads the end of its log (secrets hidden on the PC)
+//   POST   /api/item         {action: "applied", key}: Mark applied on a listed application (same login checks as
+//                            PowerShell; the PC sets that one tracker row's status to "applied", nothing else)
+//   POST   /api/bet          {ticker, side, price, contracts, fee, label, note, rid}: log a Kalshi bet you placed in your
+//                            P&L ledger on the PC (same login checks as PowerShell). It only logs; it never bets.
+//   POST   /api/open         {path, how: "open" | "reveal"}: opens a file a bot listed (a video, a thumbnail) on your
+//                            PC, or shows it in File Explorer (same login checks; the PC only opens viewer files in your user folder) (same login checks as PowerShell; the PC only touches its own tasks)
 //
 // Static files in /public are served by Cloudflare before this code runs.
 //
@@ -102,6 +122,9 @@ export default {
       if (pathname === "/api/shell/connect") return await shellPage(request, env, url);
       if (pathname === "/api/shell/status" && method === "GET") return await shellStatus(request, env, url);
       if (pathname === "/api/tasks" && (method === "GET" || method === "POST")) return await pcTasks(request, env, url);
+      if (pathname === "/api/open" && method === "POST") return await pcOpen(request, env, url);
+      if (pathname === "/api/item" && method === "POST") return await pcItem(request, env, url);
+      if (pathname === "/api/bet" && method === "POST") return await pcBet(request, env, url);
       if (!pathname.startsWith("/api/")) return json({ error: "Not found" }, 404);
       if (!env.DB) return json({ error: "D1 binding DB is missing. Check wrangler.jsonc." }, 500);
       zone = env.HQ_TZ || zone;
@@ -125,9 +148,18 @@ export default {
       if (pathname === "/api/push/subscribe" && method === "POST") return await pushSubscribe(request, env, url);
       if (pathname === "/api/push/unsubscribe" && method === "POST") return await pushUnsubscribe(request, env, url);
       if (pathname === "/api/push/test" && method === "POST") return await pushTest(request, env, url, ctx);
+      if (pathname === "/api/quiet" && (method === "GET" || method === "POST")) return await quietRoute(request, env, url);
+      if (pathname === "/api/pc" && method === "GET") return await pcRoute(request, env);
       if (pathname === "/api/summary" && method === "GET") return await summaryRoute(request, env);
       if (pathname === "/api/usage" && method === "GET") return await usageRoute(request, env, url);
       if (pathname === "/api/review" && method === "GET") return await reviewRoute(request, env);
+      if (pathname === "/api/money" && method === "GET") return await moneyRoute(request, env);
+      const lim = pathname.match(/^\/api\/limits\/([a-z0-9-]{1,64})$/);
+      if (lim && method === "POST") return await setLimit(request, env, url, lim[1]);
+      const seen = pathname.match(/^\/api\/agents\/([a-z0-9-]{1,64})\/seen$/);
+      if (seen && method === "POST") return await markSeen(request, env, url, seen[1]);
+      const snz = pathname.match(/^\/api\/agents\/([a-z0-9-]{1,64})\/snooze$/);
+      if (snz && method === "POST") return await snoozeRoute(request, env, url, snz[1]);
       if (pathname === "/api/summary/send" && method === "POST") return await summarySend(request, env, url);
       const log = pathname.match(/^\/api\/log\/([a-z0-9-]{1,64})$/);
       if (log && method === "GET") return await readLog(request, env, log[1], url);
@@ -139,14 +171,21 @@ export default {
     }
   },
 
-  // the cron in wrangler.jsonc: sends the morning summary to your phone once a day
-  // and, every hour, sweeps away sessions that closed without saying so
+  // the cron in wrangler.jsonc (every 15 minutes): brings back snoozed desks, sweeps away sessions that
+  // closed without saying so, sends the morning summary to your phone once a day, after quiet hours
+  // sends one message about what came up during them, tells you when your PC has been offline a while,
+  // and when a scheduled bot misses a run while the PC is on (it probably stopped)
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       if (env.DB) {
         await ensureSchema(env.DB).then(() => cleanupSessions(env.DB, Date.now(), env)).catch((err) => console.error("session sweep", err));
+        await wakeSnoozed(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("snooze", err));
       }
-      return morningSummary(env, event.scheduledTime).catch((err) => console.error("morning summary", err));
+      const summary = await morningSummary(env, event.scheduledTime).catch((err) => console.error("morning summary", err));
+      await quietCatchup(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("quiet hours", err));
+      await pcWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc watch", err));
+      await missedWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("missed runs", err));
+      return summary;
     })());
   },
 };
@@ -233,6 +272,7 @@ async function ensureSchema(db) {
     ),
     db.prepare("CREATE TABLE IF NOT EXISTS otel_last (k TEXT PRIMARY KEY, v REAL NOT NULL, ts INTEGER NOT NULL)"),
     db.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS limits (agent_id TEXT PRIMARY KEY, daily_usd REAL NOT NULL, updated INTEGER NOT NULL)"),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS push_msgs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -305,7 +345,8 @@ async function checkin(request, env, url, ctx) {
   const type = url.searchParams.get("type");
   if (type === "log") return writeLog(request, env);
   if (type === "report") return writeReport(request, env);
-  if (type === "otlp") return writeOtlp(request, env);
+  if (type === "otlp") return writeOtlp(request, env, ctx);
+  if (type === "money") return writeMoney(request, env);
 
   let body;
   try {
@@ -441,7 +482,7 @@ async function checkin(request, env, url, ctx) {
       };
     }
     const res = await upsert(env.DB, rec, now, true, alertStates(env));
-    if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), sendPush(env, rec, url.origin)]));
+    if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), alertPush(env, rec, url.origin, now)]));
     // a closed session leaves the office (its Activity history stays), unless another session
     // in the same folder is still in use
     if (ev === "SessionEnd" && !KEEP_DESK_ON_END.has(String(body.reason || "").toLowerCase())) {
@@ -467,6 +508,13 @@ async function checkin(request, env, url, ctx) {
     status: state,
     message: clean(body.message, 140),
     info: { note: body.detail ? redact(clean(body.detail, 500), 500) : undefined },
+    // "hold": true keeps a needs_approval desk waiting until you mark it seen or the bot reports
+    // something else, instead of going idle after STICKY_HOURS (for work that waits on you for days)
+    hold: body.hold === true,
+    ask: cleanAsk(body.ask),
+    list: cleanList(body.list),
+    // "alert_every_min": 120 sends this desk's phone alert at most once per 120 minutes (busy bots, like a scanner)
+    alertEveryMs: Math.min(Math.max(Number(body.alert_every_min) || 0, 0), 1440) * 60_000 || undefined,
   };
   // scheduled bots say when they run next; Check-up flags the bot if that run doesn't happen
   const next = Number(body.next_run);
@@ -475,7 +523,7 @@ async function checkin(request, env, url, ctx) {
     rec.info.schedule = clean(body.schedule, 60) || undefined;
   }
   const res = await upsert(env.DB, rec, now, false, alertStates(env));
-  if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), sendPush(env, rec, url.origin)]));
+  if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), alertPush(env, rec, url.origin, now)]));
   // every new status update is also a terminal line, so plain bots get a terminal too
   // ("log": false skips it, for heartbeats that only keep the desk fresh)
   if (env.TERMINAL !== "false" && body.log !== false && !res.same) {
@@ -489,16 +537,23 @@ async function checkin(request, env, url, ctx) {
 }
 
 const CHECKIN_KIND = { working: "say", needs_approval: "ask", answered: "stop", error: "error", idle: "end" };
-const STATUS_TEXT = { working: "Working", needs_approval: "Needs approval", answered: "Done", error: "Error", idle: "Idle" };
+const STATUS_TEXT = { working: "Working", needs_approval: "Waiting on you", answered: "Done", error: "Error", idle: "Idle" };
 
 async function status(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   const now = Date.now();
   if (Math.random() < 0.05) await cleanupSessions(env.DB, now, env);
-  const [agents, events] = await env.DB.batch([
+  const [agents, events, limRows, overRows] = await env.DB.batch([
     env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents ORDER BY grp, name"),
     env.DB.prepare("SELECT agent_id, name, status, message, ts FROM events ORDER BY id DESC LIMIT 60"),
+    env.DB.prepare("SELECT agent_id, daily_usd FROM limits"),
+    env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE ?").bind(limitKey("%", dayKey(now))),
   ]);
+  const overLimit = {};
+  for (const r of overRows.results) {
+    const v = parseDetail(r.v);
+    overLimit[r.k.slice(6, -11)] = { spent: Number(v.spent) || 0, limit: Number(v.limit) || 0 };
+  }
   return json({
     title: env.HQ_TITLE || "Agent HQ",
     now,
@@ -520,6 +575,9 @@ async function status(request, env) {
       message: e.message,
       ts: e.ts,
     })),
+    limits: Object.fromEntries(limRows.results.map((l) => [l.agent_id, l.daily_usd])),
+    defaultLimit: defaultLimit(env) || null,
+    overLimit,
   });
 }
 
@@ -560,12 +618,25 @@ function logout() {
 
 // ---------- data ----------
 
+export const seenText = (m) => clean(`Seen: ${m || "waiting on you"}`, 140);
+
 async function upsert(db, r, now, throttle, alertOn = new Set()) {
   const prev = await db.prepare("SELECT status, message, updated_at, detail FROM agents WHERE id = ?").bind(r.id).first();
-  const changed = !prev || prev.status !== r.status;
-  const same = !!prev && !changed && prev.message === r.message;
   // detail: newest facts win, earlier ones (folder, session) are kept; steps is a short history
   const old = parseDetail(prev?.detail);
+  // you marked this exact request seen: a bot that repeats it (hourly checks do) stays quiet
+  if (r.status === "needs_approval" && old.seen?.m && old.seen.m === r.message) {
+    r = { ...r, status: "idle", message: seenText(r.message), hold: false };
+  }
+  // you snoozed this exact request: a bot that repeats it stays snoozed until the snooze ends
+  let snooze = null;
+  const sz = old.snooze;
+  if (r.status === "needs_approval" && sz?.m === r.message && now < sz.until) {
+    snooze = { ...sz, hold: !!r.hold, ask: r.ask || sz.ask }; // the latest list comes back with it
+    r = { ...r, status: "idle", message: sz.text || r.message, hold: false, ask: undefined };
+  }
+  const changed = !prev || prev.status !== r.status;
+  const same = !!prev && !changed && prev.message === r.message;
   const newFact = Object.entries(r.info || {}).some(([k, v]) => v && typeof v === "string" && old[k] !== v);
   if (throttle && same && !newFact && now - prev.updated_at < HOOK_THROTTLE_MS) return { result: "throttled", alert: false, same };
 
@@ -575,6 +646,16 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
   for (const [k, v] of Object.entries(r.info || {})) if (v) detail[k] = v;
   if (r.info && "target" in r.info && !r.info.target) delete detail.target;
   if (r.info && "note" in r.info && !r.info.note) delete detail.note; // a check-in without a note clears the old one
+  if (r.hold && r.status === "needs_approval") detail.hold = true;
+  else delete detail.hold;
+  // what it's waiting on lasts as long as the request does (Claude Code hooks never send one)
+  if (r.status === "needs_approval" && r.ask) detail.ask = r.ask;
+  else delete detail.ask;
+  if (r.status === "needs_approval" && detail.seen?.m !== r.message) delete detail.seen; // something new to see
+  if (snooze) detail.snooze = snooze;
+  else delete detail.snooze; // it reported something else, or the snooze is over
+  if (r.list) detail.list = r.list; // a list the card shows whatever the status; a check-in without one clears it
+  else delete detail.list;
   for (const k of r.clear || []) delete detail[k];
   const steps = Array.isArray(old.steps) ? old.steps : [];
   if (changed || !steps.length || steps[0].m !== r.message) steps.unshift({ t: now, s: r.status, m: r.message });
@@ -584,7 +665,7 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
     detail.tasks = [...recent, r.addTask].slice(-5);
   }
   const last = old.alert;
-  const alert = changed && alertOn.has(r.status) && !(last && last.s === r.status && now - last.t < ALERT_COOLDOWN_MS);
+  const alert = changed && alertOn.has(r.status) && !(last && last.s === r.status && now - last.t < (r.alertEveryMs || ALERT_COOLDOWN_MS));
   if (alert) detail.alert = { s: r.status, t: now };
 
   const stmts = [
@@ -746,6 +827,71 @@ async function readLog(request, env, id, url) {
 
 // ---------- reports ----------
 
+// ---------- money: the P&L ledger's summary (scripts/money.py) and API spending ----------
+// Amounts are whole cents; prices are 0 to 1. Everything is cleaned and capped, so a bad send can't break the tab.
+
+const cents = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0);
+const numOrNull = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+const firstN = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
+const moneyTotals = (t) => ({ income: cents(t?.income), expenses: cents(t?.expenses), bets: cents(t?.bets), net: cents(t?.net),
+  hours: Math.round((numOrNull(t?.hours) || 0) * 100) / 100 });
+const moneyBet = (b) => ({ system: clean(b?.system, 40), market: clean(b?.market, 120), side: clean(b?.side, 12),
+  price: numOrNull(b?.price), stake: cents(b?.stake), status: clean(b?.status, 10), pnl: numOrNull(b?.pnl) === null ? null : cents(b.pnl),
+  date: clean(b?.date, 10) });
+
+export function cleanMoney(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = (r) => (r && typeof r === "object" ? {
+    wins: cents(r.wins), losses: cents(r.losses), voids: cents(r.voids), open: cents(r.open), openStake: cents(r.openStake),
+    staked: cents(r.staked), roi: numOrNull(r.roi), roiLo: numOrNull(r.roiLo), roiHi: numOrNull(r.roiHi),
+    verdict: clean(r.verdict, 90), brierModel: numOrNull(r.brierModel), brierMarket: numOrNull(r.brierMarket),
+  } : null);
+  return {
+    updated: cents(raw.updated) || Date.now(),
+    month: /^\d{4}-\d{2}$/.test(String(raw.month)) ? String(raw.month) : "",
+    monthTotal: moneyTotals(raw.monthTotal),
+    allTotal: moneyTotals(raw.allTotal),
+    systems: firstN(raw.systems, 40).map((x) => ({ name: clean(x?.name, 40), month: moneyTotals(x?.month), all: moneyTotals(x?.all), record: record(x?.record) }))
+      .filter((x) => x.name),
+    open: firstN(raw.open, 30).map(moneyBet).filter((b) => b.market),
+    recent: firstN(raw.recent, 15).map(moneyBet).filter((b) => b.market),
+  };
+}
+
+// POST /api/checkin?type=money
+async function writeMoney(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Body must be JSON." }, 400);
+  }
+  const money = cleanMoney(body);
+  if (!money) return json({ error: "Send the ledger summary as a JSON object." }, 400);
+  const text = JSON.stringify(money);
+  if (text.length > 120_000) return json({ error: "That summary is too big." }, 413);
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('money', ?)").bind(text).run();
+  return json({ ok: true });
+}
+
+// GET /api/money
+async function moneyRoute(request, env) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  const now = Date.now();
+  const row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'money'").first();
+  let money = null;
+  try {
+    money = row ? JSON.parse(row.v) : null;
+  } catch {
+    money = null;
+  }
+  // this month so far, in HQ_TZ, at API prices
+  const usage = await usageReport(env, Number(dayKey(now).slice(8)) || 1, now);
+  const spend = usage.rows.filter((r) => r.cost > 0).map((r) => ({ id: r.id, name: r.name, system: r.system, cost: r.cost }))
+    .sort((a, b) => b.cost - a.cost);
+  return json({ money, spend: { from: usage.from, to: usage.to, total: usage.total.cost, rows: spend } });
+}
+
 const REPORTS_KEPT = 10;
 
 // POST /api/checkin?type=report  {name or id, title, body}  a run's full report (Markdown)
@@ -858,12 +1004,244 @@ async function pushTest(request, env, url, ctx) {
   return json({ ok: true, sent });
 }
 
+// Shortens to n characters at a word break, with an ellipsis, so a phone never cuts a word in half.
+export function clip(value, n) {
+  const t = clean(value, 2000);
+  if (t.length <= n) return t;
+  const cut = t.slice(0, n - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > n * 0.5 ? cut.slice(0, space) : cut).replace(/[\s,;:.\u2013\u2014-]+$/, "")}\u2026`;
+}
+const firstSentence = (t) => (String(t || "").match(/^.*?[.!?](?=\s|$)/) || [String(t || "")])[0].trim();
+const endStop = (t) => (!t || /[.!?\u2026]$/.test(t) ? t : `${t}.`);
+
+// What a phone alert says. The title is what happened, in the bot's words; the body says which bot
+// and what to do about it, and how much is waiting behind the tap.
+export function alertMessage(rec) {
+  const name = clean(rec.name, 60) || "A bot";
+  const msg = clean(rec.message, 300);
+  const ask = rec.ask;
+  switch (rec.status) {
+    case "needs_approval": {
+      if (ask) {
+        const n = (ask.items?.length || 0) + (ask.more || 0);
+        const todo = firstSentence(ask.do) || "It's waiting on you.";
+        const tap = n > 1 ? `Tap to see all ${n}.` : n === 1 ? "Tap to see it." : "Tap to open it.";
+        return { title: clip(msg || `${name} is waiting on you`, 70), body: clip(`${name}: ${endStop(todo)} ${tap}`, 180) };
+      }
+      const how = rec.system === "Claude Code" ? "Approve or deny it in its session." : "Tap to see what it needs.";
+      return { title: clip(`${name} is waiting on you`, 70), body: clip(msg ? `${endStop(msg)} ${how}` : how, 180) };
+    }
+    case "error":
+      return { title: clip(`${name} stopped with an error`, 70), body: clip(`${endStop(msg) || "It didn't say why."} Tap to see its terminal.`, 180) };
+    case "answered":
+      return { title: clip(`${name} finished`, 70), body: clip(msg || "Tap to see what it did.", 180) };
+    case "test":
+      return { title: "Phone alerts are on", body: "You'll get one when a bot is waiting on you or stops with an error, and a summary each morning." };
+    default:
+      return { title: clip(`${name}: ${(STATUS_TEXT[rec.status] || rec.status || "").toLowerCase()}`, 70), body: clip(msg, 180) };
+  }
+}
+
+// ---------- quiet hours ----------
+// Phone alerts that come up in quiet hours wait, and come as one message when quiet hours end (unless the
+// morning summary already covered them). Discord alerts, the morning summary and test alerts aren't held.
+export const QUIET_DEFAULT = { on: true, from: 23, to: 7 };
+const hourOk = (v) => Number.isInteger(v) && v >= 0 && v <= 23;
+
+async function quietSettings(env) {
+  const row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'quiet'").first().catch(() => null);
+  try {
+    const q = JSON.parse(row?.v || "null");
+    if (q && typeof q.on === "boolean" && hourOk(q.from) && hourOk(q.to)) return q;
+  } catch { /* fall through */ }
+  return { ...QUIET_DEFAULT };
+}
+
+export function isQuiet(q, now, tz = "America/New_York") {
+  if (!q?.on || q.from === q.to) return false;
+  const h = Number(localParts(now, tz).hour) % 24;
+  return q.from < q.to ? h >= q.from && h < q.to : h >= q.from || h < q.to;
+}
+
+// A status alert (waiting on you, stopped with an error): to the phone now, or held for after quiet hours.
+async function alertPush(env, rec, origin, now = Date.now()) {
+  await ensureSchema(env.DB);
+  if (!isQuiet(await quietSettings(env), now, env.HQ_TZ || "America/New_York")) return sendPush(env, rec, origin);
+  const row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'quiet_held'").first();
+  let held = [];
+  try { held = JSON.parse(row?.v || "[]"); } catch { held = []; }
+  if (!Array.isArray(held)) held = [];
+  held = [...held.filter((x) => x && x.id !== rec.id), { id: rec.id, name: clean(rec.name, 60), status: rec.status, t: now }].slice(-50);
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet_held', ?)").bind(JSON.stringify(held)).run();
+  return 0;
+}
+
+// Called by the cron: once quiet hours are over, one message about what still needs you.
+export async function quietCatchup(env, now = Date.now()) {
+  if (!env.DB) return "off";
+  await ensureSchema(env.DB);
+  const tz = env.HQ_TZ || "America/New_York";
+  if (isQuiet(await quietSettings(env), now, tz)) return "quiet";
+  const row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'quiet_held'").first();
+  if (!row) return "nothing held";
+  await env.DB.prepare("DELETE FROM meta WHERE k = 'quiet_held'").run();
+  let held = [];
+  try { held = JSON.parse(row.v); } catch { held = []; }
+  if (!Array.isArray(held) || !held.length) return "nothing held";
+  const first = Math.min(...held.map((x) => Number(x.t) || now));
+  const summary = await env.DB.prepare("SELECT 1 FROM push_msgs WHERE tag LIKE 'summary-%' AND ts >= ? LIMIT 1").bind(first).first();
+  if (summary) return "the morning summary covered it";
+  // only what still needs you
+  const ids = [...new Set(held.map((x) => String(x.id)))].slice(0, 50);
+  const rows = (await env.DB.prepare(`SELECT id, name, status, updated_at, detail FROM agents WHERE id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all()).results;
+  const waiting = [];
+  const errors = [];
+  for (const a of rows) {
+    const st = liveState(a, now, env);
+    if (st === "needs_approval") waiting.push(a.name);
+    else if (st === "error") errors.push(a.name);
+  }
+  const n = waiting.length + errors.length;
+  if (!n) return "all handled";
+  const body = [
+    waiting.length ? `Waiting on you: ${nameList(waiting)}.` : "",
+    errors.length ? `Stopped with an error: ${nameList(errors)}.` : "",
+  ].filter(Boolean).join(" ");
+  const sent = await pushMessage(env, {
+    title: `While alerts were quiet: ${plural(n, "thing")} ${n === 1 ? "needs" : "need"} you`,
+    body: clip(`${body} Tap to see them in Check-up.`, 180),
+    url: "/?tab=checkup",
+    tag: "quiet",
+  }, env.HQ_URL || "https://agent-hq.example");
+  return `sent to ${sent}`;
+}
+
+// GET /api/quiet: the settings (any viewer); POST {on, from, to}: change them (a logged-in person only)
+async function quietRoute(request, env, url) {
+  await ensureSchema(env.DB);
+  if (request.method === "POST") {
+    const denied = await personOnly(request, env, url);
+    if (denied) return denied;
+    const body = await request.json().catch(() => ({}));
+    const q = { on: body.on === true, from: Number(body.from), to: Number(body.to) };
+    if (!hourOk(q.from) || !hourOk(q.to)) return json({ error: "Send {on: true|false, from: 0-23, to: 0-23}." }, 400);
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").bind(JSON.stringify(q)).run();
+  } else if (!(await isViewer(request, env))) {
+    return json({ error: "Log in to see the office." }, 401);
+  }
+  const q = await quietSettings(env);
+  return json({ ...q, now: isQuiet(q, Date.now(), env.HQ_TZ || "America/New_York") });
+}
+
+// ---------- is your PC there? ----------
+// The PowerShell helper (scripts/hq_shell.py) keeps a connection to the relay and says "ping" every minute.
+async function pcPresence(env) {
+  const p = await (await relayStub(env).fetch("https://relay/status")).json();
+  return { online: !!p.pc, seen: Number(p.seen) || null };
+}
+
+// GET /api/pc: {on, online, seen} for the page's "PC offline" warning
+async function pcRoute(request, env) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  if (!shellOn(env)) return json({ on: false });
+  try {
+    return json({ on: true, ...(await pcPresence(env)) });
+  } catch {
+    return json({ on: true, online: false, seen: null, error: "The relay isn't reachable right now." });
+  }
+}
+
+// Called by the cron: one phone alert when your PC has been offline for PC_OFFLINE_HOURS (3 by default,
+// "off" for none), once per time it goes offline, and not in quiet hours (it comes after them instead).
+export async function pcWatch(env, now = Date.now()) {
+  if (!shellOn(env) || !env.DB || String(env.PC_OFFLINE_HOURS ?? "").toLowerCase() === "off") return "off";
+  const hours = Math.max(0.25, num(env.PC_OFFLINE_HOURS, 3));
+  let p;
+  try {
+    p = await pcPresence(env);
+  } catch {
+    return "relay unreachable";
+  }
+  await ensureSchema(env.DB);
+  if (p.online) {
+    await env.DB.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+    return "online";
+  }
+  if (!p.seen) return "never seen";
+  if (now - p.seen < hours * 3600_000) return "not long";
+  const told = await env.DB.prepare("SELECT v FROM meta WHERE k = 'pc_alerted'").first();
+  if (Number(told?.v) === p.seen) return "already told";
+  const tz = env.HQ_TZ || "America/New_York";
+  if (isQuiet(await quietSettings(env), now, tz)) return "quiet";
+  const day = (t) => localTime(t, tz, { year: "numeric", month: "numeric", day: "numeric" });
+  const since = localTime(p.seen, tz, day(p.seen) === day(now)
+    ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+  const gone = Math.floor((now - p.seen) / 3600_000);
+  const sent = await pushMessage(env, {
+    title: gone >= 1 ? `Your PC has been offline for ${plural(gone, "hour")}` : "Your PC is offline",
+    body: `Not connected since ${since}, so the bots on it aren't running. It may be asleep, off or without internet.`,
+    url: "/?tab=checkup",
+    tag: "pc",
+  }, env.HQ_URL || "https://agent-hq.example");
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('pc_alerted', ?)").bind(String(p.seen)).run();
+  return `sent to ${sent}`;
+}
+
+// The run a scheduled bot said was next (its check-in's next_run), if it came and went with no
+// check-in: 30 minutes' grace, and never while the bot is working. The page uses the same rule.
+const MISSED_GRACE_MS = 30 * 60_000;
+export function missedRun(a, detail, now, env = {}) {
+  const next = Number(detail?.nextRun);
+  return next > 0 && now > next + MISSED_GRACE_MS && a.updated_at < next && liveState(a, now, env) !== "working" ? next : 0;
+}
+
+// A scheduled bot missed a run while your PC is on, so the bot itself probably stopped (pcWatch covers
+// a PC that's off or asleep). One phone alert per missed run, held through quiet hours, and only once
+// the PC has been back 30 minutes, so bots catching up after it wakes aren't flagged.
+export async function missedWatch(env, now = Date.now()) {
+  if (!shellOn(env) || !env.DB) return "off";
+  let p;
+  try {
+    p = await pcPresence(env);
+  } catch {
+    return "relay unreachable";
+  }
+  await ensureSchema(env.DB);
+  if (!p.online) {
+    await env.DB.prepare("DELETE FROM meta WHERE k = 'pc_up'").run();
+    return "pc offline";
+  }
+  const up = await env.DB.prepare("SELECT v FROM meta WHERE k = 'pc_up'").first();
+  if (!up) await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('pc_up', ?)").bind(String(now)).run();
+  if (!up || now - Number(up.v) < MISSED_GRACE_MS) return "pc just came back";
+  const [agentRows, toldRows] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name, status, message, updated_at, detail FROM agents ORDER BY name"),
+    env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'missed:%'"),
+  ]);
+  const told = new Map(toldRows.results.map((r) => [r.k.slice(7), Number(r.v)]));
+  const missed = agentRows.results.map((a) => ({ a, next: missedRun(a, parseDetail(a.detail), now, env) }))
+    .filter((m) => m.next && parseDetail(m.a.detail).kind !== "subagent" && told.get(m.a.id) !== m.next);
+  if (!missed.length) return "none";
+  const tz = env.HQ_TZ || "America/New_York";
+  if (isQuiet(await quietSettings(env), now, tz)) return "quiet";
+  const at = (t) => localTime(t, tz, { hour: "numeric", minute: "2-digit" });
+  const one = missed.length === 1 ? missed[0] : null;
+  const sent = await pushMessage(env, {
+    title: one ? `${one.a.name} missed its ${at(one.next)} run` : `${missed.length} bots missed a run`,
+    body: (one ? "" : `${missed.map((m) => m.a.name).join(", ")}. `)
+      + "Your PC is on, so it has probably stopped. Tap to see it; Read log shows why and Restart starts it again.",
+    url: one ? `/?agent=${encodeURIComponent(one.a.id)}` : "/?tab=checkup",
+    tag: "missed",
+  }, env.HQ_URL || "https://agent-hq.example");
+  await env.DB.batch(missed.map((m) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(`missed:${m.a.id}`, String(m.next))));
+  return `sent to ${sent}`;
+}
+
 // Sends one alert to every subscribed phone or browser. Returns how many push services accepted it.
 export async function sendPush(env, rec, origin) {
-  const [, verb] = ALERT_TEXT[rec.status] ?? ["", rec.status === "test" ? "says hi" : rec.status];
   return pushMessage(env, {
-    title: clean(`${rec.name} ${verb}`, 80),
-    body: clean(rec.message, 180),
+    ...alertMessage(rec),
     url: rec.id ? `/?agent=${encodeURIComponent(rec.id)}` : "/",
     tag: rec.id || "hq",
   }, origin);
@@ -913,7 +1291,7 @@ function otelAttrs(list) {
 
 // POST /api/checkin?type=otlp  OTLP/JSON metrics. Keeps only *.token.usage (by type) and *.cost.usage,
 // per session and day. Everything else (models, tool names, any account fields) is dropped.
-async function writeOtlp(request, env) {
+async function writeOtlp(request, env, ctx) {
   if (!(request.headers.get("Content-Type") || "").includes("json")) {
     return json({ error: "Send OTLP as JSON: set OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/json." }, 415);
   }
@@ -974,10 +1352,18 @@ async function writeOtlp(request, env) {
     ).bind(day, session, kind, v);
   });
   for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  // sessions that just spent money: did their desk pass its daily limit?
+  const spent = [...new Set([...adds].filter(([key, v]) => v > 0 && key.endsWith("|cost")).map(([key]) => key.split("|")[0]))];
+  if (spent.length) {
+    const p = checkLimits(env, spent, now, new URL(request.url).origin).catch((err) => console.error("limits", err));
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
+    else await p;
+  }
   if (Math.random() < 0.02) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM otel_last WHERE ts < ?").bind(now - 7 * 86_400_000),
       env.DB.prepare("DELETE FROM sessions WHERE ts < ?").bind(now - 90 * 86_400_000),
+      env.DB.prepare("DELETE FROM meta WHERE k LIKE 'limit:%' AND substr(k, -10) < ?").bind(dayKey(now - 14 * 86_400_000)),
     ]);
   }
   return json({}); // an empty ExportMetricsServiceResponse = accepted
@@ -988,7 +1374,7 @@ const TOKEN_KINDS = ["input", "output", "cacheRead", "cacheCreation"];
 export async function usageReport(env, days = 1, now = Date.now()) {
   const keys = lastDays(days, now);
   const marks = keys.map(() => "?").join(",");
-  const [agentRows, actRows, tokRows] = await env.DB.batch([
+  const [agentRows, actRows, tokRows, limRows] = await env.DB.batch([
     env.DB.prepare("SELECT id, name, grp, system, detail FROM agents"),
     env.DB.prepare(`SELECT agent_id, SUM(runs) AS runs FROM activity WHERE day IN (${marks}) GROUP BY agent_id`).bind(...keys),
     env.DB.prepare(
@@ -996,8 +1382,11 @@ export async function usageReport(env, days = 1, now = Date.now()) {
        FROM token_usage t LEFT JOIN sessions s ON s.session_id = t.session_id
        WHERE t.day IN (${marks}) GROUP BY COALESCE(s.agent_id, ''), t.kind`
     ).bind(...keys),
+    env.DB.prepare("SELECT agent_id, daily_usd FROM limits"),
   ]);
   const agents = new Map(agentRows.results.map((a) => [a.id, a]));
+  const limits = new Map(limRows.results.map((l) => [l.agent_id, l.daily_usd]));
+  const fallback = defaultLimit(env);
   const rows = new Map();
   const row = (id) => {
     if (!rows.has(id)) {
@@ -1018,18 +1407,292 @@ export async function usageReport(env, days = 1, now = Date.now()) {
     }
   }
   const list = [...rows.values()].filter((r) => !r.sub && (r.runs || r.total || r.cost))
-    .map(({ sub, ...r }) => ({ ...r, cost: Math.round(r.cost * 10000) / 10000 }))
+    .map(({ sub, ...r }) => {
+      const limit = r.id ? limits.get(r.id) ?? (fallback || null) : null;
+      // a daily limit compares with one day only
+      return { ...r, cost: Math.round(r.cost * 10000) / 10000, limit, over: days === 1 && !!limit && r.cost >= limit };
+    })
     .sort((a, b) => b.total - a.total || b.runs - a.runs || a.name.localeCompare(b.name));
   const total = list.reduce((t, r) => ({ runs: t.runs + r.runs, total: t.total + r.total, cost: t.cost + r.cost }), { runs: 0, total: 0, cost: 0 });
   total.cost = Math.round(total.cost * 10000) / 10000;
   const tracking = await env.DB.prepare("SELECT COUNT(*) AS n FROM token_usage").first();
-  return { days, from: keys.at(-1), to: keys[0], tz: zone, rows: list, total, kinds: TOKEN_KINDS, tokensOn: (tracking?.n ?? 0) > 0 };
+  return { days, from: keys.at(-1), to: keys[0], tz: zone, rows: list, total, kinds: TOKEN_KINDS, tokensOn: (tracking?.n ?? 0) > 0, defaultLimit: fallback || null };
 }
 
 async function usageRoute(request, env, url) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   const days = Math.min(30, Math.max(1, Math.floor(Number(url.searchParams.get("days")) || 1)));
   return json(await usageReport(env, days));
+}
+
+// ---------- daily spending limits ----------
+// A limit is US dollars a day at API prices (Claude Code's cost counter), per desk, per day in HQ_TZ.
+// It is kept by desk id, so it outlives the desk. Passing it never stops a bot: you get one phone alert
+// per bot per day, a line in its terminal, a Check-up item and a line in the next morning summary.
+// DAILY_LIMIT_USD (off unless set) is the limit for desks that have none of their own.
+
+const ASK_ITEMS = 25;
+const askUrl = (u) => {
+  const s = String(u ?? "").trim();
+  return /^https?:\/\/[^\s"'<>]{1,600}$/i.test(s) ? s : "";
+};
+// A waiting bot's "ask": what to do, the things waiting (each a line, a second line and a link) and one
+// main link. Only http(s) links are kept; text is cleaned and secrets hidden like everything else.
+export const ITEM_ACTIONS = ["applied"];
+
+// {title, items}: like an ask's items, shown on the card whatever the status (the Applications desk's "To submit")
+export function cleanList(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const items = cleanAsk({ items: raw.items, more: raw.more });
+  if (!items?.items) return undefined;
+  return { title: clean(raw.title, 40) || "List", ...items };
+}
+
+export function cleanAsk(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const items = (Array.isArray(raw.items) ? raw.items : []).slice(0, ASK_ITEMS).map((it) => {
+    const item = { t: redact(it?.t ?? it?.text ?? "", 140) };
+    const sub = redact(it?.s ?? it?.sub ?? "", 200);
+    const url = askUrl(it?.u ?? it?.url);
+    const file = [it?.f ?? it?.file, sub].map((x) => String(x ?? "").trim()).find((x) => WIN_PATH.test(x));
+    if (sub) item.s = sub;
+    if (url) item.u = url;
+    if (file) item.f = file; // a file on your PC: its card gets Open and Show in folder
+    const act = String(it?.a ?? "");
+    const key = String(it?.k ?? "");
+    if (ITEM_ACTIONS.includes(act) && /^[a-f0-9]{16}$/.test(key)) Object.assign(item, { a: act, k: key }); // Mark applied
+    return item;
+  }).filter((it) => it.t);
+  const ask = {};
+  if (items.length) ask.items = items;
+  const todo = redact(raw.do ?? "", 300);
+  if (todo) ask.do = todo;
+  const linkUrl = askUrl(raw.link?.u ?? raw.link?.url);
+  if (linkUrl) ask.link = { t: redact(raw.link?.t ?? raw.link?.text ?? "", 60) || "Open", u: linkUrl };
+  const more = Math.round(Number(raw.more));
+  if (Number.isFinite(more) && more > 0) ask.more = Math.min(more, 99_999);
+  return Object.keys(ask).length ? ask : undefined;
+}
+
+// POST /api/agents/:id/seen  from the card's "Mark seen" button
+async function markSeen(request, env, url, id) {
+  // a logged-in person only: a bot holding the agent token can't dismiss its own request
+  const denied = await personOnly(request, env, url);
+  if (denied) return denied;
+  const a = await env.DB.prepare("SELECT name, status, message, detail FROM agents WHERE id = ?").bind(id).first();
+  if (!a) return json({ error: "That desk isn't in the office any more." }, 404);
+  if (a.status !== "needs_approval") return json({ ok: true, status: a.status, message: a.message });
+  const now = Date.now();
+  const detail = parseDetail(a.detail);
+  const message = seenText(a.message);
+  detail.seen = { m: a.message, t: now };
+  delete detail.hold;
+  delete detail.ask;
+  delete detail.alert;
+  const steps = Array.isArray(detail.steps) ? detail.steps : [];
+  detail.steps = [{ t: now, s: "idle", m: message }, ...steps].slice(0, KEEP_STEPS);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE agents SET status = 'idle', message = ?, updated_at = ?, detail = ? WHERE id = ?")
+      .bind(message, now, JSON.stringify(detail), id),
+    env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(id, a.name, message, now),
+  ]);
+  await addLog(env.DB, [{ a: id, k: "end", t: "You marked this seen" }], now);
+  return json({ ok: true, status: "idle", message });
+}
+
+// ---------- snooze ----------
+// The time a local clock in tz shows as y-mo-d h:mi.
+function zonedTime(tz, y, mo, d, h, mi) {
+  const want = Date.UTC(y, mo - 1, d, h, mi);
+  let t = want;
+  for (let i = 0; i < 3; i++) {
+    const p = localParts(t, tz);
+    t += want - Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute);
+  }
+  return t;
+}
+
+// When a snooze ends: "hour" in an hour; "tonight" at 7 PM today; "morning" at the next morning summary
+// (half past SUMMARY_HOUR, 8:30 AM by default), which lists it, so that one comes back without its own alert.
+export function snoozeUntil(choice, now, env = {}) {
+  const tz = env.HQ_TZ || "America/New_York";
+  const p = localParts(now, tz);
+  const at = (q, h, mi) => zonedTime(tz, +q.year, +q.month, +q.day, h, mi);
+  if (choice === "hour") return { until: now + 3600_000, quiet: false };
+  if (choice === "tonight") {
+    const t = at(p, 19, 0);
+    return t > now + 15 * 60_000 ? { until: t, quiet: false } : null;
+  }
+  if (choice === "morning") {
+    const on = String(env.SUMMARY_HOUR ?? "8").toLowerCase() !== "off";
+    const hour = on ? Math.min(23, Math.max(0, num(env.SUMMARY_HOUR, 8))) : 8;
+    let t = at(p, hour, 30);
+    if (t <= now + 15 * 60_000) t = at(localParts(at(p, 12, 0) + 86400_000, tz), hour, 30); // tomorrow's
+    return { until: t, quiet: on };
+  }
+  return null;
+}
+
+export function snoozeText(m, until, now, env = {}) {
+  const tz = env.HQ_TZ || "America/New_York";
+  const day = (t) => localTime(t, tz, { year: "numeric", month: "numeric", day: "numeric" });
+  const when = localTime(until, tz, day(until) === day(now)
+    ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+  return clean(`Snoozed until ${when}: ${m || "waiting on you"}`, 140);
+}
+
+// POST /api/agents/:id/snooze  from the card's and Check-up's Snooze buttons
+async function snoozeRoute(request, env, url, id) {
+  const denied = await personOnly(request, env, url);
+  if (denied) return denied;
+  const body = await request.json().catch(() => ({}));
+  const choice = String(body.for || "");
+  const a = await env.DB.prepare("SELECT name, grp, system, status, message, detail FROM agents WHERE id = ?").bind(id).first();
+  if (!a) return json({ error: "That desk isn't in the office any more." }, 404);
+  const now = Date.now();
+  const detail = parseDetail(a.detail);
+  if (choice === "now") {
+    if (!detail.snooze) return json({ ok: true, status: a.status, message: a.message });
+    return json({ ok: true, ...(await wake(env, { id, ...a, detail }, now, { push: false, why: "You brought it back" })) });
+  }
+  if (a.status !== "needs_approval") return json({ error: "It isn't waiting on you any more." }, 409);
+  const when = snoozeUntil(choice, now, env);
+  if (!when) {
+    return json({ error: choice === "tonight" ? "It's already evening. Pick 1 hour or morning." : "Pick 1 hour, tonight or morning." }, 400);
+  }
+  const message = snoozeText(a.message, when.until, now, env);
+  detail.snooze = { m: a.message, text: message, until: when.until, quiet: when.quiet, hold: !!detail.hold, ask: detail.ask, t: now };
+  delete detail.hold;
+  delete detail.ask;
+  delete detail.alert;
+  const steps = Array.isArray(detail.steps) ? detail.steps : [];
+  detail.steps = [{ t: now, s: "idle", m: message }, ...steps].slice(0, KEEP_STEPS);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE agents SET status = 'idle', message = ?, updated_at = ?, detail = ? WHERE id = ?")
+      .bind(message, now, JSON.stringify(detail), id),
+    env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(id, a.name, message, now),
+  ]);
+  await addLog(env.DB, [{ a: id, k: "end", t: `You snoozed this. ${message}` }], now);
+  return json({ ok: true, status: "idle", message, snooze: detail.snooze });
+}
+
+// Puts a snoozed desk back to waiting on you, with what it was waiting on, and (unless quiet) a phone alert.
+async function wake(env, a, now, { push = true, why = "Back from snooze" } = {}) {
+  const detail = a.detail;
+  const s = detail.snooze;
+  delete detail.snooze;
+  if (s.hold) detail.hold = true;
+  if (s.ask) detail.ask = s.ask;
+  const message = s.m;
+  const alert = push && !s.quiet;
+  if (alert) detail.alert = { s: "needs_approval", t: now };
+  const steps = Array.isArray(detail.steps) ? detail.steps : [];
+  detail.steps = [{ t: now, s: "needs_approval", m: message }, ...steps].slice(0, KEEP_STEPS);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE agents SET status = 'needs_approval', message = ?, updated_at = ?, detail = ? WHERE id = ?")
+      .bind(message, now, JSON.stringify(detail), a.id),
+    env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'needs_approval', ?, ?)").bind(a.id, a.name, message, now),
+  ]);
+  await addLog(env.DB, [{ a: a.id, k: CHECKIN_KIND.needs_approval, t: `${why}: ${message}` }], now);
+  if (alert) {
+    const origin = env.HQ_URL || "https://agent-hq.example";
+    const rec = { id: a.id, name: a.name, grp: a.grp, system: a.system, status: "needs_approval", message, ask: s.ask };
+    await Promise.all([sendAlert(env, rec, origin).catch(() => false), alertPush(env, rec, origin, now).catch(() => 0)]);
+  }
+  return { status: "needs_approval", message, detail };
+}
+
+// Called by the cron: every snooze that has ended comes back. Returns how many did.
+export async function wakeSnoozed(env, now = Date.now()) {
+  if (!env.DB) return 0;
+  await ensureSchema(env.DB);
+  const rows = (await env.DB.prepare(`SELECT id, name, grp, system, status, message, detail FROM agents WHERE detail LIKE '%"snooze":%'`).all()).results;
+  let n = 0;
+  for (const a of rows) {
+    const detail = parseDetail(a.detail);
+    if (!detail.snooze || !(Number(detail.snooze.until) <= now)) continue;
+    await wake(env, { ...a, detail }, now);
+    n++;
+  }
+  return n;
+}
+
+const MAX_LIMIT_USD = 10_000;
+export function defaultLimit(env) {
+  const v = Number(env.DAILY_LIMIT_USD);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+const usd = (v) => `$${Number(v).toFixed(2)}`;
+const limitKey = (id, day) => `limit:${id}:${day}`;
+
+// POST /api/limits/:id  {daily_usd: 5 | null}
+async function setLimit(request, env, url, id) {
+  // a logged-in person on the HQ page only: a bot holding the agent token can't raise its own limit
+  const denied = await personOnly(request, env, url);
+  if (denied) return denied;
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Body must be JSON." }, 400);
+  }
+  const raw = body?.daily_usd;
+  const now = Date.now();
+  const clearToday = env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(limitKey(id, dayKey(now)));
+  if (raw === null || raw === "" || raw === undefined) {
+    await env.DB.batch([env.DB.prepare("DELETE FROM limits WHERE agent_id = ?").bind(id), clearToday]);
+    return json({ ok: true, limit: null });
+  }
+  const value = Math.round(Number(raw) * 100) / 100;
+  if (!Number.isFinite(value) || value <= 0 || value > MAX_LIMIT_USD) {
+    return json({ error: `Send a dollar amount from $0.01 to $${MAX_LIMIT_USD.toLocaleString("en-US")}.` }, 400);
+  }
+  // a new limit starts fresh today: passing it again sends a new alert
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO limits (agent_id, daily_usd, updated) VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET daily_usd = excluded.daily_usd, updated = excluded.updated"
+    ).bind(id, value, now),
+    clearToday,
+  ]);
+  return json({ ok: true, limit: value });
+}
+
+// After an OTLP export: the desks behind these sessions that are now at or over today's limit.
+// Each one is reported once a day. Returns what it reported.
+export async function checkLimits(env, sessionIds, now = Date.now(), origin = "") {
+  const ids = sessionIds.filter((s) => s && s !== "unknown").slice(0, 100);
+  const fallback = defaultLimit(env);
+  if (!ids.length) return [];
+  const day = dayKey(now);
+  const marks = ids.map(() => "?").join(",");
+  const rows = (await env.DB.prepare(
+    `SELECT s.agent_id AS id, SUM(t.amount) AS spent, l.daily_usd AS lim, a.name AS name
+     FROM token_usage t JOIN sessions s ON s.session_id = t.session_id
+     LEFT JOIN limits l ON l.agent_id = s.agent_id
+     LEFT JOIN agents a ON a.id = s.agent_id
+     WHERE t.day = ? AND t.kind = 'cost'
+       AND s.agent_id IN (SELECT agent_id FROM sessions WHERE session_id IN (${marks}))
+     GROUP BY s.agent_id, l.daily_usd, a.name`
+  ).bind(day, ...ids).all()).results;
+  const passed = [];
+  for (const r of rows) {
+    const limit = r.lim ?? fallback;
+    if (!limit || r.spent < limit) continue;
+    const spent = Math.round(r.spent * 100) / 100;
+    const name = r.name || r.id;
+    const res = await env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)")
+      .bind(limitKey(r.id, day), JSON.stringify({ spent, limit, ts: now, name })).run();
+    if (!res.meta?.changes) continue; // already reported today
+    passed.push({ id: r.id, name, spent, limit });
+    await addLog(env.DB, [{ a: r.id, k: "note", t: `Passed today's ${usd(limit)} limit: ${usd(spent)} at API prices. It keeps running.` }], now);
+    await pushMessage(env, {
+      title: clean(`${name} passed its daily limit`, 80),
+      body: clean(`${usd(spent)} today at API prices (limit ${usd(limit)}). It keeps running: stop it from its session if you want.`, 180),
+      url: `/?agent=${encodeURIComponent(r.id)}`,
+      tag: `limit-${r.id}`,
+    }, origin).catch((err) => console.error("limit push", err));
+  }
+  return passed;
 }
 
 // ---------- the 14-day bot review ----------
@@ -1084,7 +1747,7 @@ async function reviewRoute(request, env) {
 
 function localParts(ts, tz) {
   const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).formatToParts(ts);
   return Object.fromEntries(parts.map((p) => [p.type, p.value]));
 }
@@ -1106,14 +1769,11 @@ export async function buildSummary(env, now = Date.now()) {
   const when = (ts) => localTime(ts, tz, { weekday: "short", hour: "numeric", minute: "2-digit" });
   const msg = (t) => (t ? `: ${clean(t, 160)}` : "");
 
-  const needs = agents.filter((a) => a.state === "needs_approval" || a.state === "error")
-    .map((a) => `- **${a.name}** ${a.state === "error" ? "hit an error" : "is waiting for your approval"}${msg(a.message)}`);
+  const needy = agents.filter((a) => a.state === "needs_approval" || a.state === "error");
+  const needs = needy.map((a) => `- **${a.name}** ${a.state === "error" ? "stopped with an error" : "is waiting on you"}${msg(a.message)}`);
 
   // same rule as the page: the next run came and went (30 min grace) with no check-in
-  const missed = agents.filter((a) => {
-    const next = Number(a.detail.nextRun);
-    return next > 0 && now > next + 30 * 60_000 && a.updated_at < next && a.state !== "working";
-  }).map((a) => `- **${a.name}** missed its ${when(Number(a.detail.nextRun))} run. It catches up the next time you log on.`);
+  const missed = agents.filter((a) => missedRun(a, a.detail, now, env)).map((a) => `- **${a.name}** missed its ${when(Number(a.detail.nextRun))} run. It catches up the next time you log on.`);
 
   const ran = new Map(); // agent -> { finished, errors, approvals }
   for (const e of eventRows.results) {
@@ -1133,6 +1793,17 @@ export async function buildSummary(env, now = Date.now()) {
     return `- **${r.a.name}**: ${bits.join(", ")}. Latest${msg(r.a.message) || ": no message"}`;
   });
 
+  zone = tz;
+  const [today, yesterday] = lastDays(2, now);
+  const overRows = (await env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'limit:%' AND substr(k, -10) IN (?, ?) ORDER BY k")
+    .bind(today, yesterday).all()).results;
+  const overLimit = overRows.map((r) => {
+    const v = parseDetail(r.v);
+    const name = byId.get(r.k.slice(6, -11))?.name || clean(v.name, 64) || r.k.slice(6, -11);
+    const when = v.ts ? localTime(v.ts, tz, { weekday: "short" }) : r.k.slice(-10);
+    return `- **${name}** passed its ${usd(v.limit || 0)} daily limit ${when} (${usd(v.spent || 0)} at API prices).`;
+  });
+
   const reports = reportRows.results.filter((r) => byId.has(r.agent_id)).map((r) => ({
     id: r.id, agentId: r.agent_id, name: byId.get(r.agent_id).name, title: r.title, ts: r.ts,
   }));
@@ -1142,6 +1813,7 @@ export async function buildSummary(env, now = Date.now()) {
   const sections = [];
   if (needs.length) sections.push({ heading: "Needs you", lines: needs });
   if (missed.length) sections.push({ heading: "Missed runs", lines: missed });
+  if (overLimit.length) sections.push({ heading: "Spending limits", lines: overLimit });
   sections.push({ heading: `Since ${sinceText}`, lines: overnight.length ? overnight : ["- No bot finished a run."] });
   if (reports.length) {
     sections.push({ heading: "New reports", lines: reports.map((r) => `- **${r.name}**: ${clean(r.title, 120)} (${when(r.ts)})`) });
@@ -1160,10 +1832,16 @@ export async function buildSummary(env, now = Date.now()) {
   const headline = needs.length || missed.length
     ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missed.length, "missed run") : ""].filter(Boolean).join(", ")
     : `All quiet: ${plural(healthy, "bot")} healthy`;
-  const counts = { needs: needs.length, missed: missed.length, ran: overnight.length, reports: reports.length, agents: agents.length };
+  const counts = { needs: needs.length, missed: missed.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length };
+  // names for the phone: who's waiting, who broke, who missed a run
+  const names = {
+    waiting: needy.filter((a) => a.state === "needs_approval").map((a) => a.name),
+    errors: needy.filter((a) => a.state === "error").map((a) => a.name),
+    missed: missed.map((l) => (l.match(/\*\*(.+?)\*\*/) || [])[1]).filter(Boolean),
+  };
   const markdown = [`# Morning summary, ${day}`, "", `${headline}.`, ""]
     .concat(...sections.map((x) => [`## ${x.heading}`, ...x.lines, ""])).join("\n");
-  return { title: `Morning summary, ${day}`, headline, day, since, now, counts, sections, reports, markdown };
+  return { title: `Morning summary, ${day}`, headline, day, since, now, counts, names, sections, reports, markdown };
 }
 
 async function summaryRoute(request, env) {
@@ -1171,12 +1849,29 @@ async function summaryRoute(request, env) {
   return json(await buildSummary(env));
 }
 
-const summaryPush = (sum) => ({
-  title: "Morning summary",
-  body: clean([`${sum.headline}.`, sum.counts.ran ? `${plural(sum.counts.ran, "bot")} ran overnight.` : "",
-    sum.counts.reports ? `${plural(sum.counts.reports, "new report")}.` : ""].filter(Boolean).join(" "), 180),
-  url: "/?summary=1",
-});
+// "Ann, Bob and Cal", "Ann and 3 more"
+const nameList = (xs, max = 3) => {
+  if (xs.length <= max) return xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}` : xs[0] || "";
+  return `${xs.slice(0, max).join(", ")} and ${xs.length - max} more`;
+};
+
+// The morning summary on the phone: who needs you by name first, then what happened overnight.
+export function summaryPush(sum) {
+  const n = sum.names || { waiting: [], errors: [], missed: [] };
+  const todo = n.waiting.length + n.errors.length + n.missed.length;
+  const lines = [];
+  if (n.waiting.length) lines.push(`Waiting on you: ${nameList(n.waiting)}.`);
+  if (n.errors.length) lines.push(`Stopped with an error: ${nameList(n.errors)}.`);
+  if (n.missed.length) lines.push(`Missed a run: ${nameList(n.missed)}.`);
+  const overnight = [sum.counts.ran ? `${plural(sum.counts.ran, "bot")} ran` : "", sum.counts.reports ? plural(sum.counts.reports, "new report") : ""]
+    .filter(Boolean).join(", ");
+  lines.push(overnight ? `Overnight: ${overnight}.` : todo ? "" : "Nothing ran overnight.");
+  return {
+    title: todo ? `Morning summary: ${plural(todo, "thing")} need${todo === 1 ? "s" : ""} you` : "Morning summary: all quiet",
+    body: clip(lines.filter(Boolean).join(" "), 180),
+    url: "/?summary=1",
+  };
+}
 
 async function summarySend(request, env, url) {
   const denied = await personOnly(request, env, url);
@@ -1186,13 +1881,13 @@ async function summarySend(request, env, url) {
   return json({ ok: true, sent });
 }
 
-// Called every hour by the cron; sends once a day, in the hour SUMMARY_HOUR of HQ_TZ.
+// Called every 15 minutes by the cron; sends once a day, at half past SUMMARY_HOUR in HQ_TZ.
 export async function morningSummary(env, now = Date.now()) {
   if (String(env.SUMMARY_HOUR ?? "8").toLowerCase() === "off" || !env.DB) return "off";
   const tz = env.HQ_TZ || "America/New_York";
   zone = tz;
   const p = localParts(now, tz);
-  if (Number(p.hour) !== num(env.SUMMARY_HOUR, 8)) return "not now";
+  if (Number(p.hour) !== num(env.SUMMARY_HOUR, 8) || Number(p.minute) < 30) return "not now";
   await ensureSchema(env.DB);
   const tag = `summary-${p.year}-${p.month}-${p.day}`;
   if (await env.DB.prepare("SELECT 1 FROM push_msgs WHERE tag = ? LIMIT 1").bind(tag).first()) return "already sent";
@@ -1272,8 +1967,8 @@ function alertStates(env) {
 }
 
 const ALERT_TEXT = {
-  needs_approval: ["\u{1F7E0}", "needs your approval"],
-  error: ["\u{1F534}", "hit an error"],
+  needs_approval: ["\u{1F7E0}", "is waiting on you"],
+  error: ["\u{1F534}", "stopped with an error"],
   answered: ["\u{1F7E2}", "finished"],
   working: ["\u{1F535}", "started working"],
   idle: ["\u26AA", "went idle"],
@@ -1406,6 +2101,8 @@ function parseDetail(text) {
   }
 }
 
+const held = (a) => !!(typeof a.detail === "string" ? parseDetail(a.detail) : a.detail || {}).hold;
+
 // What the office shows: stored status, adjusted for how long it has been quiet.
 export function liveState(a, now, env = {}) {
   const min = 60_000;
@@ -1415,6 +2112,7 @@ export function liveState(a, now, env = {}) {
   const sticky = num(env.STICKY_HOURS, 12) * 60 * min;
   if (a.status === "working" && age > workingStale) return "no_update";
   if (a.status === "answered" && age > answeredIdle) return "idle";
+  if (a.status === "needs_approval" && held(a)) return a.status; // waits until you mark it seen
   if ((a.status === "needs_approval" || a.status === "error") && age > sticky) return "idle";
   return a.status;
 }
@@ -1475,8 +2173,8 @@ async function pcTasks(request, env, url) {
     const body = await request.json().catch(() => ({}));
     action = body.action;
     name = String(body.name || "");
-    if (!["run", "stop"].includes(action) || !/^AgentHQ - [\w .&()'-]{1,80}$/.test(name)) {
-      return json({ ok: false, error: "Send {action: run|stop, name: 'AgentHQ - ...'}." }, 400);
+    if (!["run", "restart", "stop", "log"].includes(action) || !/^AgentHQ - [\w .&()'-]{1,80}$/.test(name)) {
+      return json({ ok: false, error: "Send {action: run|restart|stop|log, name: 'AgentHQ - ...'}." }, 400);
     }
   }
   try {
@@ -1484,6 +2182,72 @@ async function pcTasks(request, env, url) {
       method: "POST",
       body: JSON.stringify({ action, name, email: gate.email }),
     });
+    return json(await res.json());
+  } catch {
+    return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
+  }
+}
+
+export const WIN_PATH = /^[A-Za-z]:\\[^\u0000-\u001f<>"|?*]{1,397}$/;
+
+// POST /api/open  from an Open or Show in folder button next to a file a bot listed
+async function pcOpen(request, env, url) {
+  const gate = await shellGate(request, env, url);
+  if (!gate.email) return json({ ok: false, error: gate.why }, gate.status === 401 ? 401 : gate.status === 404 ? 404 : 403);
+  if (request.headers.get("Origin") !== url.origin) return json({ ok: false, error: "That page isn't the HQ." }, 403);
+  const body = await request.json().catch(() => ({}));
+  const path = String(body.path || "");
+  const how = body.how === "reveal" ? "reveal" : body.how === "open" ? "open" : "";
+  if (!how || !WIN_PATH.test(path) || /(^|\\)\.\.(\\|$)/.test(path)) return json({ ok: false, error: "Send {path: 'C:\\...', how: open|reveal}." }, 400);
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", {
+      method: "POST",
+      body: JSON.stringify({ action: how, path, email: gate.email }),
+    });
+    return json(await res.json());
+  } catch {
+    return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
+  }
+}
+
+// POST /api/bet  from the Money tab's "Log a Kalshi bet"
+export function cleanBet(b) {
+  if (!b || typeof b !== "object") return null;
+  const ticker = String(b.ticker || "").toUpperCase().match(/\b(KX[A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9.]+)?)\b/)?.[1];
+  const side = String(b.side || "").toLowerCase();
+  const int = (v) => (Number.isInteger(Number(v)) ? Number(v) : NaN);
+  const price = int(b.price), contracts = int(b.contracts), fee = int(b.fee ?? 0);
+  const rid = String(b.rid || "");
+  if (!ticker || !["yes", "no"].includes(side) || !(price >= 1 && price <= 99) || !(contracts >= 1 && contracts <= 100_000)
+      || !(fee >= 0 && fee <= 100_000) || !/^[a-f0-9]{8,16}$/.test(rid)) return null;
+  return { ticker, side, price, contracts, fee, label: clean(b.label, 100), note: clean(b.note, 100), rid };
+}
+
+async function pcBet(request, env, url) {
+  const gate = await shellGate(request, env, url);
+  if (!gate.email) return json({ ok: false, error: gate.why }, gate.status === 401 ? 401 : gate.status === 404 ? 404 : 403);
+  if (request.headers.get("Origin") !== url.origin) return json({ ok: false, error: "That page isn't the HQ." }, 403);
+  const bet = cleanBet(await request.json().catch(() => ({})));
+  if (!bet) return json({ ok: false, error: "Check the ticker, side, price (1 to 99 cents) and contracts." }, 400);
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "bet", bet, email: gate.email }) });
+    return json(await res.json());
+  } catch {
+    return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
+  }
+}
+
+// POST /api/item  from a button next to a listed item (Mark applied)
+async function pcItem(request, env, url) {
+  const gate = await shellGate(request, env, url);
+  if (!gate.email) return json({ ok: false, error: gate.why }, gate.status === 401 ? 401 : gate.status === 404 ? 404 : 403);
+  if (request.headers.get("Origin") !== url.origin) return json({ ok: false, error: "That page isn't the HQ." }, 403);
+  const body = await request.json().catch(() => ({}));
+  const action = String(body.action || "");
+  const key = String(body.key || "");
+  if (!ITEM_ACTIONS.includes(action) || !/^[a-f0-9]{16}$/.test(key)) return json({ ok: false, error: "Send {action: applied, key}." }, 400);
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action, key, email: gate.email }) });
     return json(await res.json());
   } catch {
     return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);

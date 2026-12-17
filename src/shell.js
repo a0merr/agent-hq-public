@@ -10,13 +10,15 @@
 // Messages are JSON. Page -> PC: open {cols, rows, cwd}, in {d}, resize {cols, rows}, close.
 // PC -> page: out {d}, exit {code, reason}. The relay tags each page with a session id (sid).
 //
-// Run now / Stop: the Worker POSTs {action, name} to /task; the relay asks the PC
+// Run now / Restart / Stop: the Worker POSTs {action, name} to /task; the relay asks the PC
 // {t: "task", id, action, name, email} and returns the PC's answer {t: "task", id, ok, tasks|error}.
 // The PC only acts on its own "AgentHQ - ..." scheduled tasks (see scripts/hq_shell.py).
 
 const MAX_PAGES = 4; // PowerShell windows open at once
 const SID = /^[a-z0-9]{6,24}$/;
 const TASK_WAIT_MS = 25_000;
+// the PC helper says "ping" every minute; three missed and the PC counts as offline (asleep, off, no network)
+export const PC_STALE_MS = 3 * 60_000;
 
 export class ShellRelay {
   constructor(ctx, env) {
@@ -42,7 +44,7 @@ export class ShellRelay {
 
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname.endsWith("/status")) return Response.json({ pc: this.pcs().length > 0 });
+    if (url.pathname.endsWith("/status")) return Response.json(await this.presence());
     if (url.pathname.endsWith("/task") && request.method === "POST") return this.task(await request.json().catch(() => ({})));
     if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
     const role = request.headers.get("X-HQ-Role");
@@ -57,6 +59,7 @@ export class ShellRelay {
         try { old.close(4000, "Another PC connected"); } catch { /* gone */ }
       }
       this.ctx.acceptWebSocket(server, ["pc"]);
+      server.serializeAttachment({ at: Date.now() });
       this.toPages({ t: "pc", online: true });
     } else {
       const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
@@ -71,7 +74,7 @@ export class ShellRelay {
   async task(body) {
     const pc = this.pcs()[0];
     if (!pc) return Response.json({ ok: false, pc: false, error: "Your PC isn't connected (is hq_shell.py running?)." });
-    const action = ["list", "run", "stop"].includes(body.action) ? body.action : null;
+    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "bet"].includes(body.action) ? body.action : null;
     if (!action) return Response.json({ ok: false, error: "Unknown action." }, { status: 400 });
     const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
     let timer;
@@ -79,7 +82,11 @@ export class ShellRelay {
       this.waiting.set(id, resolve);
       timer = setTimeout(() => resolve({ ok: false, error: "Your PC didn't answer. Is hq_shell.py up to date?" }), this.taskWaitMs ?? TASK_WAIT_MS);
     });
-    pc.send(JSON.stringify({ t: "task", id, action, name: String(body.name || "").slice(0, 120), email: String(body.email || "") }));
+    const msg = { t: "task", id, action, name: String(body.name || "").slice(0, 120), email: String(body.email || "") };
+    if (action === "open" || action === "reveal") msg.path = String(body.path || "").slice(0, 400);
+    if (action === "applied") msg.key = String(body.key || "").slice(0, 40);
+    if (action === "bet" && body.bet && typeof body.bet === "object") msg.bet = body.bet; // checked by the Worker, and again on the PC
+    pc.send(JSON.stringify(msg));
     const reply = await answer;
     clearTimeout(timer);
     this.waiting.delete(id);
@@ -98,7 +105,8 @@ export class ShellRelay {
       if (msg.t === "task") {
         const done = this.waiting.get(String(msg.id));
         if (done) done({ ok: !!msg.ok, tasks: Array.isArray(msg.tasks) ? msg.tasks.slice(0, 50) : undefined,
-          error: msg.error ? String(msg.error).slice(0, 300) : undefined, note: msg.note ? String(msg.note).slice(0, 300) : undefined });
+          error: msg.error ? String(msg.error).slice(0, 300) : undefined, note: msg.note ? String(msg.note).slice(0, 300) : undefined,
+          text: typeof msg.text === "string" ? msg.text.slice(0, 20_000) : undefined });
         return;
       }
       // after a reconnect the PC lists the shells it still has; close the ones whose page is gone
@@ -136,9 +144,32 @@ export class ShellRelay {
     pc.send(JSON.stringify(out));
   }
 
+  // Is the PC there, and when was it last heard from? {pc, seen}
+  async presence(now = Date.now()) {
+    let seen = 0;
+    for (const w of this.pcs()) {
+      const heard = this.lastHeard(w);
+      if (heard === null) return { pc: true, seen: now }; // a helper from before the "ping": trust the open connection
+      seen = Math.max(seen, heard);
+    }
+    if (seen) return { pc: now - seen < PC_STALE_MS, seen };
+    const left = await this.ctx.storage?.get("pc_left");
+    return { pc: false, seen: Number(left) || null };
+  }
+
+  lastHeard(w) {
+    const ping = this.ctx.getWebSocketAutoResponseTimestamp?.(w);
+    const at = w.deserializeAttachment?.()?.at || 0;
+    if (!ping && !at) return null;
+    return Math.max(ping ? ping.getTime() : 0, at);
+  }
+
   async webSocketClose(ws) {
     if (this.ctx.getTags(ws).includes("pc")) {
-      if (!this.pcs(ws).length) this.toPages({ t: "pc", online: false });
+      if (!this.pcs(ws).length) {
+        this.toPages({ t: "pc", online: false });
+        await this.ctx.storage?.put("pc_left", this.lastHeard(ws) || Date.now());
+      }
     } else {
       // the page closed: end its shell on the PC
       const { sid } = ws.deserializeAttachment() || {};

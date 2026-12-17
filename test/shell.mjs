@@ -159,6 +159,44 @@ forwarded = null;
 r = await post({ action: "stop", name: "AgentHQ - Job Hunter" });
 assert.equal(r.status, 200);
 assert.deepEqual(forwarded, { action: "stop", name: "AgentHQ - Job Hunter", email: "andrew@example.com" });
+r = await post({ action: "restart", name: "AgentHQ - Inbox" });
+assert.equal(r.status, 200, "Restart is allowed");
+assert.deepEqual(forwarded, { action: "restart", name: "AgentHQ - Inbox", email: "andrew@example.com" });
+r = await post({ action: "log", name: "AgentHQ - Inbox" });
+assert.equal(r.status, 200, "Read log is allowed");
+// Open / Show in folder: a full Windows path, through the same checks
+const open = (body, headers = {}) => call("/api/open", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
+const vid = "C:\\Users\\you\\Documents\\video-pipeline\\episodes\\ep00-test\\out\\final.mp4";
+r = await open({ path: vid, how: "open" });
+assert.equal(r.status, 200);
+assert.deepEqual(forwarded, { action: "open", path: vid, email: "andrew@example.com" });
+r = await open({ path: vid, how: "reveal" });
+assert.deepEqual(forwarded, { action: "reveal", path: vid, email: "andrew@example.com" });
+assert.equal((await open({ path: vid, how: "run" })).status, 400);
+assert.equal((await open({ path: "/etc/passwd", how: "open" })).status, 400, "Windows paths only");
+assert.equal((await open({ path: "C:\\Users\\you\\..\\x.mp4", how: "open" })).status, 400, "no climbing out");
+assert.equal((await open({ path: vid, how: "open" }, { Origin: "https://evil.example" })).status, 403);
+r = await call("/api/open", { method: "POST", headers: { Authorization: "Bearer agent-secret", "Cf-Access-Jwt-Assertion": jw, Origin: base }, body: JSON.stringify({ path: vid, how: "open" }) });
+assert.equal(r.status, 401, "the agent token can't open files");
+// Mark applied: an action from the list and a 16-character key, through the same checks
+const item = (body, headers = {}) => call("/api/item", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
+r = await item({ action: "applied", key: "0123456789abcdef" });
+assert.equal(r.status, 200);
+assert.deepEqual(forwarded, { action: "applied", key: "0123456789abcdef", email: "andrew@example.com" });
+assert.equal((await item({ action: "delete", key: "0123456789abcdef" })).status, 400);
+assert.equal((await item({ action: "applied", key: "x; rm" })).status, 400);
+assert.equal((await item({ action: "applied", key: "0123456789abcdef" }, { Origin: "https://evil.example" })).status, 403);
+// Log a Kalshi bet: checked here, then again on the PC
+const bet = (body, headers = {}) => call("/api/bet", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
+const goodBet = { ticker: "kxhighny-26dec18-b45.5", side: "NO", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "Sam 10", rid: "a1b2c3d4" };
+r = await bet(goodBet);
+assert.equal(r.status, 200);
+assert.deepEqual(forwarded, { action: "bet", email: "andrew@example.com",
+  bet: { ticker: "KXHIGHNY-26DEC18-B45.5", side: "no", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "Sam 10", rid: "a1b2c3d4" } });
+for (const bad of [{ ticker: "Colts -3" }, { side: "maybe" }, { price: 100 }, { price: 1.5 }, { contracts: 0 }, { rid: "zz" }]) {
+  assert.equal((await bet({ ...goodBet, ...bad })).status, 400, JSON.stringify(bad));
+}
+assert.equal((await bet(goodBet, { Origin: "https://evil.example" })).status, 403);
 r = await call("/api/tasks", { headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw } }, { ...env, SHELL: "off" });
 assert.equal(r.status, 404);
 
@@ -171,7 +209,8 @@ class FakeWS {
   deserializeAttachment() { return this.att; }
 }
 class FakeCtx {
-  constructor() { this.socks = []; }
+  constructor() { this.socks = []; this.pings = new Map(); this.store = new Map(); this.storage = { get: async (k) => this.store.get(k), put: async (k, v) => { this.store.set(k, v); } }; }
+  getWebSocketAutoResponseTimestamp(w) { return this.pings.get(w) ?? null; }
   acceptWebSocket(w, tags) { this.socks.push({ w, tags }); }
   getWebSockets(tag) { return this.socks.filter((s) => !tag || s.tags.includes(tag)).map((s) => s.w); }
   getTags(w) { return this.socks.find((s) => s.w === w)?.tags ?? []; }
@@ -192,7 +231,8 @@ const say = (w, msg) => relay.webSocketMessage(w, typeof msg === "string" ? msg 
 
 assert.equal((await relay.fetch(new Request("https://relay/x"))).status, 426);
 assert.equal((await relay.fetch(new Request("https://relay/x", { headers: { Upgrade: "websocket" } }))).status, 400);
-assert.deepEqual(await (await relay.fetch(new Request("https://relay/status"))).json(), { pc: false });
+const presence = async () => (await relay.fetch(new Request("https://relay/status"))).json();
+assert.deepEqual(await presence(), { pc: false, seen: null });
 assert.match((await (await relay.fetch(new Request("https://relay/task", { method: "POST", body: "{}" }))).json()).error, /isn't connected/);
 
 const { server: page } = await join("page", { "X-HQ-Email": "andrew@example.com" });
@@ -236,6 +276,32 @@ await say(page, { t: "task", id: q.id, ok: true, note: "fake" });
 await say(pc, { t: "task", id: q.id, ok: true, note: "Started.", tasks: [{ name: "AgentHQ - Job Hunter" }] });
 assert.deepEqual(await (await pending).json(), { pc: true, ok: true, note: "Started.", tasks: [{ name: "AgentHQ - Job Hunter" }] });
 assert.equal((await (await ask({ action: "format", name: "x" })).json()).ok, false);
+pending = ask({ action: "restart", name: "AgentHQ - Inbox", email: "andrew@example.com" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q2 = pc.sent.shift();
+assert.equal(q2.action, "restart", "Restart reaches the PC");
+await say(pc, { t: "task", id: q2.id, ok: true, note: "Restarted." });
+assert.equal((await (await pending).json()).note, "Restarted.");
+pending = ask({ action: "open", path: "C:\\Users\\you\\a.mp4", email: "andrew@example.com" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q3 = pc.sent.shift();
+assert.equal(q3.action, "open");
+assert.equal(q3.path, "C:\\Users\\you\\a.mp4", "the path reaches the PC");
+await say(pc, { t: "task", id: q3.id, ok: true, note: "Opened a.mp4 on your PC." });
+assert.equal((await (await pending).json()).note, "Opened a.mp4 on your PC.");
+pending = ask({ action: "applied", key: "0123456789abcdef", email: "andrew@example.com" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q4 = pc.sent.shift();
+assert.equal(q4.action, "applied");
+assert.equal(q4.key, "0123456789abcdef", "the key reaches the PC");
+await say(pc, { t: "task", id: q4.id, ok: true, note: "Marked Acme applied in the tracker." });
+assert.equal((await (await pending).json()).note, "Marked Acme applied in the tracker.");
+pending = ask({ action: "log", name: "AgentHQ - Inbox", email: "andrew@example.com" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q5 = pc.sent.shift();
+assert.equal(q5.action, "log");
+await say(pc, { t: "task", id: q5.id, ok: true, note: "The last 2 lines of logs\\inbox-bot.log", text: "a\nb" });
+assert.equal((await (await pending).json()).text, "a\nb", "the log's text comes back");
 relay.taskWaitMs = 20;
 assert.match((await (await ask({ action: "list" })).json()).error, /didn't answer/);
 pc.sent.length = 0;
@@ -253,13 +319,33 @@ await relay.webSocketClose(page);
 assert.deepEqual(pc2.sent.at(-1), { sid, t: "close" });
 ctx.drop(page);
 
-// the PC goes away: pages hear about it
+// the PC's minute "ping" keeps it online; three missed and it counts as offline, though the connection looks open
+let p = await presence();
+assert.equal(p.pc, true, "just connected");
+ctx.pings.set(pc2, new Date(Date.now() - 30_000));
+p = await presence();
+assert.equal(p.pc, true);
+const lastPing = Date.now() - 10 * 60_000;
+ctx.pings.set(pc2, new Date(lastPing));
+pc2.att = { at: lastPing - 60_000 };
+p = await presence();
+assert.deepEqual(p, { pc: false, seen: lastPing }, "asleep: no ping for 10 minutes");
+// a helper from before the ping (no connect time, no pings) is trusted while connected
+const att = pc2.att;
+pc2.att = null;
+ctx.pings.delete(pc2);
+assert.equal((await presence()).pc, true);
+pc2.att = att;
+ctx.pings.set(pc2, new Date(lastPing));
+
+// the PC goes away: pages hear about it, and the relay remembers when it was last heard from
 const { server: page2 } = await join("page");
 page2.sent.length = 0;
 pc2.readyState = 3;
 await relay.webSocketClose(pc2);
 ctx.drop(pc2);
 assert.deepEqual(page2.sent, [{ t: "pc", online: false }]);
+assert.deepEqual(await presence(), { pc: false, seen: lastPing });
 
 // at most 4 PowerShell windows
 for (let i = 0; i < 3; i++) await join("page");

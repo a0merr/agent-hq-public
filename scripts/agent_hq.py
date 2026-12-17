@@ -66,11 +66,22 @@ def post_report(name: str, title: str, body: str, *, timeout: float = 15) -> boo
 
 def checkin(name: str, status: str, *, group: str = "General", system: str = "Python",
             message: str = "", detail: str = "", timeout: float = 5, log: bool = True,
-            next_run: float | None = None, schedule: str = "") -> bool:
+            next_run: float | None = None, schedule: str = "", hold: bool = False, ask: dict | None = None,
+            alert_every_min: float = 0, listing: dict | None = None) -> bool:
     """Send one status update. Returns True if Agent HQ accepted it.
     It also shows as a line in the bot's terminal, unless log=False (use that for heartbeats).
     Scheduled bots can add next_run (Unix seconds) and schedule ("Weekdays at 8:12 AM"); the office
-    shows them on the bot's card and flags the bot in Check-up if that run doesn't happen."""
+    shows them on the bot's card and flags the bot in Check-up if that run doesn't happen.
+    hold=True with "needs_approval" keeps the desk waiting until you click Mark seen on its card (or
+    the bot reports something else), instead of going idle after 12 hours. Sending the same message
+    again after you marked it seen stays quiet, so hourly checks can repeat it safely.
+    ask (with "needs_approval") says what it's waiting on; the desk's card and Check-up show it:
+        {"do": "Approve or reject them in the review queue.",
+         "items": [{"t": "NBA Cavaliers +1.5", "s": "7:30 PM, grade B", "u": "https://..."}],   # up to 25
+         "link": {"t": "Open the review queue", "u": "http://localhost:3000/review"}, "more": 3}
+    alert_every_min: send this desk's phone alert at most once per that many minutes (for busy bots).
+    listing: a list the card shows whatever the status, {"title": "To submit", "items": [...]} (same items
+    as ask). A check-in without one clears it. An item with "a": "applied" and "k" gets a Mark applied button."""
     if "PYTEST_CURRENT_TEST" in os.environ:  # stay quiet during test runs
         return False
     if status not in STATUSES:
@@ -84,6 +95,14 @@ def checkin(name: str, status: str, *, group: str = "General", system: str = "Py
         body["next_run"] = int(next_run * 1000)
     if schedule:
         body["schedule"] = str(schedule)[:60]
+    if hold and status == "needs_approval":
+        body["hold"] = True
+    if ask and status == "needs_approval":
+        body["ask"] = ask
+    if alert_every_min:
+        body["alert_every_min"] = alert_every_min
+    if listing:
+        body["list"] = listing
     return _post("/api/checkin", body, timeout)
 
 

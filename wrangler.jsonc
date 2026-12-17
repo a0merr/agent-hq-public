@@ -38,11 +38,13 @@
 		"REVIEW_DAY": "Friday",
 		// a session desk quiet this many hours (VS Code or the PC closed without a SessionEnd) leaves the office; "off" keeps it
 		"SESSION_GONE_HOURS": "3",
+		// a daily spending limit (dollars at API prices) for desks without their own; off unless added, e.g.
+		// "DAILY_LIMIT_USD": "10",
 		// this HQ's address (phone alerts sent by the cron say they come from here)
 		"HQ_URL": "https://agent-hq.YOUR-SUBDOMAIN.workers.dev"
 	},
-	// every hour at :30; the Worker only sends the summary in the SUMMARY_HOUR hour, so 8:30 AM
-	"triggers": { "crons": ["30 * * * *"] },
+	// every 15 minutes: brings back snoozed desks; the morning summary goes out once, at half past SUMMARY_HOUR (8:30 AM)
+	"triggers": { "crons": ["*/15 * * * *"] },
 	// the PowerShell relay between this page and your PC (src/shell.js)
 	"durable_objects": {
 		"bindings": [{ "name": "SHELL_RELAY", "class_name": "ShellRelay" }]

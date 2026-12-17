@@ -12,7 +12,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 
 const STATES = {
   working: { label: "Working", verb: "started working", hex: "#22c55e" },
-  needs_approval: { label: "Needs approval", verb: "needs approval", hex: "#f59e0b" },
+  needs_approval: { label: "Waiting on you", verb: "is waiting on you", hex: "#f59e0b" },
   answered: { label: "Answered", verb: "answered", hex: "#14b8a6" },
   error: { label: "Error", verb: "hit an error", hex: "#ef4444" },
   idle: { label: "Idle", verb: "went idle", hex: "#9ca3af" },
@@ -55,6 +55,60 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage blocked */ } },
 };
 
+// Side panel width: drag its left edge (or focus it and use the arrow keys). Double-click resets.
+const SIDE_DEFAULT = 360, SIDE_MIN = 300, SIDE_MAX = 1000, SCENE_MIN = 320;
+const side = { want: Number(store.get("hq-side-w", "")) || SIDE_DEFAULT, now: SIDE_DEFAULT };
+function applySide() {
+  const main = document.querySelector(".main");
+  const max = Math.max(SIDE_MIN, Math.min(SIDE_MAX, (main?.clientWidth || innerWidth) - SCENE_MIN));
+  side.now = Math.round(Math.min(max, Math.max(SIDE_MIN, side.want)));
+  document.documentElement.style.setProperty("--side-w", side.now + "px");
+  const grip = $("panel-grip");
+  if (grip) {
+    grip.setAttribute("aria-valuemin", SIDE_MIN);
+    grip.setAttribute("aria-valuemax", max);
+    grip.setAttribute("aria-valuenow", side.now);
+  }
+}
+function setSide(w, save) {
+  side.want = w;
+  applySide();
+  side.want = side.now;
+  if (save) store.set("hq-side-w", String(side.now));
+}
+(() => {
+  const grip = $("panel-grip");
+  if (!grip) return;
+  applySide();
+  addEventListener("resize", applySide);
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const right = document.querySelector(".main").getBoundingClientRect().right;
+    try { grip.setPointerCapture(e.pointerId); } catch { /* fine without it */ }
+    document.body.classList.add("resizing");
+    const move = (ev) => setSide(right - ev.clientX, false);
+    const done = () => {
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", done);
+      grip.removeEventListener("pointercancel", done);
+      document.body.classList.remove("resizing");
+      store.set("hq-side-w", String(side.now));
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", done);
+    grip.addEventListener("pointercancel", done);
+  });
+  grip.addEventListener("dblclick", () => setSide(SIDE_DEFAULT, true));
+  grip.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 80 : 24;
+    const to = { ArrowLeft: side.now + step, ArrowRight: side.now - step, Home: SIDE_MIN, End: SIDE_MAX }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    setSide(to, true);
+  });
+})();
+
 const hash = location.hash.slice(1);
 const app = {
   title: "Agent HQ",
@@ -64,9 +118,14 @@ const app = {
   theme: THEMES[hash] ? hash : store.get("hq-theme", "night"),
   view: hash === "list" ? "list" : store.get(isPhone ? "hq-view-phone" : "hq-view", isPhone ? "list" : "3d"),
   filter: "all",
+  statusFilter: "", // a header count clicked: only that status in the Team list
+  find: "", // the Find box: bots whose name or room has this
   lastOk: 0,
   failed: false,
   selected: null,
+  limits: {}, // desk id -> daily limit in dollars (API prices)
+  defaultLimit: 0,
+  overLimit: {}, // desk id -> {spent, limit}: passed its limit today
 };
 if (!THEMES[app.theme]) app.theme = "night";
 
@@ -1138,6 +1197,7 @@ function renderCard() {
     ["Schedule", d.schedule ? scheduleText(a, d) : null],
     ["On your PC", taskFor(a) ? taskText(taskFor(a)) : null],
     ["App", d.app],
+    ["Daily limit", limitFact(a)],
     ["Folder", d.folder],
     ["Session", d.session ? d.session.slice(0, 8) : ""],
     ["Permissions", d.mode],
@@ -1149,6 +1209,7 @@ function renderCard() {
   const armed = removeArmed === a.id;
   const live_ = liveUrl(a);
   const askRc = !live_ && !isSub(a) && a.system === "Claude Code" && d.folder;
+  const waiting = !isSub(a) && stateOf(a) === "needs_approval";
   card.replaceChildren(...[
     h("header", {},
       h("h2", {}, h("span", { class: "dot", color: st.hex }), a.name),
@@ -1162,6 +1223,7 @@ function renderCard() {
       live(since, { fmt: "span", before: "in this state " })
     ),
     h("p", { class: "doing" }, a.message || "No message yet."),
+    waiting ? askView(a) : listView(a),
     facts.length ? h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])) : null,
     steps.length > 1 ? h("details", {},
       h("summary", {}, `Recent steps (${steps.length})`),
@@ -1171,8 +1233,18 @@ function renderCard() {
         h("time", {}, time(x.t)))))
     ) : null,
     askRc ? h("p", { class: "hint" }, "To type to this session from here, run /rc in it (or turn on Remote Control for all sessions).") : null,
+    waiting && d.hold ? h("p", { class: "hint" }, "This waits here until you mark it seen. The bot repeating the same request won't bring it back; something new will.") : null,
+    !waiting && !isSub(a) && d.snooze ? snoozedView(a) : null,
+    seenState.note && seenState.id === a.id ? h("p", { class: "hint warn", role: "status" }, seenState.note) : null,
+    snoozeState.note && snoozeState.id === a.id ? h("p", { class: "hint warn", role: "status" }, snoozeState.note) : null,
     h("div", { class: "actions" },
       live_ ? h("a", { class: "btn btn-solid", href: live_, target: "_blank", rel: "noopener noreferrer", title: "Type to it, approve and stop it on claude.ai/code" }, "Open live session \u2197") : null,
+      waiting ? h("button", {
+        type: "button", class: "btn", disabled: seenState.busy,
+        title: "You've seen what it's waiting on. The desk goes idle until the bot asks for something new.",
+        onclick: () => markSeen(a),
+      }, seenState.busy && seenState.id === a.id ? "Marking\u2026" : "Mark seen") : null,
+      ...(waiting && a.system !== "Claude Code" ? snoozeButtons(a) : []),
       h("button", { type: "button", class: live_ ? "btn" : "btn btn-solid", onclick: () => openTerminal(a.id) }, term.id === a.id ? "Terminal is open" : "Open terminal"),
       d.lastReport?.id ? h("button", { type: "button", class: "btn", title: d.lastReport.title, onclick: () => openReport(a.id, d.lastReport.id) }, "Read report") : null,
       ...taskButtons(a),
@@ -1188,10 +1260,393 @@ function renderCard() {
 }
 
 // ======================================================================
-// Run now / Stop: the bot's "AgentHQ - <name>" scheduled task on your PC, through the same login
+// What a waiting bot needs from you, from the "ask" it sends with its check-in: what to do, the things
+// waiting (picks, applications, emails, an episode) and a link. Shown on its card and in Check-up.
+
+const linkOk = (u) => /^https?:\/\//i.test(String(u || ""));
+const extLink = (u, text, cls) => h("a", { class: cls, href: u, target: "_blank", rel: "noopener noreferrer" }, text);
+
+function askView(a, { actions = false } = {}) {
+  const ask = a.detail?.ask || {};
+  const items = Array.isArray(ask.items) ? ask.items : [];
+  const claude = a.system === "Claude Code";
+  const todo = ask.do || (claude ? "Open its session to approve or deny what it wants to do."
+    : "When you've handled it, click Mark seen. It comes back only if the bot asks for something new.");
+  const count = items.length + (Number(ask.more) || 0);
+  return h("section", { class: "ask", "aria-label": `What ${a.name} needs from you` },
+    h("h3", {}, count ? `Waiting on you (${count})` : "Waiting on you"),
+    h("p", { class: "ask-do" }, todo),
+    items.length ? h("ol", { class: "ask-items" }, items.map(itemView)) : null,
+    ask.more ? h("p", { class: "ask-note" }, `and ${ask.more} more`) : null,
+    (linkOk(ask.link?.u) || actions) ? h("div", { class: "ask-actions" },
+      linkOk(ask.link?.u) ? extLink(ask.link.u, `${ask.link.t || "Open"}\u00a0\u2197`, "btn btn-solid") : null,
+      actions && !claude ? h("button", { type: "button", class: "btn", disabled: seenState.busy, onclick: () => markSeen(a) },
+        seenState.busy && seenState.id === a.id ? "Marking\u2026" : "Mark seen") : null,
+      ...(actions && !claude ? snoozeButtons(a) : []),
+      actions ? h("button", { type: "button", class: "btn", onclick: () => select(a.id, true, true) }, "Open its card") : null) : null,
+    actions && seenState.note && seenState.id === a.id ? h("p", { class: "ask-note warn", role: "status" }, seenState.note) : null,
+    actions && snoozeState.note && snoozeState.id === a.id ? h("p", { class: "ask-note warn", role: "status" }, snoozeState.note) : null);
+}
+
+// one listed item: its title (linked if it has a link), second line, and its buttons
+const itemView = (it) => h("li", {},
+  linkOk(it.u) ? extLink(it.u, `${it.t}\u00a0\u2197`, "ask-t") : h("span", { class: "ask-t" }, it.t),
+  it.s ? h("span", { class: "ask-s" }, it.s) : null,
+  fileButtons(fileOf(it)),
+  itemButtons(it));
+
+// A list a bot keeps on its card whatever its status (the Applications desk's "To submit")
+function listView(a) {
+  const l = a.detail?.list;
+  if (!Array.isArray(l?.items) || !l.items.length) return null;
+  const n = l.items.length + (Number(l.more) || 0);
+  return h("section", { class: "ask list", "aria-label": l.title },
+    h("h3", {}, `${l.title} (${n})`),
+    h("ol", { class: "ask-items" }, l.items.map(itemView)),
+    l.more ? h("p", { class: "ask-note" }, `and ${l.more} more`) : null);
+}
+
+// Mark applied, next to an application you've submitted yourself: the PC helper sets that one row of
+// the job tracker to "applied" and the Applications desk checks again. Same login checks as PowerShell.
+const itemState = { busy: "", note: "", noteFor: "", done: new Set() };
+
+function itemButtons(it) {
+  if (it.a !== "applied" || !it.k || (pcTasks.off && !app.demo)) return null;
+  const note = itemState.noteFor === it.k && itemState.note ? h("span", { class: "ask-file-note", role: "status" }, itemState.note) : null;
+  if (itemState.done.has(it.k)) return h("span", { class: "ask-file" }, h("span", { class: "ask-done" }, "\u2713 Marked applied"), note);
+  const busy = itemState.busy === it.k;
+  return h("span", { class: "ask-file" },
+    h("button", { type: "button", class: "btn", disabled: !!itemState.busy, "aria-busy": busy ? "true" : null,
+      title: "You've submitted it yourself: set its status to applied in the job tracker",
+      onclick: () => markApplied(it) }, busy ? "Marking\u2026" : "Mark applied"),
+    note);
+}
+
+async function markApplied(it) {
+  if (itemState.busy) return;
+  Object.assign(itemState, { busy: it.k, note: "", noteFor: it.k });
+  renderCard();
+  renderCheckup();
+  let ok = false;
+  let note;
+  if (app.demo) [ok, note] = [true, "Marked applied (simulated)."];
+  else {
+    try {
+      const res = await fetch("/api/item", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "applied", key: it.k }),
+      });
+      const data = await res.json().catch(() => ({}));
+      ok = !!data.ok;
+      note = data.ok ? data.note || "Done." : data.error || `That didn't work (${res.status}).`;
+    } catch {
+      note = "Can't reach the HQ. Check your connection.";
+    }
+  }
+  if (ok) itemState.done.add(it.k);
+  Object.assign(itemState, { busy: "", note });
+  renderCard();
+  renderCheckup();
+}
+
+// Open / Show in folder, next to a file a bot listed (the video to watch, its thumbnail). The PC helper
+// opens it there, through the same login checks as PowerShell, and only viewer files in your user folder.
+
+const WIN_FILE = /^[A-Za-z]:\\[^\u0000-\u001f<>"|?*]+$/;
+const fileOf = (it) => [it.f, it.s].find((x) => typeof x === "string" && WIN_FILE.test(x)) || "";
+const fileState = { busy: "", note: "", noteFor: "" };
+
+function fileButtons(path) {
+  if (!path || (pcTasks.off && !app.demo)) return null;
+  const btn = (how, label, title) => {
+    const busy = fileState.busy === `${how}:${path}`;
+    return h("button", { type: "button", class: "btn", title, disabled: !!fileState.busy, "aria-busy": busy ? "true" : null,
+      onclick: () => openFile(path, how) }, busy ? "Opening\u2026" : label);
+  };
+  return h("span", { class: "ask-file" },
+    btn("open", "Open", "Open it on your PC"),
+    btn("reveal", "Show in folder", "Show it in File Explorer on your PC"),
+    fileState.noteFor === path && fileState.note ? h("span", { class: "ask-file-note", role: "status" }, fileState.note) : null);
+}
+
+async function openFile(path, how) {
+  if (fileState.busy) return;
+  Object.assign(fileState, { busy: `${how}:${path}`, note: "", noteFor: path });
+  renderCard();
+  renderCheckup();
+  let note;
+  if (app.demo) note = how === "open" ? "Opened (simulated)." : "Shown in File Explorer (simulated).";
+  else {
+    try {
+      const res = await fetch("/api/open", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, how }),
+      });
+      const data = await res.json().catch(() => ({}));
+      note = data.ok ? data.note || "Done." : data.error || `That didn't work (${res.status}).`;
+    } catch {
+      note = "Can't reach the HQ. Check your connection.";
+    }
+  }
+  Object.assign(fileState, { busy: "", note });
+  renderCard();
+  renderCheckup();
+}
+
+// Check-up keeps an open "What's waiting" open across refreshes
+const checkupOpen = new Set();
+let checkupKey = "";
+
+function waitingDetails(a) {
+  const ask = a.detail?.ask || {};
+  const n = (Array.isArray(ask.items) ? ask.items.length : 0) + (Number(ask.more) || 0);
+  return h("details", {
+    class: "ask-wrap", open: checkupOpen.has(a.id) || undefined,
+    ontoggle: (e) => (e.target.open ? checkupOpen.add(a.id) : checkupOpen.delete(a.id)),
+  }, h("summary", {}, n ? `What's waiting (${n})` : "What to do"), askView(a, { actions: true }));
+}
+
+// ======================================================================
+// Mark seen: for a desk waiting on you (a video to review, picks at the review gate). The desk goes
+// idle, and the bot repeating the same request doesn't bring it back (the Worker checks that).
+
+const seenState = { id: "", busy: false, note: "" };
+
+async function markSeen(a) {
+  if (seenState.busy) return;
+  Object.assign(seenState, { id: a.id, busy: true, note: "" });
+  renderCard();
+  renderCheckup();
+  let data = {};
+  let error = "";
+  if (!app.demo) {
+    try {
+      const res = await fetch(`/api/agents/${encodeURIComponent(a.id)}/seen`, { method: "POST", credentials: "same-origin" });
+      data = await res.json().catch(() => ({}));
+      if (res.status === 401) error = "Log in to the HQ again, then try again.";
+      else if (!res.ok) error = data.error || `The HQ didn't answer (${res.status}). Try again in a moment.`;
+    } catch {
+      error = "Couldn't reach the HQ. Check your connection and try again.";
+    }
+  }
+  seenState.busy = false;
+  if (error) {
+    seenState.note = error;
+    renderCard();
+    renderCheckup();
+    return;
+  }
+  const now = Date.now();
+  const message = data.message || `Seen: ${a.message || "waiting on you"}`.slice(0, 140);
+  const detail = { ...(a.detail || {}), seen: { m: a.message, t: now } };
+  delete detail.hold;
+  delete detail.ask;
+  Object.assign(a, { status: data.status || "idle", state: data.status || "idle", message, updatedAt: now, detail });
+  Object.assign(seenState, { id: "", note: "" });
+  checkupOpen.delete(a.id);
+  render();
+}
+
+// ======================================================================
+// Snooze: hides what a desk is waiting on for an hour, until 7 PM, or until the morning summary. The Worker's
+// cron brings it back (with a phone alert, except the morning one: the summary lists it). Bring it back now undoes it.
+
+const snoozeState = { id: "", open: "", busy: "", note: "" };
+const SNOOZES = [
+  ["hour", "1 hour"],
+  ["tonight", "Tonight, 7 PM"],
+  ["morning", "Morning summary"],
+];
+
+function snoozeButtons(a) {
+  const busy = snoozeState.id === a.id && snoozeState.busy;
+  if (snoozeState.open !== a.id) {
+    return [h("button", {
+      type: "button", class: "btn", disabled: !!snoozeState.busy,
+      title: "Hide this for now. It comes back by itself later.",
+      onclick: () => { Object.assign(snoozeState, { open: a.id, id: a.id, note: "" }); renderCard(); renderCheckup(); },
+    }, "Snooze")];
+  }
+  const now = new Date();
+  const evening = now.getHours() * 60 + now.getMinutes() >= 18 * 60 + 45; // too late for "tonight"
+  return [h("span", { class: "snooze-pick", role: "group", "aria-label": "Snooze until" },
+    h("span", { class: "snooze-label" }, "Snooze:"),
+    ...SNOOZES.filter(([k]) => !(k === "tonight" && evening)).map(([k, label]) => h("button", {
+      type: "button", class: "btn", disabled: !!snoozeState.busy, "aria-busy": busy === k ? "true" : null,
+      onclick: () => snoozeDesk(a, k),
+    }, busy === k ? "Snoozing\u2026" : label)),
+    h("button", {
+      type: "button", class: "btn", "aria-label": "Don't snooze",
+      onclick: () => { snoozeState.open = ""; renderCard(); renderCheckup(); },
+    }, "\u00d7"))];
+}
+
+const whenText = (ts) => {
+  const d = new Date(ts);
+  const today = d.toDateString() === new Date().toDateString();
+  return d.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+};
+
+function snoozedView(a) {
+  const s = a.detail.snooze;
+  const busy = snoozeState.id === a.id && snoozeState.busy === "now";
+  return h("div", { class: "snoozed" },
+    h("p", { class: "hint" }, `Snoozed until ${whenText(s.until)}. ${s.quiet
+      ? "It comes back in the morning summary."
+      : "It comes back then, with a phone alert."} If the bot asks for something new before that, it shows right away.`),
+    h("button", { type: "button", class: "btn", disabled: !!snoozeState.busy, onclick: () => snoozeDesk(a, "now") },
+      busy ? "Bringing it back\u2026" : "Bring it back now"));
+}
+
+function demoSnooze(a, choice) {
+  if (choice === "now") return { status: "needs_approval", message: a.detail?.snooze?.m || a.message };
+  const d = new Date();
+  if (choice === "hour") d.setTime(d.getTime() + 3600_000);
+  else if (choice === "tonight") d.setHours(19, 0, 0, 0);
+  else { if (d.getHours() * 60 + d.getMinutes() >= 8 * 60 + 15) d.setDate(d.getDate() + 1); d.setHours(8, 30, 0, 0); }
+  const message = `Snoozed until ${whenText(d.getTime())}: ${a.message}`.slice(0, 140);
+  return { status: "idle", message, snooze: { m: a.message, until: d.getTime(), quiet: choice === "morning", hold: !!a.detail?.hold, ask: a.detail?.ask } };
+}
+
+async function snoozeDesk(a, choice) {
+  if (snoozeState.busy) return;
+  Object.assign(snoozeState, { id: a.id, busy: choice, note: "" });
+  renderCard();
+  renderCheckup();
+  let data = {};
+  let error = "";
+  if (app.demo) data = demoSnooze(a, choice);
+  else {
+    try {
+      const res = await fetch(`/api/agents/${encodeURIComponent(a.id)}/snooze`, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ for: choice }),
+      });
+      data = await res.json().catch(() => ({}));
+      if (res.status === 401) error = "Log in to the HQ again, then try again.";
+      else if (!res.ok) error = data.error || `The HQ didn't answer (${res.status}). Try again in a moment.`;
+    } catch {
+      error = "Couldn't reach the HQ. Check your connection and try again.";
+    }
+  }
+  snoozeState.busy = "";
+  if (error) {
+    snoozeState.note = error;
+    renderCard();
+    renderCheckup();
+    return;
+  }
+  const now = Date.now();
+  const detail = { ...(a.detail || {}) };
+  if (choice === "now") {
+    const s = detail.snooze || {};
+    delete detail.snooze;
+    if (s.ask) detail.ask = s.ask;
+    if (s.hold) detail.hold = true;
+    Object.assign(a, { status: "needs_approval", state: "needs_approval", message: data.message || s.m || a.message, updatedAt: now, detail: data.detail || detail });
+  } else {
+    detail.snooze = data.snooze;
+    delete detail.ask;
+    delete detail.hold;
+    Object.assign(a, { status: "idle", state: "idle", message: data.message || a.message, updatedAt: now, detail });
+    checkupOpen.delete(a.id);
+  }
+  Object.assign(snoozeState, { id: "", open: "", note: "" });
+  render();
+}
+
+// ======================================================================
+// Daily spending limit, set on the card. In dollars at API prices; passing it sends one phone
+// alert that day and shows in Check-up and Usage. It never stops the bot.
+
+const usd = (v) => `$${Number(v).toFixed(2)}`;
+const limitEdit = { id: "", value: "", note: "", busy: false, focus: false };
+
+function limitFact(a) {
+  if (isSub(a)) return null;
+  const own = app.limits[a.id];
+  const lim = own ?? (app.defaultLimit || 0);
+  const over = app.overLimit[a.id];
+  const close = () => { Object.assign(limitEdit, { id: "", note: "", focus: false }); renderCard(); };
+  if (limitEdit.id !== a.id) {
+    return h("span", {},
+      over ? h("b", { class: "warn" }, `Passed today at ${usd(over.spent)}. `) : null,
+      lim ? `${usd(lim)} a day at API prices${own === undefined ? " (the default)" : ""}. ` : "None. ",
+      h("button", { type: "button", class: "link inline", onclick: () => {
+        Object.assign(limitEdit, { id: a.id, value: own === undefined ? "" : String(own), note: "", focus: true });
+        renderCard();
+      } }, lim ? "Change" : "Set a limit"));
+  }
+  const input = h("input", {
+    id: "limit-input", type: "text", inputmode: "decimal", autocomplete: "off", placeholder: "5.00", value: limitEdit.value,
+    "aria-label": "Daily limit in US dollars",
+    oninput: (e) => { limitEdit.value = e.target.value; },
+    onfocus: () => { limitEdit.focus = true; },
+    onblur: () => { limitEdit.focus = false; },
+    onkeydown: (e) => { if (e.key === "Enter") saveLimit(a, limitEdit.value); else if (e.key === "Escape") close(); },
+  });
+  // the card is redrawn on every refresh: keep the cursor in the box while typing
+  if (limitEdit.focus) requestAnimationFrame(() => {
+    if (!input.isConnected) return;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
+  return h("span", { class: "limit-edit" },
+    h("span", { class: "limit-field" }, "$", input),
+    h("button", { type: "button", class: "btn", disabled: limitEdit.busy, onclick: () => saveLimit(a, limitEdit.value) }, "Save"),
+    own === undefined ? null : h("button", { type: "button", class: "btn", disabled: limitEdit.busy, onclick: () => saveLimit(a, null) }, "Remove limit"),
+    h("button", { type: "button", class: "link inline", onclick: close }, "Cancel"),
+    h("span", { class: "limit-note", role: "status" }, limitEdit.note || "One phone alert the day it passes. The bot keeps running."));
+}
+
+async function saveLimit(a, value) {
+  if (limitEdit.busy) return;
+  let v = value === null ? null : Number(String(value).replace(/[$,\s]/g, ""));
+  if (v !== null && !(v >= 0.01 && v <= 10000)) {
+    limitEdit.note = "Type a dollar amount, like 5 or 12.50.";
+    renderCard();
+    return;
+  }
+  Object.assign(limitEdit, { busy: true, note: "Saving\u2026" });
+  renderCard();
+  let error = "";
+  if (!app.demo) {
+    try {
+      const res = await fetch(`/api/limits/${encodeURIComponent(a.id)}`, {
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ daily_usd: v }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) error = "Log in to the HQ again, then save.";
+      else if (!res.ok) error = data.error || `The HQ didn't answer (${res.status}). Try again in a moment.`;
+      else v = data.limit;
+    } catch {
+      error = "Couldn't save it. Check your connection and try again.";
+    }
+  }
+  limitEdit.busy = false;
+  if (error) {
+    limitEdit.note = error;
+    renderCard();
+    return;
+  }
+  app.limits = { ...app.limits };
+  if (v === null) delete app.limits[a.id];
+  else app.limits[a.id] = Math.round(v * 100) / 100;
+  app.overLimit = { ...app.overLimit };
+  delete app.overLimit[a.id]; // a new limit starts fresh today
+  Object.assign(limitEdit, { id: "", note: "", focus: false });
+  usageView.at = 0;
+  render();
+}
+
+// ======================================================================
+// Run now / Restart / Stop: the bot's "AgentHQ - <name>" scheduled task on your PC, through the same login
 // and relay as the PowerShell panel. The PC helper (scripts/hq_shell.py) only touches those tasks.
 
-const pcTasks = { list: [], at: 0, loading: false, busy: "", armed: "", note: "", noteFor: "", off: false };
+const pcTasks = { list: [], at: 0, loading: false, busy: "", busyAction: "", armed: "", note: "", noteFor: "", off: false };
 
 async function loadPcTasks(force = false) {
   if (app.demo || pcTasks.loading || pcTasks.off) return;
@@ -1211,7 +1666,8 @@ async function loadPcTasks(force = false) {
   }
 }
 
-const taskFor = (a) => (app.demo ? demoTask(a) : pcTasks.list.find((t) => t.bot === a.name)) || null;
+// a task can run desks with other names (the PC helper sends them as `bots`)
+const taskFor = (a) => (app.demo ? demoTask(a) : pcTasks.list.find((t) => (Array.isArray(t.bots) ? t.bots : [t.bot]).includes(a.name))) || null;
 
 function taskText(t) {
   const when = (iso) => new Date(iso).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
@@ -1224,22 +1680,66 @@ function taskText(t) {
 function taskButtons(a) {
   const t = taskFor(a);
   if (!t || !t.control) return [];
-  const short = t.bot;
+  const short = a.name;
   const out = [];
+  const busy = (action) => pcTasks.busy === t.name && pcTasks.busyAction === action;
   if (t.state === "Running") {
     const armed = pcTasks.armed === t.name;
     out.push(h("button", {
-      type: "button", class: armed ? "btn danger" : "btn", "aria-busy": pcTasks.busy === t.name ? "true" : null,
+      type: "button", class: "btn", "aria-busy": busy("restart") ? "true" : null,
+      title: "Stop it and start it again, so it checks right now (and picks up any code changes)",
+      onclick: () => taskAction("restart", t),
+    }, busy("restart") ? "Restarting\u2026" : "Restart"));
+    out.push(h("button", {
+      type: "button", class: armed ? "btn danger" : "btn", "aria-busy": busy("stop") ? "true" : null,
       onclick: () => (armed ? taskAction("stop", t) : armTaskStop(t)),
     }, armed ? `Click again to stop ${short}` : "Stop"));
   } else if (t.state !== "Disabled") {
     out.push(h("button", {
-      type: "button", class: "btn", "aria-busy": pcTasks.busy === t.name ? "true" : null,
+      type: "button", class: "btn", "aria-busy": busy("run") ? "true" : null,
       onclick: () => taskAction("run", t),
-    }, pcTasks.busy === t.name ? "Starting\u2026" : "Run now"));
+    }, busy("run") ? "Starting\u2026" : "Run now"));
   }
+  // the end of its log file on your PC (where a Python error's details go), secrets hidden
+  out.push(h("button", { type: "button", class: stateOf(a) === "error" ? "btn btn-solid" : "btn",
+    title: "The last lines of its log file on your PC", onclick: () => openLog(a, t) }, "Read log"));
   if (pcTasks.note && pcTasks.noteFor === t.name) out.push(h("span", { class: "task-note", role: "status" }, pcTasks.note));
   return out;
+}
+
+// Read log: shown in the report window, as plain text, newest at the bottom
+async function openLog(a, t) {
+  const dlg = $("report");
+  reportView.agentId = null;
+  $("report-title").textContent = `${a.name} log`;
+  $("report-meta").textContent = "";
+  $("report-pick-label").hidden = true;
+  $("report-body").replaceChildren(h("p", { class: "report-note" }, "Reading the log on your PC\u2026"));
+  if (!dlg.open) dlg.showModal();
+  let data;
+  if (app.demo) {
+    data = { ok: true, note: "The last 4 lines of logs\\demo.log (simulated)",
+      text: `=== ${new Date().toLocaleString()} starting ${a.name} ===\nChecking...\nTraceback (most recent call last):\n  ConnectionError: ESPN didn't answer` };
+  } else {
+    try {
+      const res = await fetch("/api/tasks", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "log", name: t.name }),
+      });
+      data = await res.json().catch(() => ({}));
+    } catch {
+      data = { ok: false, error: "Can't reach the HQ. Check your connection." };
+    }
+  }
+  if (!data.ok) {
+    $("report-body").replaceChildren(h("p", { class: "report-note" }, data.error || "That didn't work."));
+    return;
+  }
+  $("report-meta").textContent = data.note || "";
+  const pre = h("pre", { class: "log-text" }, data.text || "");
+  $("report-body").replaceChildren(pre);
+  $("report-body").scrollTop = $("report-body").scrollHeight; // newest at the bottom
 }
 
 function armTaskStop(t) {
@@ -1251,6 +1751,7 @@ function armTaskStop(t) {
 async function taskAction(action, t) {
   if (pcTasks.busy) return;
   pcTasks.busy = t.name;
+  pcTasks.busyAction = action;
   pcTasks.armed = "";
   pcTasks.note = "";
   renderCard();
@@ -1274,6 +1775,7 @@ async function taskAction(action, t) {
   } finally {
     pcTasks.noteFor = t.name;
     pcTasks.busy = "";
+    pcTasks.busyAction = "";
     pcTasks.at = Date.now();
     renderCard();
     setTimeout(() => loadPcTasks(true), 4000); // the bot's own check-in follows; refresh the task state too
@@ -1285,16 +1787,16 @@ const demoTasks = new Map();
 function demoTask(a) {
   if (isSub(a) || a.system === "Claude Code" && a.name !== "Job Hunter") return null;
   if (!demoTasks.has(a.name)) {
-    demoTasks.set(a.name, { name: `AgentHQ - ${a.name}`, bot: a.name, state: a.status === "working" ? "Running" : "Ready",
+    demoTasks.set(a.name, { name: `AgentHQ - ${a.name}`, bot: a.name, bots: [a.name], state: a.status === "working" ? "Running" : "Ready",
       last: new Date(Date.now() - 3600_000 * 5).toISOString(), result: 0,
       next: a.name === "Job Hunter" ? new Date(Date.now() + 20 * 3600_000).toISOString() : "", control: true });
   }
   return demoTasks.get(a.name);
 }
 function demoTaskAction(action, t) {
-  t.state = action === "run" ? "Running" : "Ready";
-  if (action === "run") t.last = new Date().toISOString();
-  pcTasks.note = action === "run" ? "Started (simulated)." : "Stopped (simulated).";
+  t.state = action === "stop" ? "Ready" : "Running";
+  if (action !== "stop") t.last = new Date().toISOString();
+  pcTasks.note = { run: "Started (simulated).", restart: "Restarted (simulated).", stop: "Stopped (simulated)." }[action];
   pcTasks.noteFor = t.name;
 }
 
@@ -1498,6 +2000,7 @@ async function checkPush() {
     const { key } = await getJson("/api/push/key");
     if (!key) { push.state = "no-keys"; return; }
     push.key = key;
+    loadQuiet();
     const reg = await navigator.serviceWorker.getRegistration("/");
     const sub = await reg?.pushManager.getSubscription();
     push.state = sub ? "on" : "off";
@@ -1566,14 +2069,14 @@ const PUSH_TEXT = {
   unsupported: "This browser can't get alerts. Try Chrome on Android, or the HQ added to your iPhone's Home Screen.",
   blocked: "Notifications are blocked for the HQ. Allow them in this browser's site settings, then reload.",
   "no-keys": "Alerts aren't set up on the server yet. On your PC, run scripts\\new-push-keys.ps1.",
-  off: "Get a notification when a bot needs your approval or hits an error.",
-  on: "This device gets a notification when a bot needs your approval or hits an error.",
+  off: "Get a notification when a bot is waiting on you or stops with an error.",
+  on: "This device gets a notification when a bot is waiting on you or stops with an error.",
 };
 
 // rebuilt only when something in it changes, so a refresh never steals focus from its buttons
 let pushDrawn = "";
 function renderPushBox() {
-  const key = JSON.stringify([push.state, push.note, push.busy, app.demo]);
+  const key = JSON.stringify([push.state, push.note, push.busy, app.demo, quiet]);
   if (key === pushDrawn) return;
   pushDrawn = key;
   const had = $("push-slot").contains(document.activeElement) ? document.activeElement.textContent : null;
@@ -1588,7 +2091,56 @@ function pushBox() {
     h("p", {}, PUSH_TEXT[app.demo ? "demo" : push.state] || ""),
     app.demo ? null : push.state === "off" ? h("div", { class: "actions" }, btn("Turn on phone alerts", "on", true)) : null,
     !app.demo && push.state === "on" ? h("div", { class: "actions" }, btn("Send a test", "test", true), btn("Turn off", "off")) : null,
-    push.note ? h("p", { class: "push-note", role: "status" }, push.note) : null);
+    push.note ? h("p", { class: "push-note", role: "status" }, push.note) : null,
+    !app.demo && quiet.loaded && (push.state === "on" || push.state === "off") ? quietRow() : null);
+}
+
+// ======================================================================
+// Quiet hours (GET/POST /api/quiet): alerts in those hours wait, then come as one message when they end.
+// The morning summary still comes. The Worker decides, in HQ_TZ, so it's the same for every phone.
+
+const quiet = { loaded: false, on: true, from: 23, to: 7, now: false, busy: false, note: "" };
+const hourText = (hr) => new Date(2000, 0, 1, hr).toLocaleTimeString([], { hour: "numeric" });
+
+async function loadQuiet() {
+  try {
+    const q = await getJson("/api/quiet");
+    Object.assign(quiet, { loaded: true, on: !!q.on, from: q.from, to: q.to, now: !!q.now });
+  } catch { /* the box simply leaves the row out */ }
+  renderCheckup();
+}
+
+async function saveQuiet(change) {
+  if (quiet.busy) return;
+  const next = { on: quiet.on, from: quiet.from, to: quiet.to, ...change };
+  Object.assign(quiet, { busy: true, note: "" });
+  renderCheckup();
+  try {
+    const q = await pushPost("/api/quiet", next);
+    Object.assign(quiet, { on: !!q.on, from: q.from, to: q.to, now: !!q.now, note: "Saved." });
+  } catch (err) {
+    quiet.note = err.message || "That didn't save. Try again.";
+  } finally {
+    quiet.busy = false;
+    renderCheckup();
+  }
+}
+
+function quietRow() {
+  const hours = (pick, label, key) => h("select", {
+    "aria-label": label, disabled: !quiet.on || quiet.busy || undefined,
+    onchange: (e) => saveQuiet({ [key]: Number(e.target.value) }),
+  }, Array.from({ length: 24 }, (_, hr) => h("option", { value: hr, selected: hr === pick || undefined }, hourText(hr))));
+  const same = quiet.from === quiet.to;
+  return h("div", { class: "quiet" },
+    h("div", { class: "quiet-set" },
+      h("label", { class: "quiet-on" },
+        h("input", { type: "checkbox", checked: quiet.on || undefined, disabled: quiet.busy || undefined, onchange: (e) => saveQuiet({ on: e.target.checked }) }),
+        "Quiet hours"),
+      hours(quiet.from, "Quiet hours start", "from"), h("span", {}, "to"), hours(quiet.to, "Quiet hours end", "to")),
+    h("p", {}, !quiet.on || same ? "Alerts come any time."
+      : `Alerts from ${hourText(quiet.from)} to ${hourText(quiet.to)} wait, then come as one message about anything that still needs you. The morning summary still comes.${quiet.now ? " Quiet now." : ""}`),
+    quiet.note ? h("p", { class: "push-note", role: "status" }, quiet.note) : null);
 }
 
 checkPush().then(() => renderCheckup());
@@ -1650,7 +2202,7 @@ function demoSummary() {
   const bots = app.agents.filter((a) => !isSub(a));
   const line = (a, text) => `- **${a.name}** ${text}${a.message ? `: ${a.message}` : ""}`;
   const needs = bots.filter((a) => ["needs_approval", "error"].includes(stateOf(a)))
-    .map((a) => line(a, stateOf(a) === "error" ? "hit an error" : "is waiting for your approval"));
+    .map((a) => line(a, stateOf(a) === "error" ? "stopped with an error" : "is waiting on you"));
   const missed = bots.filter((a) => missedRun(a, now)).map((a) => `- **${a.name}** missed its ${runTime(missedRun(a, now))} run. It catches up the next time you log on.`);
   const ran = bots.filter((a) => app.events.some((e) => e.agentId === a.id && e.status === "answered"))
     .map((a) => `- **${a.name}**: finished ${app.events.filter((e) => e.agentId === a.id && e.status === "answered").length === 1 ? "once" : `${app.events.filter((e) => e.agentId === a.id && e.status === "answered").length} times`}. Latest: ${a.message || "no message"}`);
@@ -1669,7 +2221,16 @@ function demoSummary() {
 // Opening the HQ from an alert (?agent=<id>) flies to that bot; ?summary=1 opens the morning summary.
 let pendingAgent = new URLSearchParams(location.search).get("agent");
 let pendingSummary = new URLSearchParams(location.search).has("summary");
+let pendingTab = new URLSearchParams(location.search).get("tab"); // ?tab=checkup, from the after-quiet-hours alert
 function openPendingAgent() {
+  if (pendingTab && $("login").hidden) {
+    const tab = $(`tab-${pendingTab}`);
+    pendingTab = null;
+    const url = new URL(location.href);
+    url.searchParams.delete("tab");
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+    if (tab?.getAttribute("role") === "tab") tab.click();
+  }
   if (pendingSummary && $("login").hidden) {
     pendingSummary = false;
     const url = new URL(location.href);
@@ -1690,6 +2251,7 @@ navigator.serviceWorker?.addEventListener("message", (e) => {
   const params = new URL(e.data.url, location.origin).searchParams;
   pendingAgent = params.get("agent");
   pendingSummary = params.has("summary");
+  pendingTab = params.get("tab");
   openPendingAgent();
 });
 
@@ -1835,7 +2397,7 @@ function termRow(l) {
   } else if (kind === "sub" && l.ref) {
     body = h("button", { type: "button", class: "tx sublink", title: "Open this subagent's terminal", onclick: () => openTerminal(l.ref) }, l.t);
   } else {
-    const text = kind === "ask" && !/^(needs|wants)\b/i.test(l.t) ? `Needs approval: ${l.t}` : l.t || TERM_TEXT[kind] || "";
+    const text = kind === "ask" && !/^(needs|wants|waiting)\b/i.test(l.t) ? `Waiting on you: ${l.t}` : l.t || TERM_TEXT[kind] || "";
     body = h("span", { class: "tx" }, text);
   }
   return h("div", { class: `ln k-${kind}` },
@@ -2092,15 +2654,30 @@ function counts() {
 
 function renderChips() {
   const c = counts();
-  $("chips").replaceChildren(...ORDER.map((s) => h("li", {}, h("span", { class: "dot", color: STATES[s].hex }), STATES[s].label, h("b", {}, String(c[s])))));
+  $("chips").replaceChildren(...ORDER.map((s) => h("li", {}, h("button", {
+    type: "button", "aria-pressed": String(app.statusFilter === s),
+    title: app.statusFilter === s ? "Show everyone again" : `Show only the ones that are ${STATES[s].label.toLowerCase()}`,
+    onclick: () => filterStatus(s),
+  }, h("span", { class: "dot", color: STATES[s].hex }), STATES[s].label, h("b", {}, String(c[s]))))));
   $("legend").replaceChildren(
     ...ORDER.map((s) => h("li", {}, h("span", { class: "dot", color: STATES[s].hex }), STATES[s].label)),
     h("li", {}, h("span", { class: "line", color: HANDOFF_HEX }), "Handoff")
   );
 }
 
+const found = (a) => !app.find || [a.name, nameOf(a), a.group, a.system].some((x) => String(x || "").toLowerCase().includes(app.find));
 function visibleAgents() {
-  return app.filter === "all" ? app.agents : app.agents.filter((a) => a.system === app.filter);
+  return app.agents.filter((a) => (app.filter === "all" || a.system === app.filter) && (!app.statusFilter || stateOf(a) === app.statusFilter) && found(a));
+}
+
+// a header count, clicked: just those, in the Team list (or the list view); clicked again, everyone
+function filterStatus(s) {
+  app.statusFilter = app.statusFilter === s ? "" : s;
+  if (app.statusFilter && app.view !== "list") $("tab-team").click();
+  renderChips();
+  renderFilters();
+  renderTeam();
+  renderList();
 }
 
 function renderFilters() {
@@ -2111,7 +2688,11 @@ function renderFilters() {
     "aria-pressed": String(app.filter === value),
     onclick: () => { app.filter = value; renderFilters(); renderTeam(); renderList(); },
   }, text);
-  $("filters").replaceChildren(chip("all", "All systems"), ...systems.map((s) => chip(s, s)));
+  const showing = app.statusFilter ? h("button", {
+    type: "button", class: "status-filter", "aria-pressed": "true", color: STATES[app.statusFilter].hex,
+    title: "Show everyone again", onclick: () => filterStatus(app.statusFilter),
+  }, h("span", { class: "dot", color: STATES[app.statusFilter].hex }), `${STATES[app.statusFilter].label} only`, h("span", { "aria-hidden": "true" }, "\u00d7")) : null;
+  $("filters").replaceChildren(...[showing, chip("all", "All systems"), ...systems.map((s) => chip(s, s))].filter(Boolean));
 }
 
 // sessions first, each followed by its own subagents
@@ -2131,7 +2712,9 @@ function renderTeam() {
   const panel = $("team");
   const list = visibleAgents();
   if (!list.length) {
-    panel.replaceChildren(h("p", { class: "none" }, app.agents.length ? "No agents use this system." : "No agents have checked in yet."));
+    panel.replaceChildren(h("p", { class: "none" }, !app.agents.length ? "No agents have checked in yet."
+      : app.find ? `No bot matches \u201c${app.find}\u201d. Press Esc to clear the search.`
+      : app.statusFilter ? `None right now. Click ${STATES[app.statusFilter].label} at the top again to see everyone.` : "No agents use this system."));
     return;
   }
   const now = Date.now();
@@ -2174,6 +2757,7 @@ function bars(rows, colorOf) {
 
 const usageView = { days: 1, data: null, at: 0, demo: null, loading: false, error: "" };
 const reviewView = { data: null, at: 0, demo: null, loading: false, error: "" };
+const moneyView = { data: null, at: 0, demo: null, loading: false, error: "" };
 const KIND_NAMES = { input: "Input", output: "Output", cacheRead: "Cache read", cacheCreation: "Cache write" };
 const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}K` : String(n));
 const fmtCost = (c) => (c > 0 ? `$${c < 10 ? c.toFixed(2) : Math.round(c)}` : "");
@@ -2196,6 +2780,7 @@ async function loadPanel(view, url, demoData, maxAge, then) {
   then();
 }
 const loadUsage = () => loadPanel(usageView, () => `/api/usage?days=${usageView.days}`, () => demoUsage(usageView.days), 60_000, renderUsage);
+const loadMoney = () => loadPanel(moneyView, () => "/api/money", demoMoney, 60_000, renderMoney);
 const loadReview = () => loadPanel(reviewView, () => "/api/review", demoReview, 300_000, renderReview);
 
 function demoUsage(days) {
@@ -2203,7 +2788,9 @@ function demoUsage(days) {
     const cc = /claude|codex|gemini/i.test(a.system);
     const total = cc ? Math.round((900_000 / (i + 1)) * days) : 0;
     const tokens = cc ? { input: Math.round(total * 0.04), output: Math.round(total * 0.03), cacheRead: Math.round(total * 0.85), cacheCreation: Math.round(total * 0.08) } : {};
-    return { id: a.id, name: a.name, system: a.system, group: a.group, runs: Math.max(1, (9 - i) * days), tokens, total, cost: cc ? Math.round(total * 0.0000024 * 100) / 100 : 0 };
+    const cost = cc ? Math.round(total * 0.0000024 * 100) / 100 : 0;
+    const limit = app.limits[a.id] ?? (app.defaultLimit || null);
+    return { id: a.id, name: a.name, system: a.system, group: a.group, runs: Math.max(1, (9 - i) * days), tokens, total, cost, limit, over: days === 1 && !!limit && cost >= limit };
   }).sort((x, y) => y.total - x.total || y.runs - x.runs);
   const total = rows.reduce((t, r) => ({ runs: t.runs + r.runs, total: t.total + r.total, cost: t.cost + r.cost }), { runs: 0, total: 0, cost: 0 });
   return { days, rows, total, kinds: Object.keys(KIND_NAMES), tokensOn: true };
@@ -2232,23 +2819,33 @@ function usageTable() {
   if (usageView.error && !d) return [head, h("p", {}, usageView.error)];
   if (!d) return [head, h("p", {}, "Loading\u2026")];
   const note = d.tokensOn
-    ? "Tokens come from Claude Code, matched to each desk. Cost is what those tokens would cost at API prices; a Claude plan charges its plan price instead."
+    ? "Tokens come from Claude Code, matched to each desk. Cost is what those tokens would cost at API prices; a Claude plan charges its plan price instead. Set a daily limit on a bot's card."
     : "Runs are counted already. For tokens, run  python scripts\\enable_usage.py  once on the PC and restart Claude Code.";
   if (!d.rows.length) return [head, h("p", {}, d.days === 1 ? "No runs yet today." : "No runs in the last 7 days."), h("p", {}, note)];
   const known = new Set(app.agents.map((a) => a.id));
+  const limits = d.rows.some((r) => r.limit);
+  const rowProps = (r) => {
+    const cls = [known.has(r.id) ? "pick" : "", r.over ? "over" : ""].filter(Boolean).join(" ");
+    const props = { class: cls || null, title: r.over ? `Passed its ${usd(r.limit)} daily limit` : null };
+    if (known.has(r.id)) Object.assign(props, { tabindex: "0", onclick: () => select(r.id, true, true), onkeydown: (e) => { if (e.key === "Enter") select(r.id, true, true); } });
+    return props;
+  };
   const cell = (r) => {
     const parts = (d.kinds || Object.keys(KIND_NAMES)).filter((k) => r.tokens[k]).map((k) => `${KIND_NAMES[k] || k}: ${r.tokens[k].toLocaleString()}`);
     return h("td", { class: "num", title: parts.join("\n") || null }, r.total ? fmtTokens(r.total) : "");
   };
   return [head,
     h("table", { class: "usage-table" },
-      h("thead", {}, h("tr", {}, h("th", {}, "Bot"), h("th", { class: "num" }, "Runs"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num", title: "At API prices" }, "API cost"))),
-      h("tbody", {}, d.rows.map((r) => h("tr", known.has(r.id) ? { class: "pick", tabindex: "0", onclick: () => select(r.id, true, true), onkeydown: (e) => { if (e.key === "Enter") select(r.id, true, true); } } : {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Bot"), h("th", { class: "num" }, "Runs"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num", title: "At API prices" }, "API cost"),
+        limits ? h("th", { class: "num", title: "Daily limit at API prices" }, "Limit") : null)),
+      h("tbody", {}, d.rows.map((r) => h("tr", rowProps(r),
         h("td", {}, h("span", { class: "dot", color: systemColor(r.system) }), r.name),
         h("td", { class: "num" }, r.runs ? String(r.runs) : ""),
         cell(r),
-        h("td", { class: "num" }, fmtCost(r.cost))))),
-      h("tfoot", {}, h("tr", {}, h("td", {}, "All bots"), h("td", { class: "num" }, String(d.total.runs)), h("td", { class: "num" }, d.total.total ? fmtTokens(d.total.total) : ""), h("td", { class: "num" }, fmtCost(d.total.cost))))),
+        h("td", { class: "num" }, r.over ? h("b", { class: "warn" }, fmtCost(r.cost)) : fmtCost(r.cost)),
+        limits ? h("td", { class: "num" }, r.limit ? `${fmtCost(r.limit)}${d.days === 1 ? "" : "/day"}` : "") : null))),
+      h("tfoot", {}, h("tr", {}, h("td", {}, "All bots"), h("td", { class: "num" }, String(d.total.runs)), h("td", { class: "num" }, d.total.total ? fmtTokens(d.total.total) : ""), h("td", { class: "num" }, fmtCost(d.total.cost)),
+        limits ? h("td", {}) : null))),
     h("p", { class: "usage-note" }, note)];
 }
 
@@ -2278,6 +2875,182 @@ function renderUsage() {
     h("h3", {}, "Agents by system"),
     agentsPerSystem.size ? bars(sort(agentsPerSystem), systemColor) : h("p", {}, "No agents yet.")
   ));
+}
+
+// ======================================================================
+// Money: your P&L ledger (scripts/money.py sends its summary hourly) and this month's API spending.
+// Amounts arrive in cents.
+
+const money = (c, sign = true) => {
+  const v = `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  if (!sign) return c < 0 ? `\u2212${v}` : v;
+  return c > 0 ? `+${v}` : c < 0 ? `\u2212${v}` : v;
+};
+const pct = (x) => (x === null || x === undefined ? "" : `${x > 0 ? "+" : x < 0 ? "\u2212" : ""}${Math.abs(x * 100).toFixed(1)}%`);
+const signed = (c) => h("span", { class: c > 0 ? "gain" : c < 0 ? "loss" : "" }, money(c));
+const monthName = (ym) => (ym ? new Date(`${ym}-15T12:00:00`).toLocaleDateString([], { month: "long" }) : "This month");
+
+function demoMoney() {
+  const now = Date.now();
+  const t = (income, expenses, bets, hours = 0) => ({ income, expenses, bets, net: income - expenses + bets, hours });
+  return {
+    money: {
+      updated: now - 12 * 60_000, month: new Date().toISOString().slice(0, 7),
+      monthTotal: t(4120, 2200, 189), allTotal: t(4120, 2200, 958, 6),
+      systems: [
+        { name: "kalshi", month: t(0, 0, 189), all: t(0, 0, 958),
+          record: { wins: 10, losses: 1, voids: 0, open: 1, openStake: 900, staked: 10900, roi: 0.088, roiLo: -0.09, roiHi: 0.27, verdict: "Too few bets to judge (11/30)" } },
+        { name: "history-channel", month: t(4120, 2200, 0, 4), all: t(4120, 2200, 0, 6), record: null },
+      ],
+      open: [{ system: "kalshi", market: "KXHIGHNY-26DEC17-B44.5", side: "no", price: 0.9, stake: 900, status: "open", date: "2026-12-17" }],
+      recent: [
+        { system: "kalshi", market: "KXHIGHCHI-26DEC16-B30.5", side: "no", price: 0.88, stake: 1000, status: "won", pnl: 136, date: "2026-12-16" },
+        { system: "kalshi", market: "KXHIGHMIA-26DEC15-B80.5", side: "no", price: 0.85, stake: 1000, status: "lost", pnl: -1000, date: "2026-12-15" },
+      ],
+    },
+    spend: { total: 14.62, rows: [{ id: app.agents[0]?.id, name: app.agents[0]?.name || "Claude Code", system: "Claude Code", cost: 11.4 },
+      { id: app.agents[1]?.id, name: app.agents[1]?.name || "Codex", system: "Codex", cost: 3.22 }] },
+  };
+}
+
+// ======================================================================
+// Log a Kalshi bet you placed (POST /api/bet): your P&L ledger on the PC gets it, under "kalshi", with the
+// ticker in its name so the Money bot settles it when Kalshi grades the market. It only logs; it never bets.
+
+const betBox = buildBetBox();
+
+function buildBetBox() {
+  const input = (name, attrs) => h("input", { name, autocomplete: "off", ...attrs });
+  const ticker = input("ticker", { type: "text", required: "", spellcheck: "false", placeholder: "KXHIGHNY-26DEC18-B45.5, or paste the market's link" });
+  const label = input("label", { type: "text", maxlength: "100", placeholder: "NYC high Dec 18: NO 45 to 46 (optional)" });
+  const side = h("select", { name: "side" }, h("option", { value: "no" }, "NO"), h("option", { value: "yes" }, "YES"));
+  const price = input("price", { type: "number", min: "1", max: "99", step: "1", required: "", inputmode: "numeric", placeholder: "96" });
+  const contracts = input("contracts", { type: "number", min: "1", step: "1", required: "", inputmode: "numeric", placeholder: "20" });
+  const fee = input("fee", { type: "number", min: "0", step: "0.01", inputmode: "decimal", placeholder: "0.00" });
+  const note = input("note", { type: "text", maxlength: "100", placeholder: "Sam 10 + Alex 10 (optional)" });
+  const total = h("p", { class: "bet-total" });
+  const status = h("p", { class: "bet-note", role: "status" });
+  const submit = h("button", { type: "submit", class: "btn btn-solid" }, "Log bet");
+  const field = (text, el) => h("label", { class: "bet-field" }, h("span", {}, text), el);
+  const TICKER = /\b(KX[A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9.]+)?)\b/;
+  let rid = "";
+  const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const update = () => {
+    rid = ""; // a changed bet is a new bet
+    const p = Number(price.value), n = Number(contracts.value);
+    total.textContent = p >= 1 && p <= 99 && n >= 1 ? `Stake ${money(Math.round(p * n), false)}. Pays ${money(n * 100, false)} if ${side.value.toUpperCase()} wins.` : "";
+  };
+  const form = h("form", { class: "bet-form", oninput: update, onchange: update, onsubmit: async (e) => {
+    e.preventDefault();
+    const t = (ticker.value.toUpperCase().match(TICKER) || [])[1];
+    if (!t) { status.textContent = "That isn't a Kalshi ticker. Copy it from the market page, or paste the page's link."; return; }
+    rid ||= newId(); // pressing twice logs it once
+    const bet = { ticker: t, side: side.value, price: Number(price.value), contracts: Number(contracts.value),
+      fee: Math.round(Number(fee.value || 0) * 100), label: label.value.trim(), note: note.value.trim(), rid };
+    submit.disabled = true;
+    status.textContent = "Logging it in your ledger\u2026";
+    let data;
+    if (app.demo) data = { ok: true, note: `Logged (simulated): ${money(bet.price * bet.contracts, false)} on ${bet.side.toUpperCase()} at ${bet.price}\u00a2.` };
+    else {
+      try {
+        const res = await fetch("/api/bet", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bet) });
+        data = await res.json().catch(() => ({}));
+      } catch {
+        data = { ok: false, error: "Can't reach the HQ. Check your connection." };
+      }
+    }
+    submit.disabled = false;
+    status.textContent = data.ok ? `${data.note || "Logged."} The Money tab updates in a few seconds.` : data.error || "That didn't work.";
+    if (data.ok) {
+      for (const el of [ticker, label, price, contracts, fee, note]) el.value = "";
+      total.textContent = "";
+      rid = "";
+      setTimeout(() => { moneyView.at = 0; loadMoney(); }, 6000);
+    }
+  } },
+    field("Kalshi ticker or link", ticker),
+    field("What it is", label),
+    h("div", { class: "bet-row" }, field("Side", side), field("Price paid (\u00a2)", price), field("Contracts", contracts), field("Fee ($)", fee)),
+    field("Note", note),
+    total,
+    h("div", { class: "actions" }, submit),
+    status);
+  return h("details", { class: "bet-box" },
+    h("summary", {}, "Log a Kalshi bet"),
+    h("p", { class: "bet-help" }, "After you place a bet, log it here. It goes in your P&L ledger on your PC and settles by itself when Kalshi grades the market. This only records it; it never places a bet."),
+    form);
+}
+
+function renderMoney() {
+  const panel = $("money");
+  if (!panel.hidden) loadMoney();
+  const d = moneyView.data;
+  if (!d) {
+    panel.replaceChildren(h("div", { class: "usage" }, h("p", {}, moneyView.error || "Loading\u2026")));
+    return;
+  }
+  const m = d.money;
+  const spend = d.spend || { total: 0, rows: [] };
+  const parts = [];
+  if (!m) {
+    parts.push(h("h3", {}, "Money"),
+      h("p", {}, "Nothing from your P&L ledger yet. On the PC, run  python scripts\\money.py --once  to send it, then keep it running with  autostart.ps1 -Only \"Money\"."));
+  } else {
+    const month = monthName(m.month);
+    const bets = m.systems.filter((s) => s.record);
+    const wins = bets.reduce((n, s) => n + s.record.wins, 0);
+    const losses = bets.reduce((n, s) => n + s.record.losses, 0);
+    const open = m.open.length;
+    const openStake = m.open.reduce((n, b) => n + b.stake, 0);
+    parts.push(
+      h("p", { class: "money-src" }, `From your P&L ledger, updated ${ago(m.updated)} ago. Net is income minus expenses plus settled bets.`),
+      h("ul", { class: "money-stats" },
+        h("li", {}, h("span", {}, month), h("b", { class: m.monthTotal.net > 0 ? "gain" : m.monthTotal.net < 0 ? "loss" : "" }, money(m.monthTotal.net))),
+        h("li", {}, h("span", {}, "All time"), h("b", { class: m.allTotal.net > 0 ? "gain" : m.allTotal.net < 0 ? "loss" : "" }, money(m.allTotal.net))),
+        h("li", {}, h("span", {}, "Bets won\u2013lost"), h("b", {}, `${wins}\u2013${losses}`)),
+        h("li", {}, h("span", {}, "Open bets"), h("b", {}, String(open)), open ? h("small", {}, `${money(openStake, false)} at stake`) : null)),
+      h("h3", {}, "By system"),
+      h("table", { class: "usage-table money-table" },
+        h("thead", {}, h("tr", {}, h("th", {}, "System"), h("th", { class: "num" }, month), h("th", { class: "num" }, "All time"))),
+        h("tbody", {}, m.systems.map((s) => {
+          const tip = (t) => `Income ${money(t.income, false)}, expenses ${money(t.expenses, false)}, bets ${money(t.bets)}${t.hours ? `, ${t.hours} h (${money(Math.round(t.net / t.hours))}/h)` : ""}`;
+          return h("tr", {}, h("td", {}, s.name),
+            h("td", { class: "num", title: tip(s.month) }, signed(s.month.net)),
+            h("td", { class: "num", title: tip(s.all) }, signed(s.all.net)));
+        })),
+        h("tfoot", {}, h("tr", {}, h("td", {}, "Total"), h("td", { class: "num" }, signed(m.monthTotal.net)), h("td", { class: "num" }, signed(m.allTotal.net))))));
+    if (bets.length) {
+      parts.push(h("h3", {}, "Betting, all time"), h("ul", { class: "money-list" }, bets.map((s) => {
+        const r = s.record;
+        const range = r.roiLo != null && r.roiHi != null ? ` (likely ${pct(r.roiLo)} to ${pct(r.roiHi)})` : "";
+        const brier = r.brierModel != null && r.brierMarket != null
+          ? ` Forecasts scored ${r.brierModel.toFixed(3)} against the price's ${r.brierMarket.toFixed(3)} (lower is better).` : "";
+        return h("li", {}, h("b", {}, s.name),
+          h("span", {}, `${r.wins} won, ${r.losses} lost${r.voids ? `, ${r.voids} void` : ""}. Staked ${money(r.staked, false)}, `,
+            signed(s.all.bets), r.roi != null ? ` (${pct(r.roi)} ROI${range}).` : ".", brier),
+          h("span", { class: "money-verdict" }, r.verdict));
+      })));
+    }
+    const betRow = (b, done) => h("li", {},
+      h("span", { class: "money-when" }, b.date ? dayName(b.date) : ""),
+      h("span", { class: "money-market" }, b.market, h("small", {}, `${b.system}, ${(b.side || "").toUpperCase()} at ${b.price != null ? Math.round(b.price * 100) + "\u00a2" : "?"}, ${money(b.stake, false)}`)),
+      h("span", { class: "num" }, done ? (b.status === "void" ? "void" : signed(b.pnl ?? 0)) : "open"));
+    if (m.open.length) parts.push(h("h3", {}, "Open bets"), h("ul", { class: "money-bets" }, m.open.map((b) => betRow(b, false))));
+    if (m.recent.length) parts.push(h("h3", {}, "Recent results"), h("ul", { class: "money-bets" }, m.recent.map((b) => betRow(b, true))));
+  }
+  parts.push(h("h3", {}, "API spending this month"),
+    spend.rows.length ? h("ul", { class: "money-list" },
+      spend.rows.slice(0, 8).map((r) => h("li", { class: "money-spend" }, h("span", {}, h("span", { class: "dot", color: systemColor(r.system) }), r.name), h("span", { class: "num" }, fmtCost(r.cost)))),
+      h("li", { class: "money-spend total" }, h("span", {}, "All bots"), h("span", { class: "num" }, fmtCost(spend.total) || "$0.00")))
+      : h("p", {}, "No token costs counted this month."),
+    h("p", { class: "usage-note" }, "API spending is what the tokens would cost at API prices; a Claude plan charges its plan price instead, so it isn't taken off your net. The Money bot reads your ledger and Kalshi's results; it never places a bet."));
+  // the bet form keeps what you've typed: it's built once and kept while the rest redraws
+  let main = panel.querySelector(":scope > .money-main");
+  if (!main || !panel.contains(betBox)) {
+    main = h("div", { class: "money-main" });
+    panel.replaceChildren(betBox, main);
+  }
+  main.replaceChildren(h("div", { class: "usage money" }, parts));
 }
 
 function renderActivity() {
@@ -2310,28 +3083,81 @@ function scheduleText(a, d) {
   return d.nextRun ? `${d.schedule}. Next: ${runTime(d.nextRun)}` : d.schedule;
 }
 
+// ======================================================================
+// Is your PC there? (GET /api/pc) Its PowerShell helper says "ping" to the HQ every minute; three missed
+// and the PC counts as offline: asleep, off or without internet. Bots on it don't run until it's back.
+
+const pcState = { at: 0, on: false, online: true, seen: null };
+
+async function loadPc() {
+  if (app.demo) return;
+  pcState.at = Date.now();
+  try {
+    const res = await fetch("/api/pc", { credentials: "same-origin", cache: "no-store" });
+    if (!res.ok) return;
+    const p = await res.json();
+    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null });
+  } catch {
+    return; // the HQ itself is unreachable: the connection label already says so
+  }
+  renderPc();
+  renderCheckup();
+}
+
+// never connected (PowerShell not set up) doesn't count as offline
+const pcOffline = () => !app.demo && pcState.on && !pcState.online && !!pcState.seen;
+
+function pcText() {
+  const since = new Date(pcState.seen);
+  const today = since.toDateString() === new Date().toDateString();
+  const when = since.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+  return `Not connected since ${when}, so the bots on it aren't running. It may be asleep, off or without internet, or its PowerShell helper stopped.`;
+}
+
+function renderPc() {
+  const b = $("pc-off");
+  const off = pcOffline();
+  b.hidden = !off;
+  if (!off) return;
+  b.textContent = `PC offline ${ago(pcState.seen)}`;
+  b.title = `${pcText()} Click for Check-up.`;
+}
+$("pc-off").addEventListener("click", () => $("tab-checkup").click());
+setInterval(() => { if (pcOffline()) renderPc(); }, 60_000); // keeps "offline 2h" current
+
 function renderCheckup() {
   const panel = $("checkup-list");
   renderPushBox();
   renderReview();
   const now = Date.now();
   const items = [];
+  if (pcOffline()) items.push([{ id: "pc" }, "error", "Your PC is offline", pcText()]);
   for (const a of app.agents) {
     const st = stateOf(a);
     const age = now - a.updatedAt;
     const missed = missedRun(a, now);
     if (missed) items.push([a, "needs_approval", `${a.name} missed its ${runTime(missed)} run`, "The PC was probably off or asleep. It catches up the next time you log on."]);
-    if (st === "error") items.push([a, st, `${a.name} hit an error`, a.message || "Check its logs, then run it again."]);
-    else if (st === "needs_approval") items.push([a, st, `${a.name} is waiting for your approval`, a.message || "Open its session to approve or deny."]);
+    const over = isSub(a) ? null : app.overLimit[a.id];
+    if (over) items.push([a, "needs_approval", `${a.name} passed its ${usd(over.limit)} daily limit`, `${usd(over.spent)} today at API prices. It keeps running: stop it from its session if you want, or change the limit on its card.`]);
+    if (st === "error") items.push([a, st, `${a.name} stopped with an error`, a.message || "Check its logs, then run it again."]);
+    else if (st === "needs_approval") items.push([a, st, `${a.name} is waiting on you`,
+      a.message || (a.system === "Claude Code" ? "Open its session to approve or deny." : "It's waiting on you"), true]);
     else if (st === "no_update") items.push([a, st, `${a.name} went quiet ${ago(a.updatedAt, now)} ago while working`, "It may have crashed or lost its connection."]);
     else if (age > 3 * 24 * 3600 * 1000) items.push([a, "idle", `${a.name} hasn't checked in for ${ago(a.updatedAt, now)}`, "Retired? Click it, then use Remove from office on its card."]);
   }
+  // redraw only when something changed, so an open list doesn't jump on every refresh
+  const key = JSON.stringify([items.map(([a, st, title, sub, ask]) => [a.id, st, title, sub, ask ? a.detail?.ask ?? null : null]),
+    app.agents.length, [...checkupOpen], seenState, snoozeState, fileState, pcTasks.off, pcOffline() && pcState.seen,
+    itemState.busy, itemState.note, [...itemState.done]]);
+  if (key === checkupKey && panel.childElementCount) return;
+  checkupKey = key;
   if (!items.length) {
     panel.replaceChildren(h("p", { class: "ok" }, h("span", { class: "dot", color: STATES.working.hex }), app.agents.length ? "All agents look healthy." : "No agents to check yet."));
     return;
   }
-  panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub]) =>
-    h("li", {}, h("span", { class: "dot", color: STATES[st].hex }), h("span", {}, h("b", {}, title), h("span", { class: "sub" }, sub)), h("span", {}))
+  panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub, ask]) =>
+    h("li", {}, h("span", { class: "dot", color: STATES[st].hex }),
+      h("span", {}, h("b", {}, title), h("span", { class: "sub" }, sub), ask ? waitingDetails(a) : null), h("span", {}))
   )));
 }
 
@@ -2442,6 +3268,7 @@ function render() {
   renderFilters();
   renderTeam();
   renderUsage();
+  renderMoney();
   renderActivity();
   renderCheckup();
   renderList();
@@ -2465,10 +3292,12 @@ async function refresh() {
     const data = await res.json();
     if (app.demo) return; // simulation was switched on while waiting
     hideLogin();
-    Object.assign(app, { title: data.title, agents: data.agents, events: data.events, lastOk: Date.now(), failed: false });
+    Object.assign(app, { title: data.title, agents: data.agents, events: data.events, lastOk: Date.now(), failed: false,
+      limits: data.limits || {}, defaultLimit: data.defaultLimit || 0, overLimit: data.overLimit || {} });
     render();
     openPendingAgent();
     if (push.state === "checking") checkPush().then(renderCheckup);
+    if (Date.now() - pcState.at > 60_000) loadPc();
   } catch {
     app.failed = true;
     renderConn();
@@ -2512,10 +3341,10 @@ const DEMO = [
   ["CSE 546 helper", "School", "Claude"],
   ["CIS 481 notes", "School", "Claude"],
   ["Study audio", "School", "ElevenLabs"],
-  ["GooseSlots editor", "FoxLine Media", "Claude Code"],
-  ["History writer", "FoxLine Media", "Grok"],
-  ["History cover", "FoxLine Media", "Grok"],
-  ["Thumbnail bot", "FoxLine Media", "Python"],
+  ["SideChannel editor", "Acme Media", "Claude Code"],
+  ["History writer", "Acme Media", "Grok"],
+  ["History cover", "Acme Media", "Grok"],
+  ["Thumbnail bot", "Acme Media", "Python"],
   ["Kalshi scanner", "Trading", "Python"],
   ["Odds engine", "Trading", "Python"],
   ["Inbox sorter", "Ops", "Grok"],
@@ -2558,8 +3387,36 @@ function startDemo() {
     hunter.detail.lastReport = { id: DEMO_REPORT.id, t: DEMO_REPORT.ts, title: DEMO_REPORT.title };
     hunter.detail.schedule = "Weekdays at 8:12 AM";
     hunter.detail.nextRun = Date.now() + 20 * 3600_000;
+    // a bot that's waiting on you, with what it's waiting on (made-up companies)
+    Object.assign(hunter, { status: "needs_approval", state: "needs_approval", message: "Acme Robotics closes Dec 21 (in 5 days), still drafted" });
+    hunter.detail.hold = true;
+    hunter.detail.ask = {
+      do: "Submit these yourself, then mark them applied in the job tracker.",
+      items: [
+        { t: "Acme Robotics: Software Engineering Intern", s: "Closes Dec 21 (in 5 days), fit 88", u: "https://example.com/jobs/acme", a: "applied", k: "a1c3e5f7a9b0c2d4" },
+        { t: "Northwind Labs: ML Intern", s: "Closes Jan 9 (in 24 days), fit 81", u: "https://example.com/jobs/northwind", a: "applied", k: "b2d4f6a8c0e1f3a5" },
+        { t: "Contoso Security: SOC Analyst Intern", s: "No deadline stated, fit 76", a: "applied", k: "c3e5a7b9d1f2a4b6" },
+      ],
+      link: { t: "Open the Acme Robotics posting", u: "https://example.com/jobs/acme" },
+    };
+  }
+  // a bot waiting on you with files on your PC (Open and Show in folder)
+  const writer = app.agents.find((a) => a.name === "History writer");
+  if (writer) {
+    Object.assign(writer, { status: "needs_approval", state: "needs_approval", message: "Ep 3 is ready for you to watch" });
+    writer.detail.hold = true;
+    writer.detail.ask = {
+      do: 'Watch "The Lost Fleet | Episode 3", then check its thumbnail and description.',
+      items: [
+        { t: "The video, about 12 min", s: "C:\\Users\\you\\Documents\\history\\ep03\\out\\final.mp4" },
+        { t: "Thumbnail", s: "C:\\Users\\you\\Documents\\history\\ep03\\out\\thumbnail.jpg" },
+      ],
+    };
   }
   app.events = [];
+  app.limits = { [app.agents[0].id]: 2, [app.agents[1].id]: 5 };
+  app.defaultLimit = 0;
+  app.overLimit = { [app.agents[0].id]: { spent: 2.16, limit: 2 } };
   // the first session is busy and has handed work to two subagents
   Object.assign(app.agents[0], { status: "working", state: "working", message: "Using Agent: Map how hooks are parsed" });
   demoSubs = 0;
@@ -2721,7 +3578,9 @@ document.querySelectorAll('[role="tab"]').forEach((tab) =>
       $(t.getAttribute("aria-controls")).hidden = !on;
     });
     $("filters").hidden = tab.id !== "tab-team";
+    $("find-row").hidden = tab.id !== "tab-team";
     if (tab.id === "tab-usage") renderUsage();
+    if (tab.id === "tab-money") renderMoney();
     if (tab.id === "tab-checkup") renderReview();
   })
 );
@@ -2737,6 +3596,38 @@ document.querySelectorAll("[data-theme-btn]").forEach((b) =>
 $("list-btn").addEventListener("click", () => setView(app.view === "list" ? "3d" : "list"));
 
 $("home-btn").addEventListener("click", goHome);
+// Find a bot: / (anywhere but a text box) jumps to the Find box; typing narrows the Team list (or the list
+// view); Enter opens the first match and flies to it; Esc clears it.
+const findBox = $("find");
+findBox.addEventListener("input", () => {
+  app.find = findBox.value.trim().toLowerCase();
+  renderTeam();
+  renderList();
+});
+findBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const first = visibleAgents().find((a) => !isSub(a)) || visibleAgents()[0];
+    if (first) select(first.id, app.view === "3d", true);
+  } else if (e.key === "Escape") {
+    e.stopPropagation();
+    findBox.value = "";
+    app.find = "";
+    findBox.blur();
+    renderTeam();
+    renderList();
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || !$("login").hidden || $("report").open) return;
+  const el = document.activeElement;
+  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return; // typing a slash
+  if ($("shell").contains(el) || (term.id && $("term").contains(el))) return; // PowerShell and the terminal get it
+  e.preventDefault();
+  if ($("tab-team").getAttribute("aria-selected") !== "true" && app.view !== "list") $("tab-team").click();
+  findBox.focus();
+  findBox.select();
+});
+
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || !$("login").hidden || $("report").open) return; // an open report closes itself
   if ($("shell").contains(document.activeElement)) return; // Esc belongs to PowerShell

@@ -82,6 +82,9 @@ const auth = { Authorization: "Bearer agent-secret", "Content-Type": "applicatio
 let r = await call("/api/login", { method: "POST", body: JSON.stringify({ password: "view-secret" }) });
 const cookie = r.headers.get("Set-Cookie").split(";")[0];
 const viewer = { Cookie: cookie };
+// quiet hours hold alerts at night; this test checks alerts going out, whatever time it runs
+r = await call("/api/quiet", { method: "POST", headers: { ...viewer, "Content-Type": "application/json" }, body: JSON.stringify({ on: false, from: 23, to: 7 }) });
+if (r.status !== 200) throw new Error(`couldn't turn quiet hours off: ${r.status}`);
 const page = { Cookie: cookie, Origin: base, "Content-Type": "application/json" };
 
 // ---------- reports ----------
@@ -187,7 +190,7 @@ async function checkPush(p, title) {
 
 r = await call("/api/push/test", { method: "POST", headers: page });
 assert.deepEqual(await r.json(), { ok: true, sent: 1 });
-let msg = await checkPush(sent.pop(), "Agent HQ says hi");
+let msg = await checkPush(sent.pop(), "Phone alerts are on");
 assert.equal(msg.url, "/");
 
 // an approval request pings the phone; a plain working update doesn't
@@ -197,13 +200,13 @@ assert.equal(sent.length, 0);
 await call("/api/checkin", { method: "POST", headers: auth, body: JSON.stringify({ name: "Job Hunter", status: "needs_approval", message: "20 new matches" }) });
 await settle();
 assert.equal(sent.length, 1);
-msg = await checkPush(sent.pop(), "Job Hunter needs your approval");
-assert.equal(msg.body, "20 new matches");
+msg = await checkPush(sent.pop(), "Job Hunter is waiting on you");
+assert.equal(msg.body, "20 new matches. Tap to see what it needs.");
 assert.equal(msg.url, "/?agent=job-hunter");
 
 // the service worker's fallback asks for the newest alert
 r = await call("/api/push/latest", { headers: viewer });
-assert.equal((await r.json()).title, "Job Hunter needs your approval");
+assert.equal((await r.json()).title, "Job Hunter is waiting on you");
 assert.equal((await call("/api/push/latest")).status, 401);
 
 // a phone that unsubscribed (410) is forgotten
@@ -257,7 +260,7 @@ r = await call("/api/summary");
 assert.equal(r.status, 401);
 let sum = await (await call("/api/summary", { headers: viewer })).json();
 assert.deepEqual(sum.sections.map((x) => x.heading.replace(/Since .*/, "Since")), ["Needs you", "Missed runs", "Since", "New reports"]);
-assert.match(sum.sections[0].lines.join("\n"), /\*\*Grader\*\* hit an error: ESPN didn't answer/);
+assert.match(sum.sections[0].lines.join("\n"), /\*\*Grader\*\* stopped with an error: ESPN didn't answer/);
 assert.match(sum.sections[1].lines[0], /\*\*Sched Bot\*\* missed its .* run/);
 assert.match(sum.sections[2].lines.join("\n"), /\*\*Writer\*\*: finished once\. Latest: Draft ready/);
 assert.ok(!sum.markdown.includes("Helper"), "subagents stay out of the summary");
@@ -268,7 +271,7 @@ assert.match(sum.markdown, /^# Morning summary, /);
 // the cron sends it once, in the 8 o'clock hour of HQ_TZ
 r = await call("/api/push/subscribe", { method: "POST", headers: page, body: JSON.stringify(sub) });
 assert.equal(r.status, 200);
-const cronEnv = { ...env, HQ_URL: base, HQ_TZ: "America/Kentucky/Louisville", SUMMARY_HOUR: "8" };
+const cronEnv = { ...env, HQ_URL: base, HQ_TZ: "America/New_York", SUMMARY_HOUR: "8" };
 const at = (iso) => new Date(iso).getTime();
 sent.length = 0;
 assert.equal(await morningSummary(cronEnv, at("2026-12-15T12:30:00Z")), "not now"); // 7:30 AM EST
@@ -277,10 +280,10 @@ assert.equal(await morningSummary(cronEnv, at("2026-12-15T13:45:00Z")), "already
 assert.equal(await morningSummary(cronEnv, at("2026-07-15T12:30:00Z")), "sent to 1", "8:30 AM EDT in summer");
 assert.equal(await morningSummary({ ...cronEnv, SUMMARY_HOUR: "off" }, at("2026-12-16T13:30:00Z")), "off");
 assert.equal(sent.length, 2);
-const note = await checkPush(sent[0], "Morning summary");
+const note = await checkPush(sent[0], "Morning summary: 1 thing needs you");
 assert.equal(note.url, "/?summary=1");
 assert.equal(note.tag, "summary-2026-12-15");
-assert.match(note.body, /^1 needs you\b.*1 new report\.$/);
+assert.equal(note.body, "Stopped with an error: Grader. Overnight: 3 bots ran, 1 new report.");
 // Send now (from the page)
 sent.length = 0;
 r = await call("/api/summary/send", { method: "POST", headers: { ...page, Origin: "https://evil.example.com" } });

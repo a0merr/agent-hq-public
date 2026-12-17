@@ -198,10 +198,14 @@ class WebSocket:
         return b[0] & 0x80, b[0] & 0x0F, payload
 
     # the I/O thread
-    def run(self, on_message, ping_every: float = 25, dead_after: float = 75) -> None:
-        last_in = last_ping = time.time()
+    def run(self, on_message, ping_every: float = 25, dead_after: float = 75, beat_every: float = 60) -> None:
+        last_in = last_ping = last_beat = time.time()
         while True:
             self._flush()
+            # a text "ping" the relay answers without waking up, noting the time: the HQ's "PC offline" check
+            if time.time() - last_beat > beat_every:
+                self.sock.sendall(self._frame_bytes(0x1, b"ping"))
+                last_beat = time.time()
             frame = self._next_frame()
             if frame:
                 last_in = time.time()
@@ -378,11 +382,16 @@ class Shell:
 
 
 # ---------------------------------------------------------------------------------------------
-# Run now / Stop: this PC's "AgentHQ - ..." scheduled tasks, and nothing else
+# Run now / Restart / Stop: this PC's "AgentHQ - ..." scheduled tasks, and nothing else
 # ---------------------------------------------------------------------------------------------
 
 TASK_PREFIX = "AgentHQ - "
 NOT_FROM_HQ = {"AgentHQ - PowerShell helper"}  # stopping it would cut the HQ off this PC
+# Tasks whose desks have other names. Any other task runs the desk named after it ("AgentHQ - Money" -> Money).
+TASK_DESKS = {
+    "AgentHQ - Job deadlines": ["Applications"],
+    "AgentHQ - Inbox": ["Inbox", "Calendar"],
+}
 TASK_NAME = re.compile(r"^AgentHQ - [\w .&()'-]{1,80}$")
 LIST_TASKS = (
     "Get-ScheduledTask -TaskName 'AgentHQ - *' -ErrorAction SilentlyContinue | ForEach-Object { "
@@ -393,6 +402,30 @@ LIST_TASKS = (
     "next = $(if ($i.NextRunTime) { $i.NextRunTime.ToString('o') } else { '' }) } } | ConvertTo-Json -Compress"
 )
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LOG_LINES = 80  # Read log: the last this-many lines
+# Read log hides anything that looks like a key, token or password
+SECRET_PATTERNS = [
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[hidden]"),
+    (re.compile(r"(?i)\b((?:api[_-]?key|apikey|key|token|access_token|refresh_token|client_secret|secret|password|passwd|pwd|authorization)"
+                r"[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,;]{4,}"), r"\1[hidden]"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{10,}"), "[hidden]"),
+    (re.compile(r"\b(?:ghp|gho|github_pat|xox[abpr])_?[A-Za-z0-9_-]{10,}"), "[hidden]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[hidden]"),
+    (re.compile(r"\bya29\.[0-9A-Za-z._-]{10,}"), "[hidden]"),
+]
+
+
+def hide_secrets(text: str) -> str:
+    for pattern, repl in SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def task_args_script(name: str) -> str:
+    # the task's arguments; the name only has letters, digits, spaces and .&()'- (TASK_NAME), and a '
+    # is doubled for PowerShell's single quotes
+    quoted = name.replace("'", "''")
+    return f"(Get-ScheduledTask -TaskName '{quoted}' -ErrorAction SilentlyContinue).Actions | Select-Object -First 1 -ExpandProperty Arguments"
 
 
 def _run(args: list, timeout: float = 30) -> subprocess.CompletedProcess:
@@ -402,8 +435,9 @@ def _run(args: list, timeout: float = 30) -> subprocess.CompletedProcess:
 class Tasks:
     """List, run and stop this PC's AgentHQ scheduled tasks. `run` is swappable for tests."""
 
-    def __init__(self, run=_run, bots_dir: Path = HERE.parent / "bots", logs_dir: Path = HERE.parent / "logs"):
+    def __init__(self, run=_run, bots_dir: Path = HERE.parent / "bots", logs_dir: Path = HERE.parent / "logs", sleep=time.sleep):
         self.run = run
+        self.sleep = sleep
         self.bots_dir = bots_dir
         self.logs_dir = logs_dir
 
@@ -425,6 +459,7 @@ class Tasks:
             tasks.append({
                 "name": name,
                 "bot": name[len(TASK_PREFIX):],
+                "bots": TASK_DESKS.get(name, [name[len(TASK_PREFIX):]]),  # the desks this task runs
                 "state": str(t.get("state") or ""),          # Ready, Running, Disabled, Queued
                 "last": str(t.get("last") or ""),
                 "result": t.get("result"),                     # 0 is success
@@ -432,6 +467,40 @@ class Tasks:
                 "control": name not in NOT_FROM_HQ,
             })
         return sorted(tasks, key=lambda t: t["name"])
+
+    def read_log(self, name: str) -> dict:
+        """The last lines of the log file the task writes to (autostart.ps1 and schedule-bot.ps1 pass it to
+        run_hidden.py as its first argument). Only files in agent-hq\\logs; secrets hidden."""
+        out = self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", task_args_script(name)])
+        args = re.findall(r'"([^"]+)"', out.stdout or "")
+        logs = self.logs_dir.resolve()
+        path = None
+        for a in args[1:2]:  # run_hidden.py's first argument is the log file
+            try:
+                p = Path(a).resolve()
+                p.relative_to(logs)
+            except (OSError, ValueError):
+                continue
+            if p.suffix.lower() == ".log":
+                path = p
+        if not path:
+            return {"ok": False, "error": f"{name[len(TASK_PREFIX):]} doesn't write a log the HQ can read."}
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 64_000))
+                raw = f.read()
+        except OSError:
+            return {"ok": False, "error": f"There's no log yet ({path.name})."}
+        lines = raw.decode("utf-8", "replace").replace("\r\n", "\n").split("\n")
+        if size > 64_000:
+            lines = lines[1:]  # the first may be cut in the middle
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines = lines[-LOG_LINES:]
+        text = hide_secrets("\n".join(lines).strip())[-20_000:]
+        return {"ok": True, "text": text or "(The log is empty.)", "note": f"The last {min(len(lines), LOG_LINES)} lines of logs\\{path.name}"}
 
     def _bot_key(self, bot_name: str):
         """bots\\<key>.json whose "name" is this bot, so a Run now isn't skipped as already done."""
@@ -446,15 +515,18 @@ class Tasks:
     def act(self, action: str, name: str) -> dict:
         if action == "list":
             return {"ok": True, "tasks": self.list()}
-        if action not in ("run", "stop") or not TASK_NAME.match(name):
+        if action not in ("run", "restart", "stop", "log") or not TASK_NAME.match(name):
             return {"ok": False, "error": "Unknown request."}
-        if name in NOT_FROM_HQ:
+        if name in NOT_FROM_HQ and action != "log":
             return {"ok": False, "error": "The HQ can't stop or restart its own connection to this PC."}
         known = {t["name"]: t for t in self.list()}
         if name not in known:
             return {"ok": False, "error": f"There's no scheduled task called {name!r} on this PC."}
+        if action == "log":
+            return self.read_log(name)
         note = ""
-        if action == "run":
+        desks = TASK_DESKS.get(name, [name[len(TASK_PREFIX):]])
+        if action in ("run", "restart"):
             key = self._bot_key(name[len(TASK_PREFIX):])
             if key:
                 # bot.py skips a scheduled start if it already ran for today's time; Run now means now
@@ -463,6 +535,25 @@ class Tasks:
                     (self.logs_dir / f"bot-{key}.lastrun").write_text("0", encoding="utf-8")
                 except OSError:
                     pass
+        if action == "restart" and known[name]["state"] == "Running":
+            # end it, wait until Windows has, then start it again (a running task ignores a second start)
+            out = self.run(["schtasks", "/End", "/TN", name])
+            if out.returncode != 0:
+                return {"ok": False, "error": (out.stderr or out.stdout or "Task Scheduler refused.").strip()[:300]}
+            for _ in range(8):
+                self.sleep(0.5)
+                if {t["name"]: t for t in self.list()}.get(name, {}).get("state") != "Running":
+                    break
+            else:
+                return {"ok": False, "error": f"{desks[0]} didn't stop in time. Try again in a moment.", "tasks": self.list()}
+            out = self.run(["schtasks", "/Run", "/TN", name])
+            if out.returncode != 0:
+                return {"ok": False, "error": (out.stderr or out.stdout or "Task Scheduler refused.").strip()[:300], "tasks": self.list()}
+            both = " and ".join(desks)
+            note = (f"Restarted. {both} run together, so both check in again within a minute." if len(desks) > 1
+                    else "Restarted. It checks in again within a minute.")
+            return {"ok": True, "note": note, "tasks": self.list()}
+        if action in ("run", "restart"):
             if known[name]["state"] == "Running":
                 return {"ok": False, "error": f"{name[len(TASK_PREFIX):]} is already running."}
             out = self.run(["schtasks", "/Run", "/TN", name])
@@ -475,6 +566,62 @@ class Tasks:
         return {"ok": True, "note": note, "tasks": self.list()}
 
 
+# ---------------------------------------------------------------------------------------------
+# Open / Show in folder: a file a bot listed on its card (a video to watch, a thumbnail), on this PC
+# ---------------------------------------------------------------------------------------------
+
+# Only files that open in a viewer: never programs or scripts, which would run.
+OPEN_OK = {
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mp3", ".wav", ".m4a",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".txt", ".md", ".pdf", ".csv", ".json", ".srt", ".vtt", ".log", ".docx", ".xlsx", ".pptx",
+}
+
+
+def _open_default(path: Path) -> None:
+    os.startfile(str(path))  # Windows: opens it in its usual app
+
+
+class Files:
+    """Opens a file, or shows it in File Explorer, if it's in your user folder. Swappable parts for tests."""
+
+    def __init__(self, home: Path | None = None, opener=_open_default, run=_run, windows: bool = os.name == "nt"):
+        self.home = (home or Path.home()).resolve()
+        self.opener = opener
+        self.run = run
+        self.windows = windows
+
+    def act(self, action: str, raw: str) -> dict:
+        if action not in ("open", "reveal") or not isinstance(raw, str) or not raw or len(raw) > 400 or any(ord(c) < 32 for c in raw):
+            return {"ok": False, "error": "Unknown request."}
+        if not self.windows:
+            return {"ok": False, "error": "Opening files works on Windows only."}
+        path = Path(raw)
+        if not path.is_absolute():
+            return {"ok": False, "error": "That isn't a full file path."}
+        try:
+            path = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return {"ok": False, "error": f"{Path(raw).name} isn't on this PC any more."}
+        try:
+            path.relative_to(self.home)
+        except ValueError:
+            return {"ok": False, "error": "The HQ only opens files in your user folder."}
+        if action == "reveal":
+            # explorer returns 1 even when it worked, so its exit code is ignored
+            self.run(["explorer.exe", f"/select,{path}"] if path.is_file() else ["explorer.exe", str(path)])
+            return {"ok": True, "note": "Shown in File Explorer on your PC."}
+        if not path.is_file():
+            return {"ok": False, "error": f"{path.name} is a folder. Use Show in folder."}
+        if path.suffix.lower() not in OPEN_OK:
+            return {"ok": False, "error": f"The HQ doesn't open {path.suffix or 'files like that'} files. Use Show in folder."}
+        try:
+            self.opener(path)
+        except OSError as exc:
+            return {"ok": False, "error": f"Windows couldn't open it: {exc}"[:300]}
+        return {"ok": True, "note": f"Opened {path.name} on your PC."}
+
+
 class Helper:
     def __init__(self, hq_url: str, token: str):
         base = hq_url.rstrip("/")
@@ -484,6 +631,7 @@ class Helper:
         self.shells: dict[str, Shell] = {}
         self.lock = threading.Lock()
         self.tasks = Tasks()
+        self.files = Files()
         threading.Thread(target=self._reaper, daemon=True).start()
 
     def send(self, msg: dict) -> None:
@@ -528,12 +676,47 @@ class Helper:
     def task(self, msg: dict) -> None:
         action, name = str(msg.get("action", "")), str(msg.get("name", ""))
         try:
-            answer = self.tasks.act(action, name)
+            if action in ("open", "reveal"):
+                name = str(msg.get("path", ""))
+                answer = self.files.act(action, name)
+            elif action == "applied":
+                name = str(msg.get("key", ""))
+                answer = self.applied(name)
+            elif action == "bet":
+                bet = msg.get("bet") if isinstance(msg.get("bet"), dict) else {}
+                name = str(bet.get("ticker", ""))[:60]
+                answer = self.log_bet(bet)
+            else:
+                answer = self.tasks.act(action, name)
         except Exception as exc:  # Task Scheduler not available, timeout, ...
             answer = {"ok": False, "error": f"Couldn't reach Task Scheduler: {exc}"}
-        if action in ("run", "stop"):
+        if action in ("run", "restart", "stop", "open", "reveal", "applied", "bet"):
             log(f"{action} {name} for {msg.get('email') or 'the HQ'}: {answer.get('note') or answer.get('error')}")
         self.send({"t": "task", "id": str(msg.get("id", ""))[:32], **answer})
+
+    def applied(self, key: str) -> dict:
+        """Mark applied: that application's status becomes "applied" in the job tracker (you submitted it
+        yourself), then the Applications desk checks again so the HQ shows it."""
+        import job_deadlines  # the Applications bot owns the tracker; it's next to this file
+        answer = job_deadlines.mark_applied(key)
+        if answer.get("ok"):
+            try:
+                if self.tasks.act("restart", "AgentHQ - Job deadlines").get("ok"):
+                    answer["note"] += " The Applications desk updates in a minute."
+            except Exception:  # the desk catches up at its next hourly check
+                pass
+        return answer
+
+    def log_bet(self, bet: dict) -> dict:
+        """Log a Kalshi bet in your P&L ledger (the Money bot's code), then refresh the Money tab."""
+        import money  # next to this file; it imports pnl-ledger the same way the Money bot does
+        answer = money.log_bet(bet)
+        if answer.get("ok"):
+            try:
+                self.tasks.act("restart", "AgentHQ - Money")  # it re-sends the Money tab in a few seconds
+            except Exception:
+                pass
+        return answer
 
     def open(self, sid: str, msg: dict) -> None:
         with self.lock:

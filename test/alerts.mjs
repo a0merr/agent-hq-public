@@ -1,0 +1,51 @@
+// What phone alerts say: plain words, the bot's name, what to do, and how much is waiting.
+// Run:  node test/alerts.mjs
+import assert from "node:assert/strict";
+import { alertMessage, clip, summaryPush } from "../src/index.js";
+
+// a bot waiting on you with a list: the title is what happened, the body is who and what to do
+const apps = alertMessage({ name: "Applications", status: "needs_approval", message: "Acme Bio application closes Dec 21 (in 5 days), not submitted yet",
+  ask: { do: "Submit these yourself, then set their status to applied in the job tracker (job_search_tracker.csv).", items: [{ t: "a" }, { t: "b" }], more: 7 } });
+assert.equal(apps.title, "Acme Bio application closes Dec 21 (in 5 days), not submitted yet");
+assert.equal(apps.body, "Applications: Submit these yourself, then set their status to applied in the job tracker (job_search_tracker.csv). Tap to see all 9.");
+
+// only the first sentence of a long "what to do", so the count still fits
+const picks = alertMessage({ name: "Pick engine", status: "needs_approval", message: "10 picks waiting for your review (Dec 16)",
+  ask: { do: "Approve or reject each pick in the review queue. Nothing is published until you do. If the page doesn't open, start the dashboard with launch_dashboard.bat.", items: Array.from({ length: 10 }, () => ({ t: "x" })) } });
+assert.equal(picks.body, "Pick engine: Approve or reject each pick in the review queue. Tap to see all 10.");
+const one = alertMessage({ name: "Inbox", status: "needs_approval", message: "Important email from Ann: Contract", ask: { do: "Read them in Gmail", items: [{ t: "x" }] } });
+assert.equal(one.body, "Inbox: Read them in Gmail. Tap to see it.");
+
+// a long title is cut at a word, with an ellipsis
+const gap = alertMessage({ name: "Price scanner", status: "needs_approval",
+  message: "3 price gaps, biggest: YES on Kalshi, New York Dec 17, 52° to 53° and some more words here", ask: { do: "Prices move fast: check first." } });
+assert.ok(gap.title.length <= 70 && gap.title.endsWith("\u2026") && !/\s\u2026$/.test(gap.title), gap.title);
+assert.equal(gap.body, "Price scanner: Prices move fast: check first. Tap to open it.");
+
+// Claude Code asking permission: name in the title, where to answer in the body
+const cc = alertMessage({ name: "Claude Code: agent-hq", system: "Claude Code", status: "needs_approval", message: "Wants to use Bash: git push origin main" });
+assert.deepEqual(cc, { title: "Claude Code: agent-hq is waiting on you", body: "Wants to use Bash: git push origin main. Approve or deny it in its session." });
+
+// errors and finishes
+assert.deepEqual(alertMessage({ name: "Grader", status: "error", message: "ESPN didn't answer" }),
+  { title: "Grader stopped with an error", body: "ESPN didn't answer. Tap to see its terminal." });
+assert.equal(alertMessage({ name: "Grader", status: "error", message: "" }).body, "It didn't say why. Tap to see its terminal.");
+assert.deepEqual(alertMessage({ name: "Writer", status: "answered", message: "Draft ready" }), { title: "Writer finished", body: "Draft ready" });
+
+// clip never splits a word
+assert.equal(clip("one two three four", 12), "one two\u2026");
+assert.equal(clip("short", 12), "short");
+
+// the morning summary names who needs you
+const base = { counts: { ran: 2, reports: 1 }, names: { waiting: ["Applications", "Video pipeline", "Pick engine", "Inbox"], errors: [], missed: ["Job Hunter"] } };
+assert.deepEqual(summaryPush(base), {
+  title: "Morning summary: 5 things need you",
+  body: "Waiting on you: Applications, Video pipeline, Pick engine and 1 more. Missed a run: Job Hunter. Overnight: 2 bots ran, 1 new report.",
+  url: "/?summary=1",
+});
+assert.deepEqual(summaryPush({ counts: { ran: 0, reports: 0 }, names: { waiting: [], errors: [], missed: [] } }),
+  { title: "Morning summary: all quiet", body: "Nothing ran overnight.", url: "/?summary=1" });
+assert.equal(summaryPush({ counts: { ran: 1, reports: 0 }, names: { waiting: ["Money"], errors: [], missed: [] } }).body,
+  "Waiting on you: Money. Overnight: 1 bot ran.");
+
+console.log("alerts.mjs: all checks passed");

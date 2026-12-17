@@ -26,6 +26,7 @@
     <div class="brand"><span class="logo" aria-hidden="true"></span><h1 id="title">Agent HQ</h1></div>
     <ul class="chips" id="chips" aria-label="Agents by status"></ul>
     <div class="bar-right">
+      <button type="button" class="pc-off" id="pc-off" hidden></button>
       <p class="conn" id="conn" role="status" aria-live="polite">Connecting</p>
       <div class="seg" role="group" aria-label="Lighting">
         <button type="button" data-theme-btn="night" aria-pressed="true">Night</button>
@@ -55,17 +56,23 @@
     <section class="listview" id="listview" hidden aria-label="All agents"></section>
 
     <aside class="panel">
+      <div class="panel-grip" id="panel-grip" role="separator" aria-orientation="vertical" aria-label="Panel width" tabindex="0" title="Drag to make the panel wider or narrower. Double-click to reset."></div>
       <section class="card" id="card" hidden aria-label="Selected agent" aria-live="polite"></section>
       <div class="tabs" role="tablist">
         <button type="button" role="tab" id="tab-team" aria-selected="true" aria-controls="team">Team</button>
         <button type="button" role="tab" id="tab-usage" aria-selected="false" aria-controls="usage">Usage</button>
         <button type="button" role="tab" id="tab-activity" aria-selected="false" aria-controls="activity">Activity</button>
+        <button type="button" role="tab" id="tab-money" aria-selected="false" aria-controls="money">Money</button>
         <button type="button" role="tab" id="tab-checkup" aria-selected="false" aria-controls="checkup">Check-up</button>
+      </div>
+      <div class="find" id="find-row">
+        <input type="search" id="find" placeholder="Find a bot  ( / )" aria-label="Find a bot by name" autocomplete="off" spellcheck="false">
       </div>
       <div class="filters" id="filters" role="group" aria-label="Filter by system"></div>
       <div class="tabpanel" id="team" role="tabpanel" aria-labelledby="tab-team"></div>
       <div class="tabpanel" id="usage" role="tabpanel" aria-labelledby="tab-usage" hidden></div>
       <div class="tabpanel" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
+      <div class="tabpanel" id="money" role="tabpanel" aria-labelledby="tab-money" hidden></div>
       <div class="tabpanel" id="checkup" role="tabpanel" aria-labelledby="tab-checkup" hidden>
         <section class="push-box summary-box" aria-labelledby="summary-title">
           <h3 id="summary-title">Morning summary</h3>

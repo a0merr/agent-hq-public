@@ -21,6 +21,10 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - Runs, tokens and cost per agent from Claude Code's OpenTelemetry metrics, and a 14-day review that flags bots nobody uses.
 - An Applications desk that reads a job-application tracker and alerts the day before a deadline.
 - Desks follow your sessions: each shows the app it runs in (VS Code, a terminal) and leaves the office when the session closes.
+- Waiting on you: Mark seen, Snooze and quiet hours, with plain-language phone alerts, including when a scheduled bot misses a run while the PC is on.
+- Buttons on bot cards (Restart, Read log, Open file, Mark applied) that go through the same relay and the same two logins.
+- Read-only Inbox and Calendar desks for Gmail and Google Calendar, with optional labels by the address mail was sent to.
+- A Money tab fed by a local P&L ledger, with Kalshi bets that settle themselves.
 - `npm test` runs the real Worker against in-memory SQLite, fake WebSockets and a simulated phone.
 
 ## Set up (about 15 minutes)
@@ -170,11 +174,18 @@ Each Gemini session gets a desk named after its folder (for example `Gemini: edg
 the hooks out: `python scripts\install_gemini_hooks.py --remove`. Same privacy as Codex: tool output
 and transcripts stay on your computer.
 
-### Run now and Stop
+### Run now, Restart and Stop
 
 Click a bot that has a Task Scheduler entry on your PC (`AgentHQ - <its name>`, made by
 `schedule-bot.ps1` or `autostart.ps1`). Its card shows **On your PC**: running or not, the last run
-and the next one, with **Run now** or **Stop** (Stop asks for a second click). It goes through the
+and the next one, with **Run now** when it isn't running, or **Restart** and **Stop** when it is
+(Stop asks for a second click). **Restart** ends the bot and starts it again, so it checks right away
+and picks up any code you changed. A task can run desks with other names: `AgentHQ - Job deadlines`
+runs **Applications**, and `AgentHQ - Inbox` runs **Inbox** and **Calendar** (restarting either
+restarts both). Add others to `TASK_DESKS` in `scripts\hq_shell.py`. **Read log** shows the last 80
+lines of the log file that bot writes in `agent-hq\logs` (where a Python error's details go), with
+anything that looks like a key, token or password hidden; it's the solid button on a bot that
+stopped with an error. It goes through the
 same login checks and the same `hq_shell.py` connection as PowerShell, and `hq_shell.py` only lists,
 starts and ends tasks named `AgentHQ - ...`, never its own. **Run now** starts a scheduled bot even
 if it already ran today. Each press is written to `logs\shell.log` with the Access email. After
@@ -183,6 +194,32 @@ updating Agent HQ, restart the helper so it knows the new commands (if `-Status`
 ```powershell
 Stop-ScheduledTask "AgentHQ - PowerShell helper"; Start-ScheduledTask "AgentHQ - PowerShell helper"
 ```
+
+### Ship changes in one command
+
+```powershell
+npm run ship -- "What changed"
+```
+
+Runs every test (`npm test` and each `test\*.py`), deploys, waits 20 seconds for the new version to
+be live, restarts the bots whose code changed, then commits and pushes with your message. It stops
+at the first failure, so nothing is deployed if a test fails. Leave out the message to skip the
+commit. "Changed" means changed since your last ship (kept in `logs\last-ship.txt`); the first ship,
+or `npm run ship -- -All`, deploys and restarts everything. `-NoDeploy` skips the deploy. Which file
+restarts which bot is the `$botsFor` list at the top of `scripts\ship.ps1`. The PowerShell helper
+restarts last; if you run ship from the HQ's own PowerShell panel, it tells you to restart the helper
+from a normal window instead, since restarting it would close that panel.
+
+Your other projects ship from this folder too:
+
+```powershell
+npm run ship -- -Project mybot "What changed"
+```
+
+That runs the project's tests, restarts its bot if a Python file changed (`-All` restarts it
+anyway), then lists the changed files with numbers and asks which to commit: press Enter for all,
+`n` for none, or type the numbers to leave out (say, work in progress). Then it commits and pushes.
+Folders in the project's `Skip` list (files a bot rewrites as it runs) are never listed. The projects and their commands are the `$projects` list near the top of `scripts\ship.ps1`.
 
 ## Scheduled Claude Code bots
 
@@ -284,7 +321,7 @@ Get a Discord message when an agent needs your approval or hits an error.
    python scripts\checkin.py --name "Alert test" --remove
    ```
 
-Alerts go out when an agent *changes* to Needs approval or Error, at most once a minute per agent, and they never @mention anyone. To change which statuses alert, add `"ALERT_ON": "needs_approval,error,answered"` under `vars` in `wrangler.jsonc` and deploy.
+Alerts go out when an agent *changes* to Waiting on you (`needs_approval`) or Error, at most once a minute per agent, and they never @mention anyone. To change which statuses alert, add `"ALERT_ON": "needs_approval,error,answered"` under `vars` in `wrangler.jsonc` and deploy.
 
 ## Phone alerts
 
@@ -305,8 +342,32 @@ Tapping an alert opens the HQ at that bot.
 you, missed runs, what each bot did since yesterday afternoon, and new reports. Tap it, or go to
 **Check-up** and press **Read today's summary**, to read it with buttons for each new report. Change
 the hour (`SUMMARY_HOUR`, or `"off"`) and time zone (`HQ_TZ`) in `wrangler.jsonc`. A Cloudflare
-cron runs every hour at :30 and only sends in that hour, once a day. Each alert is encrypted for your phone, so the push
+cron runs every 15 minutes (it also ends snoozes) and sends the summary once a day, at half past that hour. Each alert is encrypted for your phone, so the push
 service (Google, Apple or Mozilla) only passes it along. To stop, press **Turn off** on that phone.
+
+**Quiet hours** (in the Phone alerts box in Check-up, on by default from 11 PM to 7 AM in `HQ_TZ`):
+alerts that come up in those hours wait instead of buzzing your phone. When quiet hours end, the
+cron sends one message, "While alerts were quiet: 2 things need you", naming only what still needs
+you (anything handled overnight is left out, and nothing comes if it's all handled). If the morning
+summary goes out first, it already lists them, so there's no extra message. The morning summary,
+**Send a test** and Discord alerts aren't held. Untick it to get alerts any time.
+
+**PC offline**: the PowerShell helper says "ping" to the HQ every minute. If the HQ hasn't heard from
+your PC for 3 minutes (asleep, off, no internet, or the helper stopped), a red **PC offline** pill shows
+in the top bar and at the top of Check-up, since the bots on it aren't running. After 3 hours offline
+your phone gets one alert ("Your PC has been offline for 3 hours"), once each time it goes offline and
+never in quiet hours (it comes after them). Change the wait with `PC_OFFLINE_HOURS` in `wrangler.jsonc`
+(`"off"` for no alert, for example if you turn the PC off every night). This needs PowerShell in the HQ
+set up; without it the HQ can't tell.
+
+**Missed runs while the PC is on**: scheduled bots say when they'll check in next (`next_run`): the
+Job deadlines, Money, Inbox and Calendar, Job Hunter, and any bot that sends `next_run`. If that time passes by
+30 minutes with no check-in while your PC is online, the bot has probably stopped (crashed, or its task
+ended), and your phone gets one alert per missed run ("Money missed its 2:00 PM run"; tap it, then
+**Read log** shows why and **Restart** starts it again). It waits until the PC has been online for 30
+minutes, so bots catching up after it wakes aren't flagged, and quiet hours hold it like other alerts.
+A PC that's off or asleep is the PC offline alert's job instead. The bot's card and the morning
+summary show the missed run too.
 
 **Weekly bot review**: on Fridays the summary adds a 14-day review, and **Check-up** always shows it:
 each bot is **Active** (ran on 5+ of the last 14 days), **Light use** (1-4 days, or checked in with no
@@ -332,10 +393,18 @@ restart Claude Code (and VS Code) so they load the new hook headers.
 
 `scripts\job_deadlines.py` keeps an **Applications** desk in the Career room. It reads the
 ai-job-search tracker (`job_search_tracker.csv`) every hour and shows how many applications are
-drafted but not submitted, and the next deadline. The day before a deadline (or the same day) the
-desk turns to "needs approval", so your phone gets one alert and the morning summary lists it.
-When the list changes it posts a table of them to the desk's Report button. It only reads the
-tracker: it never applies or contacts anyone.
+drafted but not submitted, and the next deadline. From a week before a deadline the desk turns to
+"waiting on you" (a phone alert, and the morning summary lists it) and stays that way until you
+click **Mark seen**. The message counts the days down, so it comes back the next day until you
+submit and mark it applied. When the list changes it posts a table of them to the desk's Report button.
+
+The card lists every drafted application (under **Waiting on you** when one is due, otherwise under
+**To submit**) with its posting link and a **Mark applied** button. After you've submitted one
+yourself, press it: the PowerShell helper sets that one row's status to `applied` in the tracker,
+adds "Applied Dec 17 (marked in Agent HQ)" to its notes, and the desk checks again. Nothing else in
+the file changes (if the file's format wouldn't come back exactly as it was, it isn't touched and
+the button says so). It goes through the same login checks as PowerShell. The bot never applies or
+contacts anyone.
 
 ```powershell
 python scripts\job_deadlines.py --once        # check now and print what the desk will show
@@ -343,7 +412,124 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Job dead
 ```
 
 Settings: `JOB_TRACKER` (the CSV's path, default `~\Documents\ai-job-search\job_search_tracker.csv`)
-and `DEADLINE_DAYS` (how far ahead counts as due, default 1).
+and `DEADLINE_DAYS` (how far ahead counts as due, default 7).
+
+## Inbox and Calendar
+
+`scripts\inbox_bot.py` keeps two desks in the Acme Media room, checking every 10 minutes:
+
+- **Inbox** turns amber (one phone alert) when an important email arrives unread. Important means:
+  from a sender on your list (`INBOX_VIPS`), a subject with one of the keywords (contract, invoice,
+  payout, sponsorship, partnership, interview, offer letter, action required, urgent, deadline), or
+  marked important by Gmail in your Primary tab. Promotions, Social and Forums never count unless
+  the sender is on your list. It clears by itself once you've read them; **Mark seen** quiets it
+  until another one arrives.
+- **Calendar** shows what's next, and turns amber 30 minutes before an event starts.
+- Once a day (the first check after 7 AM) it posts a **digest** to the Inbox desk's Report button:
+  important unread email, today's events and the week ahead. The morning summary lists it.
+
+It's read-only: Google only lets it read, so it can't send, delete, label, or accept or change an
+event. Only an email's sender, subject and time (and event titles) go to the HQ, never the email.
+
+### One-time setup (about 10 minutes)
+
+Do steps 1 to 4 signed in to Google as your Workspace admin.
+
+1. At [console.cloud.google.com](https://console.cloud.google.com), create a project named
+   "Agent HQ". Check that the project picker puts it under your organization.
+2. In **APIs & Services > Library**, turn on the **Gmail API** and the **Google Calendar API**.
+3. In **Google Auth Platform**, click **Get started**: app name "Agent HQ", your email, and
+   Audience **Internal**. Internal means only your Workspace accounts can sign in, Google doesn't
+   have to review it, and the sign-in doesn't expire after 7 days.
+4. In **Google Auth Platform > Clients**, create a client of type **Desktop app**, then download its
+   JSON file and put it where the bot looks:
+
+   ```powershell
+   New-Item -ItemType Directory -Force "$HOME\.agent-hq\google" | Out-Null
+   Move-Item "$HOME\Downloads\client_secret_*.json" "$HOME\.agent-hq\google\client_secret.json"
+   ```
+
+5. Sign in (a browser opens; tick both boxes). Repeat for each Workspace account you want watched:
+
+   ```powershell
+   python scripts\inbox_bot.py --add-account
+   python scripts\inbox_bot.py --once       # check now and print what the desks will show
+   python scripts\inbox_bot.py --digest     # post today's digest now and print it
+   powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Inbox"   # keep it running
+   ```
+
+The sign-ins are saved in `%USERPROFILE%\.agent-hq\google\tokens\`, outside this repo. Treat them
+like passwords. To remove an account, delete its file there and remove "Agent HQ" at
+[myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+
+Free Gmail accounts can't sign in to an Internal app. Forward their mail to your Workspace inbox
+and share their calendars with your Workspace account; then they show up here. If sign-in says the
+app is blocked, open the Google Admin console > **Security > Access and data control > API
+controls** and tick **Trust internal, domain-owned apps**.
+
+### Sorting mail into labels (optional)
+
+The bot can label new inbox mail by the address it was sent to, so mail to each alias or group
+(a side channel, a shop, partnership@ and so on) lands under its own label. It only adds labels:
+mail stays in the inbox, read or unread as it was, and nothing is archived, deleted or sent. It's
+off until you turn it on:
+
+```powershell
+python scripts\inbox_bot.py --add-account --allow-sorting   # sign in again; also allow "manage labels"
+python scripts\inbox_bot.py --sort-setup                    # writes a starter sort.json from your aliases and mail
+notepad "$HOME\.agent-hq\google\sort.json"                 # rename labels, delete rules you don't want
+python scripts\inbox_bot.py --sort --dry-run --days 30      # see what it would label; changes nothing
+```
+
+When the preview looks right, set `"dry_run": false` in sort.json. From then on the bot labels new
+mail every 10 minutes, and the Inbox card says how many it sorted today. To label older mail once,
+run `python scripts\inbox_bot.py --sort --days 30`. Rules are checked top to bottom and the first match
+wins, so keep single addresses (`"partnership@acmemedia.example"`) above whole domains
+(`"@acmemedia.example"`). A label like `Acme Media/Partnerships` shows under `Acme Media`.
+Allowing labels gives the bot Gmail's "modify" permission; the code only ever uses it to add labels.
+
+Settings (set with `setx`, then press **Restart** on the Inbox or Calendar card):
+
+| Setting | What it does | Default |
+|---|---|---|
+| `INBOX_VIPS` | senders that always count: addresses or domains, comma-separated | none |
+| `INBOX_KEYWORDS` | subject words that count, comma-separated | the list above |
+| `INBOX_CALENDARS` | only these calendars, by name, e.g. `Work,Personal,Travel` | the ones ticked in Calendar |
+| `CALENDAR_ALERT_MIN` | minutes before an event to turn amber (0 = never) | 30 |
+| `DIGEST_HOUR` | hour of the daily digest | 7 |
+
+The Calendar card says which calendars it reads. If it says nothing is on when something is, run
+`python scripts\inbox_bot.py --calendars`: it lists every calendar each account can see, how many events
+each has this week (counts only), and whether the desk reads it or why not (not ticked in Google
+Calendar, not in `INBOX_CALENDARS`, or a holidays/birthdays calendar). A calendar from another Google
+account shows up once it's shared with the signed-in account and added in Google Calendar.
+
+## Money
+
+**Log a Kalshi bet** (top of the Money tab): after you place a bet, paste its ticker or the market's
+link, pick YES or NO, and enter the price you paid in cents and the number of contracts (a label, fee
+and note are optional). It goes in your P&L ledger on the PC under `kalshi`, with the ticker in its
+name, so the Money bot settles it by itself when Kalshi grades the market. Pressing the button twice
+logs it once. It goes through the same login checks as PowerShell, and it only records bets: nothing
+here ever places one.
+
+The **Money** tab shows your P&L ledger (pnl-ledger, `%USERPROFILE%\.pnl_ledger\ledger.db`):
+this month's and all-time net for each system (income minus expenses plus settled bets), the
+betting record with its ROI range and verdict, open bets, recent results, and this month's API
+spending per bot. `scripts\money.py` sends it hourly. It also settles open Kalshi bets by itself
+once Kalshi has a result, when the bet's market (or ref) is the ticker, and turns the **Money**
+desk amber for any other open bet more than two days old, with the `pnl settle` command to grade
+it. It never places, changes or cancels a bet.
+
+```powershell
+pnl bet kalshi KXHIGHNY-26DEC17-B44.5 10 --price 0.90 --side no --ref ny-1217   # log a bet
+python scripts\money.py --once        # settle and send now, and print the summary
+powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Money"   # keep it running
+```
+
+API spending is what the tokens would cost at API prices; a Claude plan charges its plan price
+instead, so it isn't taken off your net. Settings: `PNL_LEDGER_DB` (the ledger's path) and
+`PNL_LEDGER_SRC` (pnl-ledger's folder, if it isn't installed in the Python that runs the bots).
 
 ## Usage: runs and tokens per bot
 
@@ -362,6 +548,20 @@ names and account details are dropped. `HQ_TOKEN` isn't written into settings.js
 `scripts\otel_headers.py` for it. The cost column is what the tokens would cost at API prices, not
 what a Claude plan charges.
 
+### Daily spending limits
+
+Open a bot's card and use **Set a limit** next to *Daily limit*. The limit is dollars a day at API
+prices, counted per desk in your time zone (`HQ_TZ`), and it needs the token tracking above. The day
+a bot passes it, you get one phone alert, a line in its terminal, a Check-up item, an amber row in
+the Usage table and a line in the next morning summary. Passing a limit never stops the bot: stop
+it from its session if you want. Changing a limit starts that day fresh, so passing the new one
+alerts again.
+
+Limits are kept by desk id, so a Claude Code folder keeps its limit after the session closes. Only
+someone logged in to the page can set one; the agent token can't, so a bot can't raise its own.
+To give every desk without its own limit a default, add `"DAILY_LIMIT_USD": "10"` to the vars in
+`wrangler.jsonc` and deploy.
+
 ## Start your bots automatically
 
 `scripts\autostart.ps1` adds Task Scheduler entries so your bots start in the background (no windows) every time you log in, and restart if they crash:
@@ -374,20 +574,75 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Remove   # und
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "PowerShell helper"   # just one, the others keep running
 ```
 
-It covers an example bot (`$HOME\my-bot\main.py`: point it at your own script), the PowerShell helper and the Job deadlines desk. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script. Give a bot that serves a web page its `Port`, so a copy already running in another window isn't started twice.
+It covers an example bot (`$HOME\my-bot\main.py`: point it at your own script), the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks and the Money desk. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
 
 ## Statuses
+
+Click a count at the top (say, **Waiting on you 3**) to see only those in the Team list (or the list view); click it again, or the **only** chip above the list, to see everyone.
+
+To find a bot, press **/** (or click the **Find a bot** box above the Team list) and type part of its name, room or system. Enter opens the first match and flies to it; Esc clears the search.
 
 | Status | Set by |
 |---|---|
 | Working | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, or `"status": "working"` |
-| Needs approval | `PermissionRequest`, or `"needs_approval"` |
+| Waiting on you | `PermissionRequest`, or `"needs_approval"` |
 | Answered | `Stop`, or `"answered"` |
 | Error | `StopFailure`, or `"error"` |
 | Idle | `SessionStart`, `SessionEnd`, `"idle"`, or an answer older than 30 minutes |
 | No update | "Working" with no news for 15 minutes |
 
 Approval and error lights clear to idle after 12 hours. Change these times in `wrangler.jsonc` under `vars`.
+
+### Waiting on you
+
+For work that can wait on you for days (an episode to review, picks at a review gate,
+an application to submit), a bot sends `"hold": true` with `"needs_approval"`
+(`checkin(..., hold=True)` in `scripts/agent_hq.py`). That desk stays amber, in Check-up and in the
+morning summary, until you click **Mark seen** on its card or the bot reports something else.
+Mark seen sets it to idle ("Seen: ..."), and the same message from the bot after that stays quiet,
+so a bot that checks hourly can keep repeating it. A different message brings it back. Only a
+logged-in viewer can mark a desk seen, never a bot.
+
+A waiting bot can also say exactly what it's waiting on with `"ask"` (`checkin(..., ask=...)`):
+what to do, the things waiting (up to 25, each with an optional second line and link) and one main
+link. The desk's card shows it in a **Waiting on you** box, and Check-up shows it under **What's
+waiting**, with Mark seen and the link right there. Only http(s) links are kept.
+
+```python
+checkin("Pick engine", "needs_approval", group="Picks", hold=True,
+        message="10 picks waiting for your review (Dec 16)",
+        ask={"do": "Approve or reject each pick in the review queue.",
+             "items": [{"t": "NBA: Anthony Black Over 4.5 (REB)", "s": "Cavaliers @ Magic, DraftKings +111, grade A"}],
+             "link": {"t": "Open the review queue", "u": "http://localhost:3000/review"}})
+```
+
+What each bot lists: **Applications**, the drafted applications (soonest deadline first, with posting
+links); a **pick engine**, today's picks at its review gate (edge isn't shown), plus a
+**Morning run** list on its card all day (games and picks per league, Odds API credits left; it waits
+on you when a league in season is missing lines, props, projections or a game model); **Past Has a
+Plot**, the video, thumbnail and description files and the upload command, then the YouTube Studio
+link once it's uploaded (`python -m plot remind <episode>` sends it again); **Inbox**, the important
+emails with Gmail links; **Calendar**, the event about to start with its link; a **price
+scanner**, each price gap of 2¢ or more (weather ranges, arbitrage, YES plus NO under $1) with market
+links. The scanner never trades.
+
+A file a bot lists (the second line is a full Windows path, like a video pipeline's video and
+thumbnail, or the item sends `"f"`) gets **Open** and **Show in folder** buttons. They go through the
+same login checks and the same `hq_shell.py` connection as PowerShell, and the helper only opens files
+in your user folder that open in a viewer (videos, pictures, text, PDF and Office files), never
+programs or scripts. Show in folder works for anything in your user folder. Each press is written
+to `logs\shell.log`.
+
+**Snooze** sits next to Mark seen, on the card and in Check-up, for something you'll deal with later:
+**1 hour**, **Tonight, 7 PM** (until 6:45 PM) or **Morning summary** (half past `SUMMARY_HOUR`).
+The desk goes idle ("Snoozed until 7:00 PM: ..."), and the bot repeating the same request keeps it
+snoozed. When the time comes, the cron (every 15 minutes) puts it back to waiting on you with its list
+and a phone alert. The morning one comes back without its own alert, because the morning summary
+lists it. Something new from the bot shows right away, and **Bring it back now** on the card undoes
+a snooze. Only a logged-in viewer can snooze, never a bot.
+
+A bot that checks in often can add `"alert_every_min": 120` (`checkin(..., alert_every_min=120)`) so
+its phone alert goes out at most once every two hours, however often its desk turns amber.
 
 ## Run it on your computer
 
@@ -396,7 +651,7 @@ copy .dev.vars.example .dev.vars   # then edit the two values
 npm run dev                        # http://localhost:8787
 ```
 
-`wrangler dev` uses a local copy of the database, so nothing touches the live one. `npm test` checks the Worker's API without Cloudflare (needs Node 22.13 or newer). `python test\hq_shell_tasks.py` checks the Run now / Stop side of the PC helper. To try the morning summary cron locally: `npx wrangler dev --test-scheduled`, then open `http://localhost:8787/__scheduled`.
+`wrangler dev` uses a local copy of the database, so nothing touches the live one. `npm test` checks the Worker's API without Cloudflare (needs Node 22.13 or newer). `python test\hq_shell_tasks.py` checks the Run now / Restart / Stop side of the PC helper. To try the morning summary cron locally: `npx wrangler dev --test-scheduled`, then open `http://localhost:8787/__scheduled`.
 
 ## Security
 
@@ -428,6 +683,8 @@ scripts/new-shell-token.ps1  makes the PC's SHELL_TOKEN
 scripts/new-push-keys.ps1    makes the phone-alert keys (VAPID_PUBLIC, VAPID_PRIVATE)
 scripts/agent_hq.py          check-ins, terminal lines and reports from Python bots
 scripts/job_deadlines.py     the Applications desk: drafted job applications and deadlines
+scripts/inbox_bot.py         the Inbox and Calendar desks: read-only Gmail and Google Calendar
+scripts/money.py             the Money tab and desk: your P&L ledger, Kalshi bets settled from Kalshi
 scripts/enable_usage.py      sends Claude Code's token counts to the Usage tab (otel_headers.py adds the token)
 src/shell.js                 PowerShell relay (Durable Object) and Access login check
 test/shell.mjs               PowerShell relay and login tests
@@ -435,7 +692,12 @@ scripts/checkin.py           check-in helper for any bot
 test/smoke.mjs               API test with an in-memory database
 test/push.mjs                reports and phone alert tests
 test/usage.mjs               usage, token metrics and bot review tests
+test/limits.mjs              daily spending limits tests
 test/sessions.mjs            closed sessions, the sweep and the App label
 test/job_deadlines.py        application deadlines desk test
+test/inbox_bot.py            Inbox and Calendar desks test (fake Google answers)
+test/seen.mjs                waiting on you: hold and Mark seen
+test/money.mjs               the Money tab's API
+test/money.py                the Money bot (a throwaway ledger, a fake Kalshi)
 wrangler.jsonc               Cloudflare config
 ```

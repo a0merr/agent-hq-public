@@ -196,7 +196,7 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   assert.equal(sent.length, 0);
   await send("needs_approval", "Wants to send 3 emails");
   assert.equal(sent.length, 1);
-  assert.match(sent[0].body.content, /needs your approval/);
+  assert.match(sent[0].body.content, /is waiting on you/);
   assert.match(sent[0].body.content, /Wants to send 3 emails/);
   assert.deepEqual(sent[0].body.allowed_mentions, { parse: [] });
   await send("needs_approval", "again"); // no change: no alert
