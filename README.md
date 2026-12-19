@@ -8,8 +8,6 @@ Grok / cron bots  ─┼─ POST /api/checkin ─▶ Cloudflare Worker + D1 ◀�
 Python scripts    ─┘     (HQ_TOKEN)                                      (viewer password)
 ```
 
-![Agent HQ: robots typing at their desks, hopping when they finish and raising a hand when they need you](docs/agent-hq.gif)
-
 ![Agent HQ: the 3D office, a live terminal for one Claude Code session, and its card](docs/agent-hq.png)
 
 *Simulated work, from the page's "Simulate work" button.*
