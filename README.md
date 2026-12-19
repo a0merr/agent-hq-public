@@ -14,7 +14,7 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 
 **Highlights**
 
-- An office that moves: rooms full of desks, and robots that type at monitors of scrolling code, hop when they finish, raise a hand with a "!" when they need you and puff smoke on an error. Idle robots look around, stretch and take turns on break.
+- An office that moves: rooms full of desks, and robots that type at monitors of scrolling code, hop when they finish, raise a hand with a "!" when they need you and puff smoke on an error. Idle robots look around, stretch and take turns on break, walking the aisles between desks. A break-room TV shows live counts, a room named Money gets a P&L board with a scrolling ticker, the server racks blink faster as bots get busy, and the camera drifts slowly when you leave it alone.
 - Live status, steps and reports for Claude Code, Codex and Gemini CLI sessions and for scheduled bots, in a three.js office.
 - A real PowerShell on your PC inside the page, over an outbound-only WebSocket relay (a Durable Object). It needs two logins: Cloudflare Access, whose token the Worker verifies itself, and the viewer password.
 - Run now and Stop for Task Scheduler bots, plus missed-run detection and catch-up.

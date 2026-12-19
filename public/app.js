@@ -10,6 +10,7 @@ import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
 const STATES = {
   working: { label: "Working", verb: "started working", hex: "#22c55e" },
@@ -229,7 +230,7 @@ controls.maxPolarAngle = 1.3;
 const hemi = new THREE.HemisphereLight(0xcfe3ff, 0x0b1020, 0.45);
 const sun = new THREE.DirectionalLight(0xffffff, 0.6);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.setScalar(isPhone ? 1024 : 2048); // lighter on phones
 sun.shadow.bias = -0.0005;
 sun.shadow.normalBias = 0.03;
 scene.add(hemi, sun, sun.target);
@@ -271,7 +272,7 @@ const M = {
   rack: new THREE.MeshStandardMaterial({ color: 0x0d1420, roughness: 0.5 }),
   meeting: new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.6 }),
   book: ["#ef4444", "#3b82f6", "#eab308", "#22c55e", "#a855f7"].map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.7 })),
-  led: ["#22d3ee", "#22c55e", "#60a5fa"].map((c) => new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 2 })),
+  led: ["#22d3ee", "#22c55e", "#60a5fa", "#22d3ee", "#22c55e", "#60a5fa"].map((c) => new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 2 })),
   floor: new THREE.MeshStandardMaterial({ color: 0x0a1428, roughness: 0.9 }),
   wall: new THREE.MeshStandardMaterial({ color: 0x0b1832, roughness: 0.8 }),
   neon: new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 3.2 }),
@@ -395,12 +396,35 @@ function desk(parent, x, z, chairColor) {
   parent.add(screen);
   block(parent, M.key, x - 0.3, z - 0.12, 0.6, 0.18, 0.79, 0.025); // keyboard
   parent.add(mesh(G.cyl, M.white, x + 0.55, 0.84, z - 0.1, 0.12, 0.12, 0.12)); // mug
-  const chair = new THREE.MeshStandardMaterial({ color: chairColor, roughness: 0.7 });
+  const chair = chairMat(chairColor);
   block(parent, chair, x - 0.28, z + 0.38, 0.56, 0.52, 0.4, 0.08);
   block(parent, chair, x - 0.28, z + 0.86, 0.56, 0.08, 0.48, 0.55);
   block(parent, M.dark, x - 0.04, z + 0.6, 0.08, 0.08, 0, 0.4);
   return { screenMat, seat: new THREE.Vector3(x, 0.46, z + 0.64), face: 0 }; // robot sits facing the monitor
 }
+
+// one material per chair color, so a room's chairs merge into one mesh (cleared on every rebuild)
+const chairMats = new Map();
+function chairMat(color) {
+  const key = new THREE.Color(color).getHexString();
+  if (!chairMats.has(key)) chairMats.set(key, new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.7 }));
+  return chairMats.get(key);
+}
+
+// A canvas drawn as a screen: a plane facing the viewer, its picture redrawn by `draw` when it changes.
+function canvasScreen(parent, cx, cy, z, pw, ph, cw, chh) {
+  const canvas = document.createElement("canvas");
+  canvas.width = cw; canvas.height = chh;
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({ map: tex });
+  mat.color.setScalar(0.82); // keeps white text from blooming into a blur
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(pw, ph), mat);
+  plane.position.set(cx, cy, z);
+  parent.add(plane);
+  return { canvas, tex, g: canvas.getContext("2d") };
+}
+const font = (weight, px) => `${weight} ${px}px Inter, 'Segoe UI', sans-serif`;
 
 function couch(parent, x, z) {
   parent.add(mesh(G.couchBase, M.couch, x, 0.2, z));
@@ -414,8 +438,9 @@ function buildBreakRoom(parent, d) {
   zone(parent, 0, 0, WW, d, "#f472b6", "Break Room", false, "#1b2656");
   // TV on the back wall
   block(parent, M.dark, 3.2, 0.2, 2.6, 0.08, 1.05, 0.85);
-  const tv = new THREE.MeshStandardMaterial({ color: 0x0b1a3a, emissive: 0x1e40af, emissiveIntensity: 0.35 });
-  block(parent, tv, 3.3, 0.29, 2.4, 0.02, 1.12, 0.71, false);
+  tvScreen = canvasScreen(parent, 4.5, 1.475, 0.3, 2.4, 0.71, 512, 152); // live counts, see drawTv
+  tvScreen.key = "";
+  drawTv();
   // bookshelf against the back wall, left of the TV
   const sx = 0.8, sz = 0.45, sw = 2.0;
   block(parent, M.desk, sx, sz, sw, 0.06, 0, 1.6); // back panel
@@ -538,6 +563,7 @@ function buildDepartment(parent, x, z, d, name, color, members) {
   zone(parent, x, z, DW, d, color, name);
   const back = new THREE.MeshStandardMaterial({ color: 0x0b1424, roughness: 0.8 });
   block(parent, back, x + 0.45, z + 0.43, DW - 0.9, 0.12, 0, 1.0); // glass partition at the back
+  if (/^money$/i.test(name)) buildMoneyScreen(parent, x, z);
   // every slot gets a desk, so a room with one robot still looks like a working office
   const slots = Math.max(members.length, deskRows(d) * 3);
   const spare = new THREE.Color(color).multiplyScalar(0.55); // empty desks' chairs, a shade darker
@@ -549,9 +575,143 @@ function buildDepartment(parent, x, z, d, name, color, members) {
     if (agent) seats.push({ agent, ...desk(parent, dx, dz, color) });
     else ambientDesk(desk(parent, dx, dz, spare), color);
   }
-  plant(parent, x + 0.95, z + d - 0.95, 0.8);
-  plant(parent, x + DW - 0.95, z + d - 0.95, 0.8);
+  plant(parent, x + 0.95, z + d - 0.75, 0.8); // front corners, clear of the walking lanes
+  plant(parent, x + DW - 0.95, z + d - 0.75, 0.8);
   return seats;
+}
+
+// ---------- live screens: the break room TV and the Money room's P&L board ----------
+
+let tvScreen = null;
+let moneyScreen = null;
+
+// The TV: how many robots are working, waiting on you, done and broken, and who needs you. Redrawn on each
+// refresh and once a minute for the clock.
+function drawTv() {
+  if (!tvScreen) return;
+  const list = app.agents.filter((a) => !isSub(a));
+  const count = (st) => list.filter((a) => stateOf(a) === st).length;
+  const cells = [["working", "Working"], ["needs_approval", "Waiting"], ["answered", "Done"], ["error", "Error"]].map(([st, label]) => [st, label, count(st)]);
+  const waiting = list.filter((a) => stateOf(a) === "needs_approval").map((a) => nameOf(a));
+  const now = new Date();
+  const time = now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const key = JSON.stringify([cells, waiting, time]);
+  if (key === tvScreen.key) return;
+  tvScreen.key = key;
+  const { g, canvas: c, tex } = tvScreen;
+  g.fillStyle = "#061226";
+  g.fillRect(0, 0, c.width, c.height);
+  g.textBaseline = "alphabetic";
+  g.font = font(700, 15);
+  g.fillStyle = "#7dd3fc";
+  g.fillText("OFFICE NOW", 16, 24);
+  g.textAlign = "right";
+  g.fillStyle = "#94a3b8";
+  g.fillText(time, c.width - 16, 24);
+  g.textAlign = "left";
+  cells.forEach(([st, label, n], i) => {
+    const x = 16 + i * 124;
+    g.font = font(800, 46);
+    g.fillStyle = n ? STATES[st].hex : "#334155";
+    g.fillText(String(n), x, 84);
+    g.font = font(600, 16);
+    g.fillStyle = "#94a3b8";
+    g.fillText(label, x, 106);
+  });
+  g.font = font(600, 17);
+  g.fillStyle = waiting.length ? STATES.needs_approval.hex : "#64748b";
+  let line = waiting.length ? `Needs you: ${waiting.join(", ")}` : "Nothing needs you";
+  while (g.measureText(line).width > c.width - 32 && line.length > 12) line = line.slice(0, -2);
+  if (line !== (waiting.length ? `Needs you: ${waiting.join(", ")}` : "Nothing needs you")) line = line.replace(/.$/, "\u2026");
+  g.fillText(line, 16, 138);
+  tex.needsUpdate = true;
+}
+
+// The Money room's board: this month's and all-time net, bets won-lost and open bets from your P&L
+// ledger (GET /api/money, refreshed every 5 minutes), with a ticker of systems, open bets and results.
+function buildMoneyScreen(parent, x, z) {
+  block(parent, M.dark, x + 1.9, z + 0.43, 6.2, 0.1, 1.0, 1.75); // the board's frame, on the partition
+  moneyScreen = {
+    head: canvasScreen(parent, x + 5, 1.98, z + 0.54, 6.0, 1.36, 1024, 232),
+    tick: canvasScreen(parent, x + 5, 1.17, z + 0.54, 6.0, 0.28, 4096, 48),
+    key: "",
+  };
+  const tt = moneyScreen.tick.tex;
+  tt.wrapS = THREE.RepeatWrapping;
+  tt.repeat.x = (48 * (6.0 / 0.28)) / 4096; // show the canvas at its true aspect, about a quarter at a time
+  drawMoneyScreen();
+}
+
+const bigMoney = (c) => `${c > 0 ? "+" : c < 0 ? "\u2212" : ""}$${Math.round(Math.abs(c) / 100).toLocaleString("en-US")}`;
+function drawMoneyScreen() {
+  if (!moneyScreen) return;
+  const m = moneyView.data?.money;
+  const key = m ? JSON.stringify([m.updated, m.monthTotal, m.allTotal, m.open.length, m.recent.length]) : `none:${moneyView.error}`;
+  if (key === moneyScreen.key) return;
+  moneyScreen.key = key;
+  const tone = (n) => (n > 0 ? "#4ade80" : n < 0 ? "#f87171" : "#e2e8f0");
+  // the board
+  const { g, canvas: c, tex } = moneyScreen.head;
+  g.fillStyle = "#03140f";
+  g.fillRect(0, 0, c.width, c.height);
+  g.textBaseline = "alphabetic";
+  if (!m) {
+    g.font = font(700, 44);
+    g.fillStyle = "#94a3b8";
+    g.fillText(moneyView.error ? "P&L board offline" : "Waiting for your P&L ledger", 40, 132);
+  } else {
+    const bets = m.systems.filter((x) => x.record);
+    const wins = bets.reduce((n, x) => n + x.record.wins, 0);
+    const losses = bets.reduce((n, x) => n + x.record.losses, 0);
+    const cells = [[monthName(m.month), bigMoney(m.monthTotal.net), tone(m.monthTotal.net)],
+      ["All time", bigMoney(m.allTotal.net), tone(m.allTotal.net)],
+      ["Bets won\u2013lost", `${wins}\u2013${losses}`, "#e2e8f0"],
+      ["Open bets", String(m.open.length), "#e2e8f0"]];
+    cells.forEach(([label, value, color], i) => {
+      const x = 40 + i * 248;
+      g.font = font(600, 28);
+      g.fillStyle = "#94a3b8";
+      g.fillText(label, x, 72);
+      g.font = font(800, 62);
+      g.fillStyle = color;
+      g.fillText(value, x, 158, 228);
+    });
+    g.font = font(600, 22);
+    g.fillStyle = "#34d399";
+    g.fillText("P&L LEDGER", 40, 206);
+  }
+  tex.needsUpdate = true;
+  // the ticker: one strip of items, repeated (and squeezed a little) to fill the canvas exactly, so it loops
+  const tk = moneyScreen.tick;
+  const items = !m ? ["No P&L yet"] : [
+    ...m.systems.map((x) => [`${x.name} ${money(x.month.net)} this month`, tone(x.month.net)]),
+    ...m.open.map((b) => [`Open: ${b.market} ${(b.side || "").toUpperCase()} at ${b.price != null ? Math.round(b.price * 100) + "\u00a2" : "?"}`, "#fcd34d"]),
+    ...m.recent.map((b) => [`${b.market} ${b.status === "void" ? "void" : `${b.status} ${money(b.pnl ?? 0)}`}`, tone(b.pnl ?? 0)]),
+  ];
+  const tg = tk.g;
+  tg.setTransform(1, 0, 0, 1, 0, 0);
+  tg.fillStyle = "#020b08";
+  tg.fillRect(0, 0, tk.canvas.width, tk.canvas.height);
+  tg.font = font(700, 26);
+  tg.textBaseline = "middle";
+  const gap = 70;
+  const list = items.map((it) => (Array.isArray(it) ? it : [it, "#94a3b8"]));
+  const unit = list.reduce((w, [text]) => w + tg.measureText(text).width + gap, 0) || 1;
+  const reps = Math.max(1, Math.round(tk.canvas.width / unit));
+  tg.setTransform(tk.canvas.width / (reps * unit), 0, 0, 1, 0, 0);
+  let x = 0;
+  for (let r = 0; r < reps; r++) {
+    for (const [text, color] of list) {
+      tg.fillStyle = color;
+      tg.fillText(text, x, 25);
+      x += tg.measureText(text).width;
+      tg.fillStyle = "#1f5135";
+      tg.fillText("\u25c6", x + gap / 2 - 8, 25);
+      x += gap;
+    }
+  }
+  tg.setTransform(1, 0, 0, 1, 0, 0);
+  tk.tex.needsUpdate = true;
 }
 
 // rows of desks that fit in a department room of depth d (matches roomDepth in rebuildOffice)
@@ -655,6 +815,9 @@ function rebuildOffice() {
   roomTags = [];
   breakSeats = [];
   puffs = [];
+  chairMats.clear(); // disposed with the office above
+  tvScreen = null;
+  moneyScreen = null;
   ambientScreens = [];
   sign = null;
 
@@ -704,6 +867,8 @@ function rebuildOffice() {
   buildKitchen(office, ex, sD + mD, EW / 2, D - sD - mD);
   buildRestrooms(office, ex + EW / 2, sD + mD, EW / 2, D - sD - mD);
 
+  mergeStatic(office);
+
   // robots
   for (const s of seats) bots.set(s.agent.id, makeBot(s.agent, s));
 
@@ -719,6 +884,38 @@ function rebuildOffice() {
   firstPlacement = true;
   applyTheme();
   fitCamera(true);
+}
+
+// Fewer objects draw much faster, on phones most of all: furniture that never moves becomes one mesh per
+// material (all the desks, all the LEDs of one color...). One-off materials (screens, signs) stay as they are.
+function mergeStatic(group) {
+  const sets = new Map();
+  for (const o of group.children) {
+    if (!o.isMesh) continue;
+    const key = `${o.material.uuid}:${o.castShadow}`;
+    if (!sets.has(key)) sets.set(key, []);
+    sets.get(key).push(o);
+  }
+  for (const list of sets.values()) {
+    if (list.length < 2) continue;
+    const geos = list.map((o) => {
+      o.updateMatrix();
+      const g = (o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone()).applyMatrix4(o.matrix);
+      for (const name of Object.keys(g.attributes)) if (!["position", "normal", "uv"].includes(name)) g.deleteAttribute(name);
+      return g;
+    });
+    const merged = mergeGeometries(geos, false);
+    for (const g of geos) g.dispose();
+    if (!merged) continue; // shapes that can't be combined stay separate
+    const m = new THREE.Mesh(merged, list[0].material);
+    m.castShadow = list[0].castShadow;
+    m.receiveShadow = true;
+    for (const o of list) {
+      group.remove(o);
+      if (!SHARED_GEO.has(o.geometry)) o.geometry.dispose();
+    }
+    group.add(m);
+  }
 }
 
 // ======================================================================
@@ -812,15 +1009,28 @@ function breakTakers() {
     .map((a) => [score(a.id), a.id]).sort((p, q) => p[0] - q[0]).slice(0, BREAK_MAX).map(([, id]) => id));
 }
 
+// Each spot says how to reach it without walking through furniture: along its lane (the gap behind a row of
+// chairs, or in front of a couch) to its aisle, and up the aisle to the hallway. A desk's aisle is the gap to
+// its left (for the left column, the walkway between rooms); the break room's is the walkway on its right.
+// A robot leaves a desk chair sideways first (exitX), so it doesn't walk through the chair back.
 function seatFor(bot, away, restIndex) {
   if (away) {
     const s = breakSeats[restIndex];
-    if (s) return { pos: s.pos, face: s.face, sit: true };
+    if (s) return { pos: s.pos, face: s.face, sit: true, aisleX: WW, laneZ: s.pos.z + 1.2 };
     // more resting robots than seats: stand in rows near the TV
     const i = restIndex - breakSeats.length;
-    return { pos: new THREE.Vector3(1.2 + (i % 6) * 1.2, STAND_Y, 1.2 + Math.floor(i / 6) * 1.1), face: Math.PI, sit: false };
+    const pos = new THREE.Vector3(1.2 + (i % 6) * 1.2, STAND_Y, 1.2 + Math.floor(i / 6) * 1.1);
+    return { pos, face: Math.PI, sit: false, aisleX: WW, laneZ: pos.z };
   }
-  return { pos: bot.desk.seat, face: bot.desk.face, sit: true };
+  const pos = bot.desk.seat;
+  return { pos, face: bot.desk.face, sit: true, aisleX: pos.x - 1.6, laneZ: pos.z + 0.7, exitX: pos.x - 0.7 };
+}
+
+// the way in to a spot from the hallway, ending on the spot
+function approach(spot) {
+  const { pos, aisleX, laneZ, exitX } = spot;
+  const v = (x, z) => new THREE.Vector3(x, 0, z);
+  return [v(aisleX, hallZ), v(aisleX, laneZ), ...(exitX != null ? [v(exitX, laneZ), v(exitX, pos.z)] : [v(pos.x, laneZ)]), pos.clone()];
 }
 
 function placeBots() {
@@ -835,6 +1045,7 @@ function placeBots() {
     const spot = seatFor(bot, away, away ? rest++ : 0);
     const same = bot.target && bot.target.pos.equals(spot.pos);
     if (!same) {
+      const from = bot.path.length ? null : bot.target; // where it sits now (null: it's already walking)
       bot.target = spot;
       if (firstPlacement || reduceMotion) {
         bot.g.position.copy(spot.pos);
@@ -842,11 +1053,14 @@ function placeBots() {
         bot.path = [];
         setPose(bot, spot.sit);
       } else {
-        // stand up, walk out to the hallway, along it, then in to the new spot
+        // stand up, out the way it came in (lane, aisle, hallway), along the hallway, and in to the new spot
         const p = bot.g.position;
         setPose(bot, false);
         p.y = bot.standY;
-        bot.path = [new THREE.Vector3(p.x, 0, hallZ), new THREE.Vector3(spot.pos.x, 0, hallZ), spot.pos.clone()];
+        bot.path = [
+          ...(from?.aisleX != null ? approach(from).reverse().slice(1) : [new THREE.Vector3(p.x, 0, hallZ)]),
+          ...approach(spot),
+        ];
       }
     }
     setBotState(bot, a, st);
@@ -1141,7 +1355,7 @@ function goHome() {
 }
 let homeShown = false;
 function updateHomeButton() {
-  const away = !!home && (camera.position.distanceTo(home.p) > 1.5 || controls.target.distanceTo(home.t) > 1);
+  const away = !!home && !drift && (camera.position.distanceTo(home.p) > 1.5 || controls.target.distanceTo(home.t) > 1);
   if (away !== homeShown) {
     homeShown = away;
     $("home-btn").hidden = !away;
@@ -1208,6 +1422,39 @@ function updateTagVisibility() {
 new ResizeObserver(() => fitCamera(false)).observe(wrap);
 
 const clockT = new THREE.Clock();
+setInterval(() => drawTv(), 30_000); // the TV's clock
+// How busy the office is, 0 to 1, for the server racks: working robots (subagents too), robots waiting on
+// you, and check-ins in the last 5 minutes. Worked out on each refresh.
+let serverLoad = 0;
+let ledPhase = 0;
+function updateServerLoad() {
+  const busy = app.agents.filter((a) => stateOf(a) === "working").length;
+  const waiting = app.agents.filter((a) => stateOf(a) === "needs_approval").length;
+  const recent = app.events.filter((e) => Date.now() - e.ts < 5 * 60_000).length;
+  serverLoad = Math.min(1, (busy + waiting * 0.5 + recent * 0.25) / 6);
+}
+
+// After 30 s with no mouse, touch or keys, the camera sways slowly side to side around the whole office,
+// like a screensaver. Any input stops it where it is (the Home button brings it back).
+const DRIFT_AFTER_MS = 30_000;
+const UP = new THREE.Vector3(0, 1, 0);
+let lastInput = performance.now();
+let drift = null;
+for (const ev of ["pointerdown", "pointermove", "wheel", "keydown", "touchstart"]) {
+  addEventListener(ev, () => { lastInput = performance.now(); drift = null; }, { capture: true, passive: true });
+}
+function updateDrift(dt) {
+  if (reduceMotion || fly || app.selected || !home) { drift = null; return; }
+  if (!drift) {
+    if (homeShown || performance.now() - lastInput < DRIFT_AFTER_MS) return;
+    drift = { phase: 0, ease: 0 };
+  }
+  drift.ease = Math.min(1, drift.ease + dt / 4); // eases in over 4 s
+  drift.phase += dt * ((Math.PI * 2) / 80); // one sway every 80 s
+  const angle = Math.sin(drift.phase) * 0.38 * drift.ease;
+  camera.position.copy(home.p).sub(home.t).applyAxisAngle(UP, angle).add(home.t);
+  controls.target.copy(home.t);
+}
 const ring = new THREE.Mesh(G.ring, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, depthTest: false }));
 ring.renderOrder = 999; // drawn over furniture so you can always see which robot is selected
 ring.rotation.x = -Math.PI / 2;
@@ -1264,7 +1511,9 @@ renderer.setAnimationLoop(() => {
     if (bot.beam) updateBeam(bot, t);
   }
   if (!reduceMotion) {
-    M.led.forEach((m, i) => { m.emissiveIntensity = 1.2 + Math.max(0, Math.sin(t * (2.3 + i * 1.7) + i)) * 2.2; });
+    // server racks: dim and slow when the office is quiet, bright and fast when bots are busy
+    ledPhase += dt * (0.25 + serverLoad * 2.75);
+    M.led.forEach((m, i) => { m.emissiveIntensity = 0.5 + serverLoad * 0.9 + Math.max(0, Math.sin(ledPhase * (2.3 + i * 1.3) + i * 1.7)) * (1.2 + serverLoad * 1.4); });
     for (const s of ambientScreens) s.mat.emissiveIntensity = 0.1 + 0.12 * (0.5 + 0.5 * Math.sin(t * 0.6 + s.phase));
     CODE_TEXES.forEach((tx, i) => { tx.offset.y -= dt * (0.05 + i * 0.015); });
   }
@@ -1298,6 +1547,8 @@ renderer.setAnimationLoop(() => {
     camera.position.lerpVectors(fly.fromP, fly.toP, e);
     if (fly.k >= 1) fly = null;
   }
+  updateDrift(dt);
+  if (!reduceMotion && moneyScreen) moneyScreen.tick.tex.offset.x += dt * 0.025;
   controls.update();
   updateHomeButton();
   composer.render();
@@ -3201,6 +3452,7 @@ function buildBetBox() {
 function renderMoney() {
   const panel = $("money");
   if (!panel.hidden) loadMoney();
+  drawMoneyScreen();
   const d = moneyView.data;
   if (!d) {
     panel.replaceChildren(h("div", { class: "usage" }, h("p", {}, moneyView.error || "Loading\u2026")));
@@ -3486,6 +3738,9 @@ function render() {
   renderTeam();
   renderUsage();
   renderMoney();
+  drawTv();
+  updateServerLoad();
+  if (moneyScreen) loadPanel(moneyView, () => "/api/money", demoMoney, 300_000, renderMoney); // the Money room's board
   renderActivity();
   renderCheckup();
   renderList();

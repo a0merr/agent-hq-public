@@ -258,6 +258,8 @@ const late = Date.now() - 2 * 3600_000;
 env.DB.db.prepare("UPDATE agents SET detail = ?, updated_at = ? WHERE id = 'sched-bot'").run(JSON.stringify({ nextRun: late, schedule: "Daily at 6:00 AM" }), late - 3600_000);
 r = await call("/api/summary");
 assert.equal(r.status, 401);
+// the weekly bot review joins on REVIEW_DAY (Friday by default): pin it away from today, then to today
+env.REVIEW_DAY = "No day";
 let sum = await (await call("/api/summary", { headers: viewer })).json();
 assert.deepEqual(sum.sections.map((x) => x.heading.replace(/Since .*/, "Since")), ["Needs you", "Missed runs", "Since", "New reports"]);
 assert.match(sum.sections[0].lines.join("\n"), /\*\*Grader\*\* stopped with an error: ESPN didn't answer/);
@@ -267,6 +269,10 @@ assert.ok(!sum.markdown.includes("Helper"), "subagents stay out of the summary")
 assert.equal(sum.reports[0].title, "Tuesday draft");
 assert.equal(sum.headline, "1 needs you, 1 missed run");
 assert.match(sum.markdown, /^# Morning summary, /);
+env.REVIEW_DAY = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "America/New_York" }).format(new Date());
+const weekly = await (await call("/api/summary", { headers: viewer })).json();
+assert.equal(weekly.sections.at(-1).heading, "Weekly bot review");
+env.REVIEW_DAY = "No day"; // keeps the rest of the test the same on any day
 
 // the cron sends it once, in the 8 o'clock hour of HQ_TZ
 r = await call("/api/push/subscribe", { method: "POST", headers: page, body: JSON.stringify(sub) });
