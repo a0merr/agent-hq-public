@@ -1,5 +1,6 @@
 // Agent HQ — a neon 3D office for your AI agents.
-// Each agent is a robot. Busy robots sit at their department desk; idle ones rest in the break room.
+// Each agent is a robot at its department desk. Idle robots stay at their desks, dimmed, and a few at a
+// time take a break in the break room; robots that stopped updating wait there.
 // Reads /api/status every 15 s.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -19,7 +20,9 @@ const STATES = {
   no_update: { label: "No update", verb: "stopped updating", hex: "#4b5563" },
 };
 const ORDER = Object.keys(STATES);
-const RESTING = new Set(["idle", "no_update"]); // these robots wait in the break room
+const RESTING = new Set(["idle", "no_update"]); // dimmed, name tag hidden until you point at the robot
+const BREAK_MAX = 3; // idle robots on a break at once (no_update robots always wait in the break room)
+const BREAK_MS = 3 * 60_000; // who is on break changes every 3 minutes
 const ROOM_COLORS = ["#14b8a6", "#f97316", "#6366f1", "#eab308", "#ec4899", "#3b82f6", "#22c55e", "#a855f7"];
 const SYSTEM_COLORS = { "claude code": "#fb923c", claude: "#f5c9a3", codex: "#4ade80", gemini: "#8ab4f8", grok: "#e5e7eb", python: "#93c5fd", elevenlabs: "#c4b5fd" };
 const systemColor = (s) => SYSTEM_COLORS[String(s).toLowerCase()] ?? "#cbd5e1";
@@ -36,7 +39,7 @@ function liveUrl(a) {
 const nameOf = (a) => (isSub(a) ? String(a.detail.type || a.name).split(":").pop().replace(/ \(subagent\)$/, "") : a.name);
 
 const THEMES = {
-  night: { bg: 0x05070d, floor: 0x0a1428, grid: 0x183056, wall: 0x0b1832, hemi: 0.55, sun: 0.7, bloom: 0.75, mix: 0.7, neon: 0x38bdf8, neonI: 2.6 },
+  night: { bg: 0x05070d, floor: 0x0a1428, grid: 0x183056, wall: 0x0b1832, hemi: 0.55, sun: 0.7, bloom: 0.75, mix: 0.8, neon: 0x38bdf8, neonI: 2.6 },
   day: { bg: 0xdfe6ef, floor: 0xc6d0dc, grid: 0xaebbcc, wall: 0x9db0c8, hemi: 1.25, sun: 1.7, bloom: 0.1, mix: -0.45, neon: 0x0ea5e9, neonI: 1.2 },
   office: { bg: 0x11161d, floor: 0x2a313b, grid: 0x394350, wall: 0x353e4b, hemi: 1.05, sun: 1.15, bloom: 0.3, mix: 0.35, neon: 0xf1f5f9, neonI: 1.6 },
 };
@@ -264,6 +267,7 @@ const M = {
   key: new THREE.MeshStandardMaterial({ color: 0x9aa6bd, roughness: 0.6 }),
   pot: new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.7 }),
   leaf: new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.8 }),
+  leaf2: new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.8 }),
   rack: new THREE.MeshStandardMaterial({ color: 0x0d1420, roughness: 0.5 }),
   meeting: new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.6 }),
   book: ["#ef4444", "#3b82f6", "#eab308", "#22c55e", "#a855f7"].map((c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.7 })),
@@ -271,11 +275,44 @@ const M = {
   floor: new THREE.MeshStandardMaterial({ color: 0x0a1428, roughness: 0.9 }),
   wall: new THREE.MeshStandardMaterial({ color: 0x0b1832, roughness: 0.8 }),
   neon: new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 3.2 }),
+  alert: new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 2.2 }), // the "!" over a robot waiting on you
   grid: new THREE.LineBasicMaterial({ color: 0x183056, transparent: true, opacity: 0.7 }),
 };
 const PACKET_GEO = new THREE.SphereGeometry(0.075, 12, 8);
 const SHARED_GEO = new Set([...Object.values(G), PACKET_GEO]);
 const SHARED_MAT = new Set(Object.values(M).flat());
+
+// Fake code that scrolls on working robots' monitors. One drawing; four copies scroll at different speeds.
+const CODE_TEX = (() => {
+  const c = document.createElement("canvas");
+  c.width = 256; c.height = 256;
+  const g = c.getContext("2d");
+  g.fillStyle = "#03060d";
+  g.fillRect(0, 0, 256, 256);
+  const colors = ["#93c5fd", "#f9a8d4", "#86efac", "#fcd34d", "#cbd5e1", "#c4b5fd"];
+  let indent = 0;
+  for (let y = 6; y < 256; y += 10) {
+    if (Math.random() < 0.12) continue; // a blank line
+    indent = Math.max(0, Math.min(4, indent + (Math.random() < 0.3 ? 1 : Math.random() < 0.3 ? -1 : 0)));
+    let x = 10 + indent * 14;
+    for (let w = 1 + Math.floor(Math.random() * 4); w > 0 && x < 236; w--) {
+      const len = Math.min(12 + Math.random() * 40, 246 - x);
+      g.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+      g.fillRect(x, y, len, 5);
+      x += len + 6;
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1, 0.45);
+  return tex;
+})();
+const CODE_TEXES = [0, 1, 2, 3].map((i) => {
+  const t = CODE_TEX.clone(); // shares the drawing
+  t.offset.y = i * 0.25;
+  return t;
+});
 
 function mesh(geo, mat, x, y, z, sx = 1, sy = 1, sz = 1, shadow = true) {
   const m = new THREE.Mesh(geo, mat);
@@ -308,6 +345,8 @@ let roomFloors = []; // { mat, base } re-tinted per theme
 let roomNeons = []; // colored edge strips
 let roomTags = []; // room names stay on top of robot labels
 let breakSeats = [];
+let puffs = []; // smoke from robots that hit an error
+let ambientScreens = []; // empty desks' monitors, glowing softly in the room's color
 let hallZ = 0;
 let sign = null;
 let layoutKey = "";
@@ -317,8 +356,10 @@ const WW = 9; // west wing width (break room, studio)
 const DW = 10; // department room width
 const EW = 10; // east wing width (server, meeting, kitchen, restrooms)
 const SD = 7; // south strip depth (owner's office, reception)
+const ROOM_PAD = 0.35; // each room sits in from its slot, leaving dark walkways between rooms
 
 function zone(parent, x, z, w, d, color, name, small = false, floor = null) {
+  x += ROOM_PAD; z += ROOM_PAD; w -= ROOM_PAD * 2; d -= ROOM_PAD * 2;
   const base = new THREE.Color(color);
   const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color(floor ?? color), roughness: 0.85 });
   roomFloors.push({ mat, base: new THREE.Color(floor ?? color), fixed: !!floor });
@@ -375,6 +416,14 @@ function buildBreakRoom(parent, d) {
   block(parent, M.dark, 3.2, 0.2, 2.6, 0.08, 1.05, 0.85);
   const tv = new THREE.MeshStandardMaterial({ color: 0x0b1a3a, emissive: 0x1e40af, emissiveIntensity: 0.35 });
   block(parent, tv, 3.3, 0.29, 2.4, 0.02, 1.12, 0.71, false);
+  // bookshelf against the back wall, left of the TV
+  const sx = 0.8, sz = 0.45, sw = 2.0;
+  block(parent, M.desk, sx, sz, sw, 0.06, 0, 1.6); // back panel
+  for (const px of [sx, sx + sw - 0.06]) block(parent, M.desk, px, sz, 0.06, 0.42, 0, 1.6); // sides
+  for (let s = 0; s < 4; s++) block(parent, M.desk, sx, sz, sw, 0.42, s * 0.52, 0.04); // shelves
+  for (let s = 0; s < 3; s++) {
+    for (let i = 0; i < 6; i++) block(parent, M.book[(i + s * 2) % M.book.length], sx + 0.12 + i * 0.3, sz + 0.1, 0.2, 0.28, s * 0.52 + 0.04, 0.32 + ((i + s) % 3) * 0.05);
+  }
   // couches in rows, facing the viewer
   const rows = Math.max(1, Math.floor((d - 3) / 2.6));
   for (let r = 0; r < rows; r++) {
@@ -447,15 +496,16 @@ function drawSign() {
 
 function buildServerRoom(parent, x, z, d) {
   zone(parent, x, z, EW, d, "#22d3ee", "Server Room", true);
-  const racks = 5;
-  for (let i = 0; i < racks; i++) {
-    const rx = x + 1 + i * 1.7;
-    block(parent, M.rack, rx, z + 0.6, 1.1, 1.0, 0, 2.0);
-    for (let k = 0; k < 9; k++) {
-      const led = M.led[(i + k) % M.led.length];
-      block(parent, led, rx + 0.15 + (k % 3) * 0.3, z + 1.61, 0.12, 0.02, 0.4 + Math.floor(k / 3) * 0.5 + (k % 2) * 0.12, 0.06, false);
+  const rack = (n, rx, rz, hgt) => {
+    block(parent, M.rack, rx, rz, 1.1, 1.0, 0, hgt);
+    const rows = Math.floor((hgt - 0.3) / 0.25);
+    for (let k = 0; k < rows * 3; k++) {
+      const led = M.led[(n * 2 + k * 5 + Math.floor(k / 3)) % M.led.length];
+      block(parent, led, rx + 0.15 + (k % 3) * 0.3, rz + 1.01, 0.12, 0.02, 0.25 + Math.floor(k / 3) * 0.25, 0.05, false);
     }
-  }
+  };
+  for (let i = 0; i < 5; i++) rack(i, x + 1 + i * 1.7, z + 0.6, 2.0);
+  if (d >= 7) for (let i = 0; i < 4; i++) rack(i + 5, x + 1.85 + i * 1.7, z + d - 2.6, 1.3); // a shorter row in front
 }
 
 function buildMeetingRoom(parent, x, z, d) {
@@ -487,24 +537,38 @@ function buildRestrooms(parent, x, z, w, d) {
 function buildDepartment(parent, x, z, d, name, color, members) {
   zone(parent, x, z, DW, d, color, name);
   const back = new THREE.MeshStandardMaterial({ color: 0x0b1424, roughness: 0.8 });
-  block(parent, back, x + 0.1, z + 0.08, DW - 0.2, 0.12, 0, 1.0); // glass partition at the back
+  block(parent, back, x + 0.45, z + 0.43, DW - 0.9, 0.12, 0, 1.0); // glass partition at the back
+  // every slot gets a desk, so a room with one robot still looks like a working office
+  const slots = Math.max(members.length, deskRows(d) * 3);
+  const spare = new THREE.Color(color).multiplyScalar(0.55); // empty desks' chairs, a shade darker
   const seats = [];
-  members.forEach((agent, i) => {
-    const col = i % 3;
-    const row = Math.floor(i / 3);
-    const dx = x + 1.8 + col * 3.2;
-    const dz = z + 1.6 + row * 2.7;
-    seats.push({ agent, ...desk(parent, dx, dz, color) });
-  });
-  plant(parent, x + DW - 0.6, z + 0.6, 0.8);
+  for (let i = 0; i < slots; i++) {
+    const dx = x + 1.8 + (i % 3) * 3.2;
+    const dz = z + 1.6 + Math.floor(i / 3) * 2.7;
+    const agent = members[i];
+    if (agent) seats.push({ agent, ...desk(parent, dx, dz, color) });
+    else ambientDesk(desk(parent, dx, dz, spare), color);
+  }
+  plant(parent, x + 0.95, z + d - 0.95, 0.8);
+  plant(parent, x + DW - 0.95, z + d - 0.95, 0.8);
   return seats;
+}
+
+// rows of desks that fit in a department room of depth d (matches roomDepth in rebuildOffice)
+const deskRows = (d) => Math.max(1, Math.floor((d - 3) / 2.7) + 1);
+
+// an empty desk's monitor shows a dim screensaver in the room's color
+function ambientDesk(dsk, color) {
+  dsk.screenMat.emissive.set(color);
+  dsk.screenMat.emissiveIntensity = 0.15;
+  ambientScreens.push({ mat: dsk.screenMat, phase: Math.random() * 6 });
 }
 
 // an empty department slot: room to grow
 function buildOpenDesks(parent, x, z, d) {
   zone(parent, x, z, DW, d, "#64748b", "Open desks", true);
-  for (let i = 0; i < 3; i++) desk(parent, x + 1.8 + i * 3.2, z + 1.6, "#475569");
-  plant(parent, x + DW - 0.7, z + d - 0.8, 0.9);
+  for (let i = 0; i < deskRows(d) * 3; i++) ambientDesk(desk(parent, x + 1.8 + (i % 3) * 3.2, z + 1.6 + Math.floor(i / 3) * 2.7, "#475569"), "#64748b");
+  plant(parent, x + DW - 0.95, z + d - 0.95, 0.8);
 }
 
 function buildShell(parent, W, D) {
@@ -527,6 +591,14 @@ function buildShell(parent, W, D) {
   block(parent, M.neon, 0, 0, 0.06, D, 1.75, 0.07, false);
   block(parent, M.neon, W - 0.06, 0, 0.06, D, 1.75, 0.07, false);
   for (const px of [0, W - 0.08]) block(parent, M.neon, px, D - 0.08, 0.08, 0.08, 0, 1.9, false);
+  // planters along the tops of the back and side walls
+  let n = 0;
+  const planter = (x, z, alongX) => {
+    parent.add(mesh(G.box, M.pot, x, 1.98, z, alongX ? 0.5 : 0.26, 0.16, alongX ? 0.26 : 0.5, false));
+    parent.add(mesh(G.ball, n++ % 2 ? M.leaf : M.leaf2, x, 2.12, z, alongX ? 0.55 : 0.3, 0.32, alongX ? 0.3 : 0.55, false));
+  };
+  for (let x = 1.2; x < W - 0.6; x += 2.2) planter(x, -0.15, true);
+  for (let z = 1.5; z < D - 0.6; z += 2.2) { planter(-0.15, z, false); planter(W + 0.15, z, false); }
   buildSkyline(parent, W);
 }
 
@@ -582,6 +654,8 @@ function rebuildOffice() {
   roomNeons = [];
   roomTags = [];
   breakSeats = [];
+  puffs = [];
+  ambientScreens = [];
   sign = null;
 
   const groups = groupsOf(app.agents.filter((a) => !isSub(a)));
@@ -593,7 +667,7 @@ function rebuildOffice() {
   const deptDepth = rowDepths.reduce((s, v) => s + v, 0);
   const D = Math.max(deptDepth + SD, 22);
   const W = WW + cols * DW + EW;
-  hallZ = deptDepth + 0.9;
+  hallZ = deptDepth; // the walkway between the departments and the south rooms
 
   buildShell(office, W, D);
 
@@ -657,27 +731,41 @@ function makeBot(agent, seat, scale = BOT_SCALE) {
   const eyeMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 1 });
   const lampMat = new THREE.MeshStandardMaterial({ color: 0x777777, emissive: 0x000000 });
   g.add(mesh(G.torso, M.robot, 0, 0.25, 0));
-  g.add(mesh(G.head, M.robot, 0, 0.7, 0));
-  const face = mesh(G.face, M.face, 0, 0.7, -0.192, 1, 1, 1, false);
+  // head, face, antenna and lamp turn together (idle robots look around)
+  const head = new THREE.Group();
+  head.position.y = 0.7;
+  head.add(mesh(G.head, M.robot, 0, 0, 0));
+  const face = mesh(G.face, M.face, 0, 0, -0.192, 1, 1, 1, false);
   face.rotation.y = Math.PI; // the robot's front is -z
-  g.add(face);
-  for (const ex of [-0.08, 0.08]) g.add(mesh(G.eye, eyeMat, ex, 0.71, -0.2, 1, 1, 1, false));
+  head.add(face);
+  for (const ex of [-0.08, 0.08]) head.add(mesh(G.eye, eyeMat, ex, 0.01, -0.2, 1, 1, 1, false));
+  head.add(mesh(G.cyl, M.dark, 0, 0.24, 0, 0.025, 0.2, 0.025, false));
+  head.add(mesh(G.lamp, lampMat, 0, 0.36, 0, 1, 1, 1, false));
+  g.add(head);
   const emblem = mesh(G.emblem, accent, 0, 0.3, -0.172, 1, 1, 1, false);
   emblem.rotation.x = Math.PI / 2;
   g.add(emblem);
+  // arms swing from the shoulder: rotation.x > 0 swings forward, rotation.z tilts outward
   const arms = [-1, 1].map((sx) => {
-    const a = mesh(G.arm, accent, sx * 0.29, 0.24, 0);
-    a.rotation.z = sx * 0.18;
-    g.add(a);
-    return a;
+    const pivot = new THREE.Group();
+    pivot.position.set(sx * 0.29, 0.4, 0);
+    pivot.rotation.z = sx * 0.18;
+    pivot.add(mesh(G.arm, accent, 0, -0.15, 0));
+    g.add(pivot);
+    return pivot;
   });
   const legs = [-1, 1].map((sx) => {
     const l = mesh(G.leg, accent, sx * 0.11, -0.16, 0);
     g.add(l);
     return l;
   });
-  g.add(mesh(G.cyl, M.dark, 0, 0.94, 0, 0.025, 0.2, 0.025, false));
-  g.add(mesh(G.lamp, lampMat, 0, 1.06, 0, 1, 1, 1, false));
+  // a floating "!" beside the head while the robot is waiting on you
+  const alert = new THREE.Group();
+  alert.add(mesh(G.box, M.alert, 0, 0.1, 0, 0.06, 0.17, 0.06, false));
+  alert.add(mesh(G.box, M.alert, 0, -0.04, 0, 0.06, 0.06, 0.06, false));
+  alert.position.set(-0.42, 1.0, 0);
+  alert.visible = false;
+  g.add(alert);
 
   const name = h("span", { class: "name" }, nameOf(agent));
   const msg = h("span", { class: "msg" });
@@ -690,8 +778,9 @@ function makeBot(agent, seat, scale = BOT_SCALE) {
   g.traverse((o) => { o.userData.agentId = agent.id; });
   office.add(g);
   return {
-    g, eyeMat, lampMat, arms, legs, el, tag, name, msg, dot, desk: seat, state: null,
+    id: agent.id, g, head, alert, eyeMat, lampMat, arms, legs, el, tag, name, msg, dot, desk: seat, state: null,
     path: [], target: null, sitting: true, phase: Math.random() * 6,
+    moment: null, fidget: null, nextFidget: 2 + Math.random() * 8, nextPuff: 0,
     scale, standY: 0.31 * scale, grow: 1,
   };
 }
@@ -711,8 +800,20 @@ function setPose(bot, sitting) {
 // Name tags float above the head (spreadTags keeps resting robots' tags from covering each other).
 const TAG_Y = 1.32;
 
-function seatFor(bot, st, restIndex) {
-  if (RESTING.has(st)) {
+// A few idle robots at a time take a break (a fresh pick every BREAK_MS); the rest stay at their desks.
+function breakTakers() {
+  const bucket = Math.floor(Date.now() / BREAK_MS);
+  const score = (id) => {
+    let x = 2166136261;
+    for (const ch of `${id}:${bucket}`) x = Math.imul(x ^ ch.charCodeAt(0), 16777619);
+    return x >>> 0;
+  };
+  return new Set(app.agents.filter((a) => !isSub(a) && stateOf(a) === "idle" && bots.has(a.id))
+    .map((a) => [score(a.id), a.id]).sort((p, q) => p[0] - q[0]).slice(0, BREAK_MAX).map(([, id]) => id));
+}
+
+function seatFor(bot, away, restIndex) {
+  if (away) {
     const s = breakSeats[restIndex];
     if (s) return { pos: s.pos, face: s.face, sit: true };
     // more resting robots than seats: stand in rows near the TV
@@ -724,12 +825,14 @@ function seatFor(bot, st, restIndex) {
 
 function placeBots() {
   let rest = 0;
+  const breakers = breakTakers();
   for (const a of app.agents) {
     if (isSub(a)) continue;
     const bot = bots.get(a.id);
     if (!bot) continue;
     const st = stateOf(a);
-    const spot = seatFor(bot, st, RESTING.has(st) ? rest++ : 0);
+    const away = st === "no_update" || breakers.has(a.id);
+    const spot = seatFor(bot, away, away ? rest++ : 0);
     const same = bot.target && bot.target.pos.equals(spot.pos);
     if (!same) {
       bot.target = spot;
@@ -875,14 +978,95 @@ function setBotState(bot, agent, st) {
   bot.el.classList.toggle("on", agent.id === app.selected);
   bot.el.classList.toggle("rest", RESTING.has(st)); // resting robots get a smaller label
   if (bot.state === st) return;
+  const prev = bot.state;
   bot.state = st;
+  bot.alert.visible = st === "needs_approval";
+  if (prev && !reduceMotion) { // a change while you watch, not the first placement
+    const now = clockT.elapsedTime;
+    if (st === "answered") bot.moment = { kind: "hop", t0: now, dur: 1.1 };
+    if (st === "error") {
+      bot.moment = { kind: "shake", t0: now, dur: 0.7 };
+      puff(bot, 6);
+      bot.nextPuff = now + 4 + Math.random() * 2;
+    }
+  }
   const color = new THREE.Color(STATES[st].hex);
   const resting = RESTING.has(st);
   bot.lampMat.color.copy(color);
   bot.lampMat.emissive.copy(st === "no_update" ? new THREE.Color(0) : color);
   bot.eyeMat.color.copy(resting ? new THREE.Color(0xdbeafe) : color);
   bot.eyeMat.emissive.copy(resting ? new THREE.Color(0x9fd8ff) : color);
-  bot.desk.screenMat?.emissive.copy(resting ? new THREE.Color(0x0b1b33) : color);
+  const scr = bot.desk.screenMat;
+  if (scr) {
+    const code = st === "working" ? CODE_TEXES[Math.floor(bot.phase) % CODE_TEXES.length] : null;
+    if (scr.emissiveMap !== code) { scr.emissiveMap = code; scr.needsUpdate = true; }
+    scr.emissive.copy(code ? new THREE.Color(0xffffff) : resting ? new THREE.Color(0x0b1b33) : color);
+  }
+}
+
+// a few gray puffs that rise from the robot's shoulders and drift outward (below its name tag), then fade
+function puff(bot, n) {
+  const p = bot.g.position;
+  for (let i = 0; i < n; i++) {
+    const side = i % 2 ? 1 : -1;
+    const mat = new THREE.MeshStandardMaterial({ color: 0x9ca3af, emissive: 0x1f2937, roughness: 1, transparent: true, opacity: 0, depthWrite: false });
+    const m = new THREE.Mesh(G.ball, mat);
+    m.position.set(p.x + side * (0.2 + Math.random() * 0.15) * bot.scale, p.y + 0.6 * bot.scale, p.z + (Math.random() - 0.5) * 0.3);
+    m.scale.setScalar(0.08);
+    office.add(m);
+    puffs.push({ m, mat, t0: clockT.elapsedTime + i * 0.12, life: 1.6, vx: side * (0.25 + Math.random() * 0.3), vz: (Math.random() - 0.5) * 0.2 });
+  }
+}
+
+// A robot that isn't walking: typing, a raised hand while it waits on you, idle fidgets (looking around,
+// stretching), and short moments when its status changes (a hop when it answers, a shake when it errors).
+function animateBot(bot, t) {
+  const typing = bot.state === "working" && bot.sitting;
+  let y = bot.target.pos.y + (typing ? Math.max(0, Math.sin(t * 4 + bot.phase)) * 0.02 : 0);
+  const armX = [0, 1].map((i) => (typing ? 0.9 + Math.sin(t * 14 + i * 2 + bot.phase) * 0.12 : 0));
+  const armZ = [-0.18, 0.18];
+  let headY = 0;
+  let wobble = 0;
+  if (bot.state === "needs_approval") { // right hand up, waving
+    armX[1] = 2.9;
+    armZ[1] = 0.18 + 0.3 * Math.sin(t * 7 + bot.phase);
+  }
+  if (bot.state === "error" && t > bot.nextPuff) {
+    puff(bot, 3);
+    bot.nextPuff = t + 4 + Math.random() * 2;
+  }
+  const calm = RESTING.has(bot.state) || bot.state === "answered";
+  if (bot.fidget) {
+    const f = bot.fidget;
+    const k = (t - f.t0) / f.dur;
+    if (k >= 1 || !calm) bot.fidget = null;
+    else {
+      const e = Math.sin(Math.PI * k);
+      if (f.kind === "look") headY = f.dir * 0.75 * e;
+      else { armX[0] = armX[1] = 2.8 * e; armZ[0] = -0.18 - 0.35 * e; armZ[1] = 0.18 + 0.35 * e; }
+    }
+  } else if (calm && t > bot.nextFidget) {
+    bot.fidget = Math.random() < 0.65
+      ? { kind: "look", t0: t, dur: 2.4, dir: Math.random() < 0.5 ? -1 : 1 }
+      : { kind: "stretch", t0: t, dur: 1.5 };
+    bot.nextFidget = t + 6 + Math.random() * 10;
+  }
+  if (bot.moment) {
+    const m = bot.moment;
+    const k = (t - m.t0) / m.dur;
+    if (k >= 1) bot.moment = null;
+    else if (m.kind === "hop") {
+      y += Math.abs(Math.sin(k * Math.PI * 2)) * 0.22 * (1 - 0.4 * k) * (bot.scale / BOT_SCALE);
+      const up = Math.min(1, Math.sin(Math.PI * k) * 2);
+      armX[0] = armX[1] = 2.7 * up;
+      armZ[0] = -0.18 - 0.4 * up;
+      armZ[1] = 0.18 + 0.4 * up;
+    } else wobble = Math.sin(t * 45) * 0.14 * (1 - k);
+  }
+  bot.g.position.y = y;
+  bot.arms.forEach((a, i) => { a.rotation.x = armX[i]; a.rotation.z = armZ[i]; });
+  bot.head.rotation.y = headY;
+  bot.g.rotation.z = wobble;
 }
 
 function level(st, t, phase) {
@@ -1007,7 +1191,19 @@ labels.domElement.addEventListener("pointerup", (e) => {
   if (id) select(id, true, true);
   else if (app.selected) select(null);
 });
-labels.domElement.addEventListener("pointermove", (e) => { labels.domElement.style.cursor = pick(e) ? "pointer" : "grab"; });
+// Idle robots' name tags stay hidden until you point at the robot (or select it), so busy robots stand out.
+let hoverId = null;
+labels.domElement.addEventListener("pointermove", (e) => {
+  hoverId = pick(e);
+  labels.domElement.style.cursor = hoverId ? "pointer" : "grab";
+});
+labels.domElement.addEventListener("pointerleave", () => { hoverId = null; });
+function updateTagVisibility() {
+  for (const b of bots.values()) {
+    const show = !RESTING.has(b.state) || b.id === app.selected || b.id === hoverId;
+    if (b.tag.visible !== show) b.tag.visible = show;
+  }
+}
 
 new ResizeObserver(() => fitCamera(false)).observe(wrap);
 
@@ -1046,11 +1242,12 @@ renderer.setAnimationLoop(() => {
         p.y = bot.standY + Math.abs(Math.sin(t * 12)) * 0.05 * (bot.scale / BOT_SCALE);
         bot.g.rotation.y = Math.atan2(-flat.x, -flat.z);
         bot.legs.forEach((l, i) => { l.rotation.x = Math.sin(t * 12 + i * Math.PI) * 0.6; });
+        bot.arms.forEach((a, i) => { a.rotation.x = -Math.sin(t * 12 + i * Math.PI) * 0.5; a.rotation.z = (i ? 1 : -1) * 0.18; });
+        bot.head.rotation.y = 0;
+        bot.g.rotation.z = 0;
       }
     } else if (!reduceMotion) {
-      const typing = bot.state === "working" && bot.sitting;
-      bot.g.position.y = bot.target.pos.y + (typing ? Math.max(0, Math.sin(t * 4 + bot.phase)) * 0.02 : 0);
-      bot.arms.forEach((a, i) => { a.rotation.x = typing ? -0.9 + Math.sin(t * 14 + i * 2 + bot.phase) * 0.12 : 0; });
+      animateBot(bot, t);
     }
     if (bot.grow < 1) {
       bot.grow = Math.min(1, bot.grow + dt / 0.45);
@@ -1059,11 +1256,30 @@ renderer.setAnimationLoop(() => {
     const l = level(bot.state, t, bot.phase);
     bot.lampMat.emissiveIntensity = l * 2.2;
     bot.eyeMat.emissiveIntensity = RESTING.has(bot.state) ? 0.5 : 0.8 + l * 0.9;
-    if (bot.desk.screenMat) bot.desk.screenMat.emissiveIntensity = RESTING.has(bot.state) ? 0.5 : 0.5 + l * 0.6;
+    if (bot.desk.screenMat) bot.desk.screenMat.emissiveIntensity = bot.state === "working" ? 0.75 : RESTING.has(bot.state) ? 0.5 : 0.5 + l * 0.6;
+    if (bot.alert.visible && !reduceMotion) {
+      bot.alert.position.y = 1.0 + Math.sin(t * 3 + bot.phase) * 0.04;
+      bot.alert.rotation.y = t * 2;
+    }
     if (bot.beam) updateBeam(bot, t);
   }
   if (!reduceMotion) {
     M.led.forEach((m, i) => { m.emissiveIntensity = 1.2 + Math.max(0, Math.sin(t * (2.3 + i * 1.7) + i)) * 2.2; });
+    for (const s of ambientScreens) s.mat.emissiveIntensity = 0.1 + 0.12 * (0.5 + 0.5 * Math.sin(t * 0.6 + s.phase));
+    CODE_TEXES.forEach((tx, i) => { tx.offset.y -= dt * (0.05 + i * 0.015); });
+  }
+  if (puffs.length) {
+    puffs = puffs.filter((pf) => {
+      const k = (t - pf.t0) / pf.life;
+      if (k >= 1) { office.remove(pf.m); pf.mat.dispose(); return false; }
+      if (k < 0) return true; // not started yet
+      pf.m.position.x += pf.vx * dt;
+      pf.m.position.z += pf.vz * dt;
+      pf.m.position.y += 0.45 * dt;
+      pf.m.scale.setScalar(0.08 + k * 0.32);
+      pf.mat.opacity = 0.7 * (1 - k);
+      return true;
+    });
   }
   // ring under the selected robot
   const sel = app.selected && bots.get(app.selected);
@@ -1085,6 +1301,7 @@ renderer.setAnimationLoop(() => {
   controls.update();
   updateHomeButton();
   composer.render();
+  updateTagVisibility();
   labels.render(scene, camera);
   spreadTags();
 });
