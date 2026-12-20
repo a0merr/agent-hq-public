@@ -33,6 +33,10 @@
 		"ACCESS_TEAM": "",
 		// optional: only these Access emails may open PowerShell (comma-separated). Empty = anyone your Access policy lets in.
 		"SHELL_EMAILS": "",
+		// your Access application's AUD tag (Zero Trust > Access > Applications > this app > Overview, or the note in
+		// the HQ's PowerShell window). With SHELL_EMAILS it pins PowerShell to you and lets the page sign you in with
+		// your Access login instead of the viewer password.
+		"ACCESS_AUD": "",
 		// the morning summary on your phone: the hour it goes out (1-23, your time) or "off"
 		"SUMMARY_HOUR": "8",
 		"HQ_TZ": "America/New_York",

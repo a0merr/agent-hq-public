@@ -261,6 +261,8 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
 }
 .home-btn:hover { border-color: var(--accent); color: var(--accent); }
+/* Boards: fly to each room's board in turn (top right of the office, clear of Home) */
+.boards-btn { left: auto; right: 14px; }
 .home-btn svg { width: 17px; height: 17px; }
 
 /* ---------- live terminal for one agent ---------- */
@@ -810,6 +812,7 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
   .ln { grid-template-columns: 14px 1fr; }
   .ln .tm { display: none; }
   .home-btn { left: 8px; top: 8px; min-height: 40px; }
+  .boards-btn { left: auto; right: 8px; }
   #shell-btn { grid-column: 2; grid-row: 1; }
   #shell-btn .long { display: none; }
   #shell-btn .short { display: inline; }

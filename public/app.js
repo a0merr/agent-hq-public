@@ -682,7 +682,8 @@ function buildMoneyScreen(parent, x, z) {
     key: "",
   };
   moneyScreen.room = { x, z };
-  for (const part of [moneyScreen.head, moneyScreen.tick]) clickScreens.push({ mesh: part.plane, tab: "tab-money" }); // click the board: Money
+  // click the board: up close first, then the Money tab
+  for (const part of [moneyScreen.head, moneyScreen.tick]) clickScreens.push({ mesh: part.plane, board: "money", tab: "tab-money" });
   const tt = moneyScreen.tick.tex;
   tt.wrapS = THREE.RepeatWrapping;
   tt.repeat.x = (48 * (6.0 / 0.28)) / 4096; // show the canvas at its true aspect, about a quarter at a time
@@ -1631,6 +1632,7 @@ function homeView() {
 
 // Home button / Esc: let go of the robot and fly back out to the whole office
 function goHome() {
+  boardTour = -1;
   if (app.selected) select(null);
   if (!home || app.view !== "3d") return;
   if (reduceMotion) {
@@ -1641,6 +1643,71 @@ function goHome() {
   }
   fly = { k: 0, fromT: controls.target.clone(), fromP: camera.position.clone(), toT: home.t.clone(), toP: home.p.clone() };
 }
+// ---------- looking at the boards ----------
+// The Boards button (or B; Shift+B goes back) flies to each room's board in turn, the Money board included, square on
+// and close enough to read. Clicking a board on a wall does the same; clicking it again opens its desk. The arrow
+// keys slide the view left, right, in and out (when you aren't typing somewhere).
+let boardTour = -1;
+function boardOrder() {
+  const all = Object.entries(boardScreens).map(([room, s]) => [room, s]);
+  if (moneyScreen) all.push(["money", moneyScreen]);
+  // back row first, each row left to right, as the rooms sit in the office
+  return all.map(([room, s]) => [room, s.head.plane.getWorldPosition(new THREE.Vector3())])
+    .sort((a, b) => Math.round(a[1].z) - Math.round(b[1].z) || a[1].x - b[1].x);
+}
+function boardShot(room) {
+  const s = room === "money" ? moneyScreen : boardScreens[room];
+  if (!s) return null;
+  const toT = s.head.plane.getWorldPosition(new THREE.Vector3());
+  toT.y -= 0.3; // the middle of the screen and its ticker
+  // back far enough that the 6-wide screen fits the window both ways, a little above it, looking slightly down
+  const vfov = THREE.MathUtils.degToRad(camera.fov);
+  const hfov = 2 * Math.atan(Math.tan(vfov / 2) * camera.aspect);
+  const dist = 1.12 * Math.max(3.2 / Math.tan(hfov / 2), 1.2 / Math.tan(vfov / 2));
+  return { toT, toP: toT.clone().add(new THREE.Vector3(0, 0.4, 1).normalize().multiplyScalar(dist)) };
+}
+function boardFramed(room) {
+  const shot = boardShot(room);
+  return !!shot && camera.position.distanceTo(shot.toP) < 1.5 && controls.target.distanceTo(shot.toT) < 1;
+}
+function flyToBoard(room) {
+  const shot = boardShot(room);
+  if (!shot || app.view !== "3d") return;
+  const order = boardOrder();
+  boardTour = order.findIndex(([r]) => r === room);
+  if (app.selected) select(null);
+  if (reduceMotion) {
+    fly = null;
+    controls.target.copy(shot.toT);
+    camera.position.copy(shot.toP);
+    return;
+  }
+  fly = { k: 0, fromT: controls.target.clone(), fromP: camera.position.clone(), toT: shot.toT, toP: shot.toP };
+}
+function nextBoard(step = 1) {
+  const order = boardOrder();
+  if (!order.length) return;
+  flyToBoard(order[(Math.max(-1, boardTour) + step + order.length) % order.length][0]);
+}
+// slide the camera and what it looks at along the floor: right/left across the screen, forward/back into the office
+function slideView(right, forward) {
+  const d = camera.position.distanceTo(controls.target);
+  const across = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0).setY(0).normalize();
+  const ahead = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), across).normalize();
+  const move = across.multiplyScalar(right * d * 0.08).add(ahead.multiplyScalar(forward * d * 0.08));
+  fly = null;
+  controls.target.add(move);
+  camera.position.add(move);
+}
+let boardsBtnShown = false;
+function updateBoardsButton() {
+  const show = app.view === "3d" && (Object.keys(boardScreens).length > 0 || !!moneyScreen);
+  if (show !== boardsBtnShown) {
+    boardsBtnShown = show;
+    $("boards-btn").hidden = !show;
+  }
+}
+
 let homeShown = false;
 function updateHomeButton() {
   const away = !!home && !drift && (camera.position.distanceTo(home.p) > 1.5 || controls.target.distanceTo(home.t) > 1);
@@ -1704,6 +1771,7 @@ labels.domElement.addEventListener("pointerup", (e) => {
   const screen = id ? null : pickScreen();
   if (id) select(id, true, true);
   else if (screen?.agent && app.agents.some((a) => a.id === screen.agent)) select(screen.agent, true, true);
+  else if (screen?.board && !boardFramed(screen.board)) flyToBoard(screen.board); // first click: read it up close
   else if (screen?.board && boardDesk(screen.board)) select(boardDesk(screen.board), true, true);
   else if (screen) openTab(screen.tab);
   else if (app.selected) select(null);
@@ -1859,6 +1927,7 @@ renderer.setAnimationLoop(() => {
   updateConfetti(dt);
   controls.update();
   updateHomeButton();
+  updateBoardsButton();
   composer.render();
   updateTagVisibility();
   labels.render(scene, camera);
@@ -4757,6 +4826,20 @@ $("list-btn").addEventListener("click", () => setView(app.view === "list" ? "3d"
 $("done-btn").addEventListener("click", () => setView(app.view === "done" ? "3d" : "done"));
 
 $("home-btn").addEventListener("click", goHome);
+$("boards-btn").addEventListener("click", (e) => nextBoard(e.shiftKey ? -1 : 1));
+// B / Shift+B: the next or previous board; arrow keys: slide the view. Only when the page itself has focus (not a
+// text box, the terminal, PowerShell or the side panel), so typing and the panel's own keys are untouched.
+document.addEventListener("keydown", (e) => {
+  const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+  if (!(e.key in arrows) && e.key.toLowerCase() !== "b") return;
+  if (e.ctrlKey || e.metaKey || e.altKey || app.view !== "3d" || !$("login").hidden || $("report").open) return;
+  const el = document.activeElement;
+  if (el && el !== document.body && !$("scene").contains(el)) return;
+  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+  e.preventDefault();
+  if (e.key in arrows) slideView(...arrows[e.key]);
+  else nextBoard(e.shiftKey ? -1 : 1);
+});
 // Find a bot: / (anywhere but a text box) jumps to the Find box; typing narrows the Team list (or the list
 // view); Enter opens the first match and flies to it; Esc clears it.
 const findBox = $("find");

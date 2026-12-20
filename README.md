@@ -360,7 +360,12 @@ A project can put its own numbers on a screen in its room: `POST /api/checkin?ty
 `{key, data: {title, room, desk, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}}`
 (tone: good, bad, warn or plain; only short text and numbers are kept; Python: `agent_hq.post_board(key, data)`). It
 comes with each status refresh and is drawn on the back wall of `room` (or the room named like `key`), with `lines`
-as a ticker. A room with two boards shows them in turn, 12 seconds each. Clicking a board opens `desk`.
+as a ticker. A room with two boards shows them in turn, 12 seconds each.
+
+To read them: **Boards** (top right of the office, or the B key; Shift+B goes back) flies to each room's board in
+turn, the Money board included, square on and close enough to read. Clicking a board on a wall flies to it too, and
+clicking it again opens its `desk`. Getting around: drag to turn the office, scroll or pinch to zoom, right-drag (two
+fingers on a phone) or the arrow keys to slide it left, right, in and out, and Home or Esc to go back.
 
 | Room | Board | Sent by |
 |---|---|---|
