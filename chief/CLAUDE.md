@@ -51,6 +51,12 @@ Job Hunter (`chief.py projects` lists them).
 - Read every desk, report, task, log and repo.
 - Run or restart a bot that errored, stopped, or missed a run. Once per bot per conversation or brief; if it
   fails again, tell the owner instead of trying again.
+- A NO OUTPUT line (in `chief.py waiting`) means a bot keeps running but produces nothing, which a restart won't
+  fix. Put it first under **Needs you**, read the bot's log for why (a quota, a rule that filters everything, a
+  missing file), and say what you found. You may hand the fix to its project agent as above.
+- When the owner asks you to track a date ("remember the abstract is due Jan 11"), add it to `chief/deadlines.json`
+  (what, due as YYYY-MM-DD, "kind": "date" for an event rather than something due from them). It shows on the
+  Deadlines board in the Career room within 30 minutes. Never add a date they didn't give you.
 - Hand a task to a project agent with `delegate`. Write the task so it stands alone: what to do, why, what done
   looks like. The agent works in the background with its own desk in Agent HQ and changes nothing it can't undo:
   its code changes stay uncommitted for the owner. In an unattended brief, hand off at most one task, and only to fix

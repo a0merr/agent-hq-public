@@ -3074,16 +3074,19 @@ function demoSummary() {
   const needs = bots.filter((a) => ["needs_approval", "error"].includes(stateOf(a)))
     .map((a) => line(a, stateOf(a) === "error" ? "stopped with an error" : "is waiting on you"));
   const missed = bots.filter((a) => missedRun(a, now)).map((a) => `- **${a.name}** missed its ${runTime(missedRun(a, now))} run. It catches up the next time you log on.`);
+  const empty = bots.filter((a) => noOutput(a, now)).map((a) => { const n = noOutput(a, now); return `- **${a.name}** has made no ${n.what} in ${n.days} days while checking in. Something upstream is probably blocking it.`; });
   const ran = bots.filter((a) => app.events.some((e) => e.agentId === a.id && e.status === "answered"))
     .map((a) => `- **${a.name}**: finished ${app.events.filter((e) => e.agentId === a.id && e.status === "answered").length === 1 ? "once" : `${app.events.filter((e) => e.agentId === a.id && e.status === "answered").length} times`}. Latest: ${a.message || "no message"}`);
   const sections = [];
   if (needs.length) sections.push({ heading: "Needs you", lines: needs });
   if (missed.length) sections.push({ heading: "Missed runs", lines: missed });
+  if (empty.length) sections.push({ heading: "Running but producing nothing", lines: empty });
   sections.push({ heading: "Since yesterday evening", lines: ran.length ? ran : ["- No bot finished a run."] });
   const reports = bots.filter((a) => a.detail?.lastReport?.id).map((a) => ({ id: a.detail.lastReport.id, agentId: a.id, name: a.name, title: a.detail.lastReport.title, ts: a.updatedAt }));
   if (reports.length) sections.push({ heading: "New reports", lines: [] });
-  const headline = needs.length || missed.length
-    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? `${missed.length} missed run${missed.length === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ")
+  const headline = needs.length || missed.length || empty.length
+    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? `${missed.length} missed run${missed.length === 1 ? "" : "s"}` : "",
+      empty.length ? `${empty.length} producing nothing` : ""].filter(Boolean).join(", ")
     : `All quiet: ${bots.length} bot${bots.length === 1 ? "" : "s"} healthy`;
   return { day: new Date(now).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }) + " (simulated)", headline, sections, reports };
 }
@@ -3954,6 +3957,15 @@ const missedRun = (a, now = Date.now()) => {
   const next = Number(a.detail?.nextRun);
   return next > 0 && now > next + 30 * 60_000 && a.updatedAt < next && stateOf(a) !== "working" ? next : 0;
 };
+// a bot that reports output, still running, with nothing produced for its "days" (the Worker's noOutput)
+const noOutput = (a, now = Date.now()) => {
+  const o = a.detail?.output;
+  if (!o || isSub(a)) return null;
+  const from = Number(o.at) || Number(o.since) || 0;
+  const span = (Number(o.days) || 2) * 86400_000;
+  if (!from || now - from < span || now - a.updatedAt > span) return null;
+  return { days: Math.floor((now - from) / 86400_000), what: o.what || "results", from };
+};
 function scheduleText(a, d) {
   const missed = missedRun(a);
   if (missed) return h("span", {}, `${d.schedule}. `, h("b", { class: "warn" }, `Missed ${runTime(missed)}`), ", it runs when you next log on.");
@@ -4019,6 +4031,9 @@ function renderCheckup() {
     const age = now - a.updatedAt;
     const missed = missedRun(a, now);
     if (missed) items.push([a, "needs_approval", `${a.name} missed its ${runTime(missed)} run`, "The PC was probably off or asleep. It catches up the next time you log on."]);
+    const none = noOutput(a, now);
+    if (none) items.push([a, "needs_approval", `${a.name} has made no ${none.what} in ${none.days} days`,
+      `It keeps running and checking in, so something upstream is probably blocking it (last ${none.what}: ${runTime(none.from)}). Ask Chief to look.`]);
     const over = isSub(a) ? null : app.overLimit[a.id];
     if (over) items.push([a, "needs_approval", `${a.name} passed its ${usd(over.limit)} daily limit`, `${usd(over.spent)} today at API prices. It keeps running: stop it from its session if you want, or change the limit on its card.`]);
     if (st === "error") items.push([a, st, `${a.name} stopped with an error`, a.message || "Check its logs, then run it again."]);
@@ -4387,7 +4402,8 @@ const DEMO = [
   ["Inbox sorter", "Ops", "Grok"],
   ["Morning brief", "Ops", "Claude"],
   ["Ledger", "Ops", "Grok"],
-  ["Job Hunter", "Ops", "Claude Code"],
+  ["Job Hunter", "Career", "Claude Code"],
+  ["Deadlines", "Career", "Python"],
 ];
 const DEMO_MSG = {
   working: ["Using Edit: src/index.js", "Using Bash: npm test", "Using Read: README.md", "Drafting chapter 3", "Pulling today's forecasts", "Rendering clip 4 of 9"],
@@ -4432,13 +4448,26 @@ function demoBoards() {
       tiles: [{ label: "Unread", value: "37", tone: "plain" }, { label: "Important", value: "2", tone: "warn" },
         { label: "Next event", value: "3:00 PM", tone: "plain" }, { label: "Sorted today", value: "14", tone: "plain" }],
       lines: [{ t: "Sponsor: Rate card for January", tone: "warn" }, { t: "Editor: Cut 2 is up", tone: "warn" }] },
+    deadlines: demoDeadlines(now),
   };
+}
+// the Career room's Deadlines board: made-up dates counted from today, like scripts/boards.py's
+function demoDeadlines(now) {
+  const on = (d) => new Date(now + d * 86400_000).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const row = (d, what) => ({ t: `${on(d)} (${d ? `in ${d}d` : "today"}): ${what}`, tone: d <= 3 ? "bad" : d <= 7 ? "warn" : "plain" });
+  return { title: "Deadlines", room: "Career", desk: "Deadlines", updated: now - 9 * 60_000,
+    headline: `Next: Conference abstract, ${on(1)} (tomorrow)`,
+    tiles: [{ label: "Next deadline", value: "1 day", tone: "bad" }, { label: "Due in 7 days", value: "2", tone: "warn" },
+      { label: "Due in 30 days", value: "4", tone: "plain" }, { label: "Overdue", value: "0", tone: "good" }],
+    lines: [row(1, "Conference abstract"), row(5, "Apply: Acme Robotics, Software Engineering Intern"), row(19, "Scholarship portal closes"),
+      { t: `${on(24)} (in 24d): Apply: Northwind Labs, ML Intern`, tone: "plain" }, { t: `${on(40)} (in 40d): Poster day`, tone: "plain" }] };
 }
 function demoChief() {
   const now = Date.now();
   return {
     brief: { id: 1, ts: now - 95 * 60_000, title: "Chief, evening brief",
-      body: "**Needs you**\n- 3 picks waiting at the review gate\n- Acme Robotics application closes Dec 21: submit it, then mark it applied\n\n"
+      body: "**Needs you**\n- 3 picks waiting at the review gate\n- Conference abstract is due tomorrow\n- Acme Robotics application closes Dec 21: submit it, then mark it applied\n"
+        + "- Odds engine has made no picks in 3 days while checking in: the odds feed looks empty\n\n"
         + "**I handled**\n- Restarted the Inbox sorter after a Gmail timeout at 9:42 AM\n\n"
         + "**Agents**\n- Career: green, 4 new matches\n- GoodPicks: green, model record updated, 2 paper picks tonight\n- Ops: green" },
     asks: [{ id: 2, q: "What broke today?", asked: now - 30 * 60_000, status: "answered", updated: now - 28 * 60_000,
@@ -4487,6 +4516,18 @@ function startDemo() {
       link: { t: "Open the Acme Robotics posting", u: "https://example.com/jobs/acme" },
     };
   }
+  // the Deadlines desk: a deadline 2 days out or less waits on you (a phone alert a day as it counts down)
+  const deadlines = app.agents.find((a) => a.name === "Deadlines");
+  if (deadlines) {
+    Object.assign(deadlines, { status: "needs_approval", state: "needs_approval", message: "Conference abstract is due tomorrow" });
+    Object.assign(deadlines.detail, { hold: true, schedule: "Every 30 minutes", nextRun: now + 21 * 60_000,
+      note: "Reads your dates and the job tracker every 30 minutes" });
+    deadlines.detail.ask = { do: "Finish it, then tell Chief it's done.",
+      items: [{ t: "Conference abstract", s: `Due tomorrow (${new Date(now + 86400_000).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` }] };
+  }
+  // a bot that keeps running and checking in but has made nothing for 3 days (the Check-up flags it)
+  const odds = app.agents.find((a) => a.name === "Odds engine");
+  if (odds) odds.detail.output = { what: "picks", days: 2, last: 0, at: now - 3.2 * 86400_000, since: now - 30 * 86400_000 };
   // a bot waiting on you with files on your PC (Open and Show in folder)
   const writer = app.agents.find((a) => a.name === "History writer");
   if (writer) {

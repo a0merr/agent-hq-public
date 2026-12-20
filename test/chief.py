@@ -93,6 +93,8 @@ assert text.index("Waiting on you") < text.index("Error") < text.index("Answered
 assert "Backlund Over 2.5 SOG - +120" in text and "and 9 more" in text and "do: Approve or decline" in text
 assert "helper" not in text  # subagents come and go; not a desk to report
 assert chief.format_waiting({"waiting": [], "missed": []}).startswith("Nothing is waiting on you")
+assert "NO OUTPUT: GoodPicks scheduler has made no picks in 3 days, last " in chief.format_waiting(
+    {"waiting": [], "missed": [], "empty": [{"name": "GoodPicks scheduler", "what": "picks", "days": 3, "last": 1797692400000}]})
 assert "MISSED RUN: Job Hunter" in chief.format_waiting({"waiting": [], "missed": [{"name": "Job Hunter", "next": 1797692400000}]})
 
 # secrets never leave a log

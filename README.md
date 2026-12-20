@@ -371,6 +371,7 @@ fingers on a phone) or the arrow keys to slide it left, right, in and out, and H
 |---|---|---|
 | GoodPicks | the model record, the paper engine's go-live progress, CLV, the consensus paper record, Odds API credits; ticker: today's paper picks, tonight's NBA absences, tuning verdicts | `scripts\hq_board.py` in goodpicks, after each model record run |
 | Career | applications drafted and waiting for you, applied, the next deadline, Job Hunter's last run; ticker: each one to submit | `scripts\boards.py` (the job tracker and Job Hunter's log) |
+| Career | **Deadlines**: the next one, how many are due in 7 and 30 days, overdue; ticker: every date coming up, soonest first, red within 3 days and amber within 7 | `scripts\boards.py` (`chief\deadlines.json` plus tracker applications with a deadline). Add a date there, or ask Chief to; `"kind": "date"` marks an event rather than something due from you, `"done": true` takes one off |
 | Trading | the Kalshi scanner's forecast check as its dashboard uses it: today's buy-NO picks on long shots, their record (per contract, after Kalshi's fee), marked paper until 50 are graded and they made money, and whether the forecast or the market priced all ranges better | `scripts\boards.py` (price-scanner's `data\check_history.json` and `data\morning\`) |
 | Acme Media | My Channel's episodes and where each stands (script, narration, pictures, video, uploaded); and, in turn, unread and important email and what's next on the calendar | `scripts\boards.py` (the channel's `episodes\`); `scripts\inbox_bot.py` |
 
@@ -378,6 +379,12 @@ fingers on a phone) or the arrow keys to slide it left, right, in and out, and H
 and at least every 2 hours. `python scripts\boards.py --print` shows what it would send. It runs every 30 minutes as
 **AgentHQ - Boards** (`autostart.ps1 -Only Boards` sets that up). Chief's snapshot lists every board, and flags one
 that hasn't been sent for 6 hours.
+
+The same loop checks in a **Deadlines** desk in the Career room. When one of your own dates in `chief\deadlines.json`
+is 2 days away or less (not an event, and not done), the desk waits on you, so your phone gets an alert. Its message
+counts down ("due in 2 days", then "tomorrow", then "today"), so a new alert comes each day until it passes or you mark it
+done; Mark seen quiets that day's. Application deadlines stay with the Applications desk, which already warns a week ahead.
+Otherwise the desk sits idle showing the next date. If the loop stops, the desk misses its next run and the HQ says so.
 
 ## Connect other bots (Grok, cron jobs, scripts)
 
@@ -508,6 +515,14 @@ ended), and your phone gets one alert per missed run ("Money missed its 2:00 PM 
 minutes, so bots catching up after it wakes aren't flagged, and quiet hours hold it like other alerts.
 A PC that's off or asleep is the PC offline alert's job instead. The bot's card and the morning
 summary show the missed run too.
+
+**Running but producing nothing**: a bot can say what each run produced, `output: {"count": 3, "what": "picks",
+"days": 2}` in its check-in (Python: `checkin(..., output={...})`). If it keeps running and checking in but the
+count stays at 0 for `days` days (2 by default), Check-up flags it, your phone gets one alert for that stretch
+("GoodPicks scheduler has made no picks in 2 days"), the morning summary lists it under **Running but producing
+nothing**, and Chief puts it first in his brief. A restart won't fix this kind of problem, so Chief reads the bot's log for
+the cause instead. The GoodPicks scheduler reports today's pick count on every finished job. This came from Dec 18 to 20 2026,
+when every GoodPicks run checked in healthy and made no pick.
 
 **Weekly bot review**: on Fridays the summary adds a 14-day review, and **Check-up** always shows it:
 each bot is **Active** (ran on 5+ of the last 14 days), **Light use** (1-4 days, or checked in with no

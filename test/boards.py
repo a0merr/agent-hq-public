@@ -146,4 +146,61 @@ st = {}
 assert inbox_bot.send_board(ib, st, now_s=1000) and posted == ["acme-inbox"]
 assert not inbox_bot.send_board(ib, st, now_s=2000), "unchanged"
 assert inbox_bot.send_board(ib, st, now_s=1000 + inbox_bot.BOARD_RESEND_S + 1)
+# Deadlines (Dec 20 2026): chief/deadlines.json's dates plus the tracker's, soonest first
+today = date(2026, 12, 20)
+items = [{"what": "Abstract", "due": "2027-01-11"}, {"what": "Portal closes", "due": "2026-12-22"},
+         {"what": "Event", "due": "2026-12-21", "kind": "date"}, {"what": "Old milestone", "due": "2026-12-01", "kind": "date"},
+         {"what": "Late form", "due": "2026-12-18"}, {"what": "Done thing", "due": "2026-12-19", "done": True},
+         {"what": "No date"}, {"due": "2026-12-30"}]
+rows = [{"company": "Acme", "role": "Intern", "status": "drafted", "deadline": "2026-12-26"},
+        {"company": "Beta", "role": "Intern", "status": "applied", "deadline": "2026-12-21"},
+        {"company": "Gamma", "role": "Intern", "status": "drafted", "deadline": ""}]
+b = boards.deadlines_board(items, rows, today)
+assert b["title"] == "Deadlines" and b["room"] == "Career"
+assert b["headline"] == "1 overdue \u00b7 Next: Portal closes, Dec 22 (in 2 days)", b["headline"]
+assert [t["value"] for t in b["tiles"]] == ["2 days", "2", "3", "1"]
+assert [t["tone"] for t in b["tiles"]] == ["bad", "warn", "plain", "bad"]
+assert [l["t"] for l in b["lines"]] == ["OVERDUE Dec 18: Late form", "Dec 21 (in 1d): Event", "Dec 22 (in 2d): Portal closes",
+                                        "Dec 26 (in 6d): Apply: Acme, Intern", "Jan 11 (in 22d): Abstract"]
+assert [l["tone"] for l in b["lines"]] == ["bad", "plain", "bad", "warn", "plain"]
+assert boards.deadlines_board([], [], today)["headline"].startswith("No dates yet")
+assert boards.deadlines_board([{"what": "Event", "due": "2026-12-21", "kind": "date"}], [], today)["headline"] == "No deadlines ahead"
+with tempfile.TemporaryDirectory() as d:
+    f = Path(d) / "deadlines.json"
+    assert boards.load_deadlines(f) == []
+    f.write_text(json.dumps({"items": [{"what": "A", "due": "2027-01-01"}, {"what": ""}, "x"]}), encoding="utf-8")
+    assert boards.load_deadlines(f) == [{"what": "A", "due": "2027-01-01"}]
+    f.write_text("{not json", encoding="utf-8")
+    assert boards.load_deadlines(f) == []
+# the Deadlines desk: waiting on you within 2 days (one alert a day as it counts down), else the next one
+items = [{"what": "Abstract", "due": "2027-01-11"}, {"what": "Portal closes", "due": "2027-01-20"},
+         {"what": "Conference", "due": "2027-01-10", "kind": "date"}]
+rows = [{"company": "Acme", "role": "Intern", "status": "drafted", "deadline": "2027-01-09"}]
+d = boards.deadline_desk(items, rows, date(2026, 12, 20))
+assert d == {"status": "idle", "message": "Next: Apply: Acme, Intern, Jan 9 (in 20 days)", "ask": None}, d
+d = boards.deadline_desk(items, rows, date(2027, 1, 8))      # Acme is the Applications desk's to warn about
+assert d["status"] == "idle" and d["message"].startswith("Next: Apply: Acme"), d
+assert boards.deadline_desk(items, rows, date(2027, 1, 9))["message"] == "Abstract is due in 2 days"
+assert boards.deadline_desk(items, rows, date(2027, 1, 10))["message"] == "Abstract is due tomorrow"
+d = boards.deadline_desk(items + [{"what": "Form", "due": "2027-01-11"}], [], date(2027, 1, 11))
+assert d["status"] == "needs_approval" and d["message"] == "Abstract is due today (and 1 more)"
+assert [i["t"] for i in d["ask"]["items"]] == ["Abstract", "Form"] and d["ask"]["items"][0]["s"] == "Due today (Jan 11)"
+assert boards.deadline_desk(items, rows, date(2027, 1, 12))["message"] == "Next: Portal closes, Jan 20 (in 8 days)"
+assert boards.deadline_desk([], [], date(2027, 1, 12))["message"] == "No deadlines ahead"
+assert boards.deadlines_board(items, rows, date(2026, 12, 20))["desk"] == "Deadlines"
+
+# its check-in: a terminal line only when the message changes; loops say when they run next
+calls = []
+fake = lambda name, status, **kw: calls.append((name, status, kw)) or True  # noqa: E731
+with tempfile.TemporaryDirectory() as tmp:
+    st = Path(tmp) / "boards.json"
+    desk = boards.deadline_desk(items, rows, date(2027, 1, 10))
+    assert boards.send_desk(desk, now=1000, state_path=st, post=fake, every=1800)
+    name, status, kw = calls[-1]
+    assert (name, status, kw["group"], kw["hold"], kw["log"], kw["next_run"]) == ("Deadlines", "needs_approval", "Career", True, True, 2800)
+    assert kw["schedule"] == "Every 30 minutes" and kw["ask"]["items"][0]["t"] == "Abstract"
+    boards.send_desk(desk, now=2800, state_path=st, post=fake, every=1800)
+    assert calls[-1][2]["log"] is False, "the same message again: no terminal line"
+    boards.send_desk(boards.deadline_desk(items, rows, date(2027, 1, 11)), now=4600, state_path=st, post=fake)
+    assert calls[-1][2]["log"] is True and calls[-1][2]["next_run"] is None and calls[-1][2]["schedule"] == ""
 print("boards: ok")

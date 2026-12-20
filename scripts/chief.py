@@ -216,7 +216,11 @@ def format_waiting(w: dict) -> str:
     for m in w.get("missed", []):
         lines.append(f"- MISSED RUN: {m.get('name')} (was due {datetime.fromtimestamp(float(m['next']) / 1000):%a %I:%M %p})"
                      if m.get("next") else f"- MISSED RUN: {m.get('name')}")
-    return "\n".join(lines) or "Nothing is waiting on you, and no bot missed a run."
+    # Dec 20 2026: still running and checking in, but nothing produced (GoodPicks made no pick Dec 18-20)
+    for e in w.get("empty", []):
+        last = f", last {datetime.fromtimestamp(float(e['last']) / 1000):%a %b %d}" if e.get("last") else ""
+        lines.append(f"- NO OUTPUT: {e.get('name')} has made no {e.get('what') or 'results'} in {e.get('days')} days{last}")
+    return "\n".join(lines) or "Nothing is waiting on you, no bot missed a run, and every bot is producing."
 
 
 # ---------- this PC's scheduled tasks ----------

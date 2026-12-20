@@ -1,0 +1,14 @@
+{
+  "note": "Dates for the Deadlines board in the Career room (scripts/boards.py). Add one per line: what, due (YYYY-MM-DD), and \"kind\": \"date\" for a milestone or event. Set \"done\": true to take one off.",
+  "items": [
+    {
+      "what": "Example: project proposal due",
+      "due": "2027-01-15"
+    },
+    {
+      "what": "Example: conference",
+      "due": "2027-03-04",
+      "kind": "date"
+    }
+  ]
+}

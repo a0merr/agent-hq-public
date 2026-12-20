@@ -14,6 +14,9 @@ inbox one; this script sends the rest:
               today's picks and their record, paper until 50 are graded (price-scanner's data\\check_history.json
               and data\\morning\\)
     plot      Acme Media room: My Channel's episodes and where each one stands (its episodes\\)
+    deadlines Career room: every dated thing coming up, soonest first: chief\\deadlines.json (the owner's dates,
+              or ones Chief adds when he asks) plus each application in the job tracker with a deadline. Its
+              Deadlines desk waits on you (a phone alert) when one of those dates is 2 days away or less
 
 It only reads those folders (from chief\\roster.json: projects career, scanner and plot). It never applies,
 trades, uploads or changes a file there. A board is sent when it changes, and at least every 2 hours so its
@@ -32,7 +35,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_hq import post_board  # noqa: E402
+from agent_hq import checkin, post_board  # noqa: E402
 import job_deadlines as jd  # noqa: E402
 
 HQ = Path(__file__).resolve().parent.parent
@@ -40,6 +43,10 @@ ROSTER = HQ / "chief" / "roster.json"
 STATE = HQ / "logs" / "boards.json"
 HUNTER_LOG = HQ / "logs" / "bot-job-hunter.log"
 HUNTER_LASTRUN = HQ / "logs" / "bot-job-hunter.lastrun"
+DEADLINES = HQ / "chief" / "deadlines.json"
+DEADLINE_LINES = 10
+DESK = "Deadlines"   # the desk the Deadlines board opens; it waits on you (a phone alert) as a deadline comes close
+ALERT_DAYS = 2       # due today, tomorrow or the day after: waiting on you, one alert a day as the message counts down
 EVERY_SEC = 30 * 60
 RESEND_SEC = 2 * 3600
 REPORT = re.compile(r"^\s*\**\s*HQ-REPORT:\s*(review|done|error)\s*\|\s*(.+?)\s*\**\s*$", re.I | re.M)
@@ -113,6 +120,120 @@ def career_board(rows: list[dict], today: date, hunter: dict | None = None) -> d
         when = f" {day_label(datetime.fromtimestamp(hunter['at']).date())}" if hunter.get("at") else ""
         lines.append({"t": f"Job Hunter{when}: {hunter['text']}", "tone": "bad" if hunter["kind"] == "error" else "plain"})
     return {"title": "Career", "room": "Career", "desk": jd.NAME, "headline": headline, "tiles": tiles, "lines": lines}
+
+
+# ---------- Deadlines: every dated thing coming up (Dec 20 2026) ----------
+
+def load_deadlines(path: Path = DEADLINES) -> list[dict]:
+    """chief/deadlines.json's items: {"what", "due": "YYYY-MM-DD", "kind": "deadline" or "date", "done": true}.
+    A "date" (a milestone, an event) is shown but never counts as due or overdue. [] when there's no file."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = data.get("items") if isinstance(data, dict) else data
+    return [i for i in items or [] if isinstance(i, dict) and str(i.get("what") or "").strip()]
+
+
+def deadline_entries(items: list[dict], rows: list[dict]) -> list[dict]:
+    """deadlines.json's open items plus applications still to submit that have a deadline, soonest first."""
+    entries = []
+    for i in items:
+        due, what = jd.parse_day(str(i.get("due") or "")), str(i.get("what") or "").strip()
+        if due and what and not i.get("done"):
+            entries.append({"what": what, "due": due, "date": i.get("kind") == "date", "app": False})
+    for r in rows:  # applications still to submit that have a deadline (the Career board lists the rest)
+        due = jd.parse_day(r.get("deadline", ""))
+        if due and r.get("status", "").lower() in jd.TO_SUBMIT:
+            entries.append({"what": f"Apply: {r.get('company', '')}, {r.get('role', '')}", "due": due, "date": False, "app": True})
+    return sorted(entries, key=lambda e: (e["due"], e["date"]))
+
+
+def deadline_desk(items: list[dict], rows: list[dict], today: date) -> dict:
+    """The Deadlines desk: waiting on you when a deadline is ALERT_DAYS days away or less (your phone gets an alert,
+    and again each day as "in 2 days" becomes "tomorrow" and "today"), otherwise idle with the next one. Application
+    deadlines are left to the Applications desk, which already warns a week ahead."""
+    ahead = [e for e in deadline_entries(items, rows) if not e["date"] and e["due"] >= today]
+    soon = [e for e in ahead if not e["app"] and (e["due"] - today).days <= ALERT_DAYS]
+
+    def due_in(e) -> str:
+        days = (e["due"] - today).days
+        return "today" if days == 0 else "tomorrow" if days == 1 else f"in {days} days"
+
+    if soon:
+        first = soon[0]
+        more = f" (and {len(soon) - 1} more)" if len(soon) > 1 else ""
+        return {"status": "needs_approval", "message": f"{first['what']} is due {due_in(first)}{more}"[:140],
+                "ask": {"do": "Finish it, then tell Chief it's done (or set \"done\": true on it in chief\\deadlines.json).",
+                        "items": [{"t": e["what"][:120], "s": f"Due {jd.when(e['due'], today)}"} for e in soon[:25]]}}
+    nxt = ahead[0] if ahead else None
+    return {"status": "idle", "message": (f"Next: {nxt['what']}, {jd.when(nxt['due'], today)}" if nxt else "No deadlines ahead")[:140],
+            "ask": None}
+
+
+def send_desk(desk: dict, now: float | None = None, state_path: Path = STATE, post=checkin, every: float = 0) -> bool:
+    """Check the Deadlines desk in. A terminal line only when its message changes (this runs every 30 minutes).
+    every: seconds to the next check-in, so Agent HQ flags the boards loop if it stops (0 for one-off runs)."""
+    now = now or time.time()
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    changed = state.get("desk", {}).get("message") != desk["message"]
+    ok = post(DESK, desk["status"], group="Career", system="Python", message=desk["message"], log=changed,
+              hold=desk["status"] == "needs_approval", ask=desk["ask"],
+              next_run=now + every if every else None, schedule="Every 30 minutes" if every else "")
+    if ok:
+        state["desk"] = {"message": desk["message"], "at": now}
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(state))
+        except OSError:
+            pass
+    return ok
+
+
+def deadlines_board(items: list[dict], rows: list[dict], today: date) -> dict:
+    entries = deadline_entries(items, rows)
+    overdue = [e for e in entries if e["due"] < today and not e["date"]]
+    ahead = [e for e in entries if e["due"] >= today]
+    due_ahead = [e for e in ahead if not e["date"]]
+    nxt = due_ahead[0] if due_ahead else None
+
+    def left(e) -> int:
+        return (e["due"] - today).days
+
+    def within(n: int) -> int:
+        return sum(left(e) <= n for e in due_ahead)
+
+    def tone(e) -> str:
+        if e["due"] < today:
+            return "bad"
+        if e["date"]:
+            return "plain"
+        return "bad" if left(e) <= 3 else "warn" if left(e) <= 7 else "plain"
+
+    def label(e) -> str:
+        if e["due"] < today:
+            return f"OVERDUE {day_label(e['due'])}"
+        return f"{day_label(e['due'])} (today)" if left(e) == 0 else f"{day_label(e['due'])} (in {left(e)}d)"
+
+    if nxt:
+        headline = f"Next: {nxt['what']}, {jd.when(nxt['due'], today)}"
+    else:
+        headline = "No deadlines ahead" if entries else "No dates yet: add them to chief\\deadlines.json"
+    if overdue:
+        headline = f"{len(overdue)} overdue \u00b7 " + headline
+    tiles = [
+        # a day count, not "Jan 11 (in 22d)", which the wall screen's tile cuts off: the headline has the date
+        {"label": "Next deadline", "value": ("today" if left(nxt) == 0 else "1 day" if left(nxt) == 1 else f"{left(nxt)} days") if nxt else "none",
+         "tone": tone(nxt) if nxt else "good"},
+        {"label": "Due in 7 days", "value": str(within(7)), "tone": "warn" if within(7) else "good"},
+        {"label": "Due in 30 days", "value": str(within(30)), "tone": "plain"},
+        {"label": "Overdue", "value": str(len(overdue)), "tone": "bad" if overdue else "good"},
+    ]
+    lines = [{"t": f"{label(e)}: {e['what']}", "tone": tone(e)} for e in (overdue + ahead)[:DEADLINE_LINES]]
+    return {"title": "Deadlines", "room": "Career", "desk": DESK, "headline": headline, "tiles": tiles, "lines": lines}
 
 
 # ---------- Trading: the Kalshi scanner's forecast check ----------
@@ -282,13 +403,20 @@ def plot_board(eps: list[dict]) -> dict:
 
 # ---------- building and sending ----------
 
+def _tracker_rows() -> list[dict]:
+    tracker = jd.tracker_path()
+    return jd.load(tracker) if tracker.is_file() else []
+
+
 def build_all(today: date | None = None) -> dict:
     """Every board this script makes, by key. A project whose files can't be read is left out."""
     today = today or date.today()
     boards = {}
     tracker = jd.tracker_path()
+    rows = jd.load(tracker) if tracker.is_file() else []
     if tracker.is_file():
-        boards["career"] = career_board(jd.load(tracker), today, hunter_last())
+        boards["career"] = career_board([dict(r) for r in rows], today, hunter_last())
+    boards["deadlines"] = deadlines_board(load_deadlines(), rows, today)
     scanner = folder("scanner", "~/my-scanner")
     if (scanner / "data").is_dir():
         boards["trading"] = trading_board(*load_trading(scanner, today), today)
@@ -328,11 +456,14 @@ def main(argv: list[str]) -> int:
         return 0
     if "--once" in argv:
         sent = send(build_all())
-        print(f"sent: {', '.join(sent) or 'nothing (no change)'}")
+        desk = deadline_desk(load_deadlines(), _tracker_rows(), date.today())
+        send_desk(desk)
+        print(f"sent: {', '.join(sent) or 'nothing (no change)'}; {DESK} desk: {desk['status']}: {desk['message']}")
         return 0
     while True:
         try:
             send(build_all())
+            send_desk(deadline_desk(load_deadlines(), _tracker_rows(), date.today()), every=EVERY_SEC)
         except Exception as exc:  # a bad file in one project must not stop the loop
             print(f"boards: {exc}", file=sys.stderr)
         time.sleep(EVERY_SEC)

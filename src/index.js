@@ -197,7 +197,8 @@ export default {
   // the cron in wrangler.jsonc (every 15 minutes): brings back snoozed desks, sweeps away sessions that
   // closed without saying so, sends the morning summary to your phone once a day, after quiet hours
   // sends one message about what came up during them, tells you when your PC has been offline a while,
-  // and when a scheduled bot misses a run while the PC is on (it probably stopped)
+  // and when a scheduled bot misses a run while the PC is on (it probably stopped), or keeps running but
+  // produces nothing (outputWatch)
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       if (env.DB) {
@@ -208,6 +209,7 @@ export default {
       await quietCatchup(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("quiet hours", err));
       await pcWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc watch", err));
       await missedWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("missed runs", err));
+      await outputWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("empty output", err));
       return summary;
     })());
   },
@@ -598,6 +600,9 @@ async function checkin(request, env, url, ctx) {
     // "alert_every_min": 120 sends this desk's phone alert at most once per 120 minutes (busy bots, like a scanner)
     alertEveryMs: Math.min(Math.max(Number(body.alert_every_min) || 0, 0), 1440) * 60_000 || undefined,
   };
+  // what this run produced: Check-up flags a bot that keeps running but produces nothing (noOutput)
+  const output = cleanOutput(body.output);
+  if (output) rec.output = output;
   // scheduled bots say when they run next; Check-up flags the bot if that run doesn't happen
   const next = Number(body.next_run);
   if (Number.isFinite(next) && next > now - 3600_000 && next < now + 40 * 86400_000) {
@@ -872,6 +877,7 @@ async function waitingRoute(request, env) {
   const rows = (await env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents").all()).results;
   const waiting = [];
   const missed = [];
+  const empty = [];
   for (const a of rows) {
     const d = parseDetail(a.detail);
     const todo = (d.list?.items || []).filter((it) => it.a && it.k); // e.g. Applications' "To submit", with Mark applied
@@ -882,9 +888,11 @@ async function waitingRoute(request, env) {
     }
     const next = d.kind === "subagent" ? 0 : missedRun(a, d, now, env);
     if (next) missed.push({ id: a.id, name: a.name, next });
+    const none = noOutput(a, d, now);
+    if (none) empty.push({ id: a.id, name: a.name, what: none.what, days: none.days, last: none.from });
   }
   waiting.sort((x, y) => y.updated - x.updated);
-  return json({ waiting, missed, now });
+  return json({ waiting, missed, empty, now });
 }
 
 // After Approve / Decline on a pick (or Mark applied): the item leaves the desk's list right away. A waiting
@@ -962,6 +970,11 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
   if (r.list) detail.list = r.list; // a list the card shows whatever the status; a check-in without one clears it
   else delete detail.list;
   for (const k of r.clear || []) delete detail[k];
+  if (r.output) { // when it last produced something, and since when it has reported at all
+    const o = old.output || {};
+    detail.output = { what: r.output.what, days: r.output.days, last: r.output.count,
+      at: r.output.count > 0 ? now : Number(o.at) || 0, since: Number(o.since) || now };
+  }
   const steps = Array.isArray(old.steps) ? old.steps : [];
   if (changed || !steps.length || steps[0].m !== r.message) steps.unshift({ t: now, s: r.status, m: r.message });
   detail.steps = steps.slice(0, KEEP_STEPS);
@@ -1693,6 +1706,56 @@ export async function missedWatch(env, now = Date.now()) {
   return `sent to ${sent}`;
 }
 
+// Empty output (Dec 20 2026): GoodPicks ran every day from Dec 18 to 20, checked in as healthy each time, and made
+// no pick, and nothing here said so. A bot can add "output" to its check-in, {"count": 3, "what": "picks", "days": 2}:
+// what this run produced and how many days of nothing are worth a flag (OUTPUT_DAYS by default, 1 to 30).
+export const OUTPUT_DAYS = 2;
+export function cleanOutput(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const count = Number(raw.count);
+  if (!Number.isFinite(count) || count < 0) return null;
+  return { count: Math.floor(count), what: clean(raw.what, 40) || "results",
+    days: Math.min(Math.max(Math.round(Number(raw.days) || OUTPUT_DAYS), 1), 30) };
+}
+
+// A bot that reports output and has produced nothing for its "days", counted from its last run with output (or
+// from when it first reported, if it never has): { days, what, from }, else null. Only while it still runs: a bot
+// that stopped checking in is a missed run (missedWatch), not empty output. The page uses the same rule.
+export function noOutput(a, detail, now) {
+  const o = detail?.output;
+  if (!o || detail.kind === "subagent") return null;
+  const from = Number(o.at) || Number(o.since) || 0;
+  const span = (Number(o.days) || OUTPUT_DAYS) * 86400_000;
+  if (!from || now - from < span || now - a.updated_at > span) return null;
+  return { days: Math.floor((now - from) / 86400_000), what: o.what || "results", from };
+}
+
+// One phone alert per stretch of empty output (a run with output ends the stretch; the next one alerts again), held
+// through quiet hours. The PC doesn't need to be on: the bot is checking in, so it is.
+export async function outputWatch(env, now = Date.now()) {
+  if (!env.DB) return "off";
+  await ensureSchema(env.DB);
+  const [agentRows, toldRows] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name, status, message, updated_at, detail FROM agents ORDER BY name"),
+    env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'nooutput:%'"),
+  ]);
+  const told = new Map(toldRows.results.map((r) => [r.k.slice(9), r.v]));
+  const empty = agentRows.results.map((a) => ({ a, n: noOutput(a, parseDetail(a.detail), now) }))
+    .filter((m) => m.n && told.get(m.a.id) !== String(m.n.from));
+  if (!empty.length) return "none";
+  if (isQuiet(await quietSettings(env), now, env.HQ_TZ || "America/New_York")) return "quiet";
+  const one = empty.length === 1 ? empty[0] : null;
+  const sent = await pushMessage(env, {
+    title: one ? `${one.a.name} has made no ${one.n.what} in ${one.n.days} days` : `${empty.length} bots are running but producing nothing`,
+    body: (one ? "" : `${empty.map((m) => `${m.a.name} (no ${m.n.what} in ${m.n.days} days)`).join(", ")}. `)
+      + "It keeps running and checking in, so something upstream is probably blocking it. Tap for Check-up.",
+    url: "/?tab=checkup",
+    tag: "output",
+  }, env.HQ_URL || "https://agent-hq.example");
+  await env.DB.batch(empty.map((m) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(`nooutput:${m.a.id}`, String(m.n.from))));
+  return `sent to ${sent}`;
+}
+
 // Sends one alert to every subscribed phone or browser. Returns how many push services accepted it.
 export async function sendPush(env, rec, origin) {
   return pushMessage(env, {
@@ -2255,6 +2318,9 @@ export async function buildSummary(env, now = Date.now()) {
 
   // same rule as the page: the next run came and went (30 min grace) with no check-in
   const missed = agents.filter((a) => missedRun(a, a.detail, now, env)).map((a) => `- **${a.name}** missed its ${when(Number(a.detail.nextRun))} run. It catches up the next time you log on.`);
+  // same rule as the page: still running, nothing produced for its "days"
+  const empty = agents.map((a) => ({ a, n: noOutput(a, a.detail, now) })).filter((m) => m.n)
+    .map((m) => `- **${m.a.name}** has made no ${m.n.what} in ${m.n.days} days (last ${when(m.n.from)}). It keeps running, so something upstream is probably blocking it.`);
 
   const ran = new Map(); // agent -> { finished, errors, approvals }
   for (const e of eventRows.results) {
@@ -2294,6 +2360,7 @@ export async function buildSummary(env, now = Date.now()) {
   const sections = [];
   if (needs.length) sections.push({ heading: "Needs you", lines: needs });
   if (missed.length) sections.push({ heading: "Missed runs", lines: missed });
+  if (empty.length) sections.push({ heading: "Running but producing nothing", lines: empty });
   if (overLimit.length) sections.push({ heading: "Spending limits", lines: overLimit });
   sections.push({ heading: `Since ${sinceText}`, lines: overnight.length ? overnight : ["- No bot finished a run."] });
   if (reports.length) {
@@ -2329,15 +2396,17 @@ export async function buildSummary(env, now = Date.now()) {
     ] });
   }
   const healthy = agents.length - needs.length;
-  const headline = needs.length || missed.length
-    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missed.length, "missed run") : ""].filter(Boolean).join(", ")
+  const headline = needs.length || missed.length || empty.length
+    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missed.length, "missed run") : "",
+      empty.length ? `${empty.length} producing nothing` : ""].filter(Boolean).join(", ")
     : `All quiet: ${plural(healthy, "bot")} healthy`;
-  const counts = { needs: needs.length, missed: missed.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length };
+  const counts = { needs: needs.length, missed: missed.length, empty: empty.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length };
   // names for the phone: who's waiting, who broke, who missed a run
   const names = {
     waiting: needy.filter((a) => a.state === "needs_approval").map((a) => a.name),
     errors: needy.filter((a) => a.state === "error").map((a) => a.name),
     missed: missed.map((l) => (l.match(/\*\*(.+?)\*\*/) || [])[1]).filter(Boolean),
+    empty: empty.map((l) => (l.match(/\*\*(.+?)\*\*/) || [])[1]).filter(Boolean),
   };
   const markdown = [`# Morning summary, ${day}`, "", `${headline}.`, ""]
     .concat(...sections.map((x) => [`## ${x.heading}`, ...x.lines, ""])).join("\n");
