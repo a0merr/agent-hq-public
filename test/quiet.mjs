@@ -74,7 +74,7 @@ const after = Date.now() + 3 * 3600_000;
 assert.equal(await quietCatchup(env, after), "sent to 0");
 const msg = pushes().at(-1);
 assert.equal(msg.title, "While alerts were quiet: 2 things need you");
-assert.equal(msg.body, "Waiting on you: Applications. Stopped with an error: Grader. Tap to see them in Check-up.");
+assert.equal(msg.body, "Waiting on you: Applications. Stopped with an error: Grader. Tap to see them in the Inbox.");
 assert.equal(msg.url, "/?tab=checkup");
 assert.deepEqual(held(), [], "sent once");
 assert.equal(await quietCatchup(env, after + 900_000), "nothing held");

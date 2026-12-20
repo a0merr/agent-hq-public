@@ -77,18 +77,18 @@ def checkin(name: str, status: str, *, group: str = "General", system: str = "Py
     """Send one status update. Returns True if Agent HQ accepted it.
     It also shows as a line in the bot's terminal, unless log=False (use that for heartbeats).
     Scheduled bots can add next_run (Unix seconds) and schedule ("Weekdays at 8:12 AM"); the office
-    shows them on the bot's card and flags the bot in Check-up if that run doesn't happen.
+    shows them on the bot's card and flags the bot in the Inbox if that run doesn't happen.
     hold=True with "needs_approval" keeps the desk waiting until you click Mark seen on its card (or
     the bot reports something else), instead of going idle after 12 hours. Sending the same message
     again after you marked it seen stays quiet, so hourly checks can repeat it safely.
-    ask (with "needs_approval") says what it's waiting on; the desk's card and Check-up show it:
+    ask (with "needs_approval") says what it's waiting on; the desk's card and the Inbox show it:
         {"do": "Approve or reject them in the review queue.",
          "items": [{"t": "NBA Cavaliers +1.5", "s": "7:30 PM, grade B", "u": "https://..."}],   # up to 25
          "link": {"t": "Open the review queue", "u": "http://localhost:3000/review"}, "more": 3}
     alert_every_min: send this desk's phone alert at most once per that many minutes (for busy bots).
     listing: a list the card shows whatever the status, {"title": "To submit", "items": [...]} (same items
     as ask). A check-in without one clears it. An item with "a": "applied" and "k" gets a Mark applied button.
-    output: what this run produced, {"count": 3, "what": "picks", "days": 2}. Agent HQ flags the bot (Check-up,
+    output: what this run produced, {"count": 3, "what": "picks", "days": 2}. Agent HQ flags the bot (the Inbox,
     a phone alert, the morning summary, Chief) if it keeps running but produces nothing for "days" days."""
     if "PYTEST_CURRENT_TEST" in os.environ:  # stay quiet during test runs
         return False

@@ -40,7 +40,7 @@ function liveUrl(a) {
 const nameOf = (a) => (isSub(a) ? String(a.detail.type || a.name).split(":").pop().replace(/ \(subagent\)$/, "") : a.name);
 
 const THEMES = {
-  night: { bg: 0x05070d, floor: 0x0a1428, grid: 0x183056, wall: 0x0b1832, hemi: 0.55, sun: 0.7, bloom: 0.75, mix: 0.8, neon: 0x38bdf8, neonI: 2.6 },
+  night: { bg: 0x05070d, floor: 0x0d1a33, grid: 0x1c3862, wall: 0x0e1d3b, hemi: 0.78, sun: 0.9, bloom: 0.7, mix: 0.68, neon: 0x38bdf8, neonI: 2.6 },
   day: { bg: 0xdfe6ef, floor: 0xc6d0dc, grid: 0xaebbcc, wall: 0x9db0c8, hemi: 1.25, sun: 1.7, bloom: 0.1, mix: -0.45, neon: 0x0ea5e9, neonI: 1.2 },
   office: { bg: 0x11161d, floor: 0x2a313b, grid: 0x394350, wall: 0x353e4b, hemi: 1.05, sun: 1.15, bloom: 0.3, mix: 0.35, neon: 0xf1f5f9, neonI: 1.6 },
 };
@@ -441,7 +441,7 @@ function buildBreakRoom(parent, d) {
   block(parent, M.dark, 3.2, 0.2, 2.6, 0.08, 1.05, 0.85);
   tvScreen = canvasScreen(parent, 4.5, 1.475, 0.3, 2.4, 0.71, 512, 152); // live counts, see drawTv
   tvScreen.key = "";
-  clickScreens.push({ mesh: tvScreen.plane, tab: "tab-checkup" }); // click the TV: Check-up
+  clickScreens.push({ mesh: tvScreen.plane, tab: "tab-checkup" }); // click the TV: the Inbox
   drawTv();
   // bookshelf against the back wall, left of the TV
   const sx = 0.8, sz = 0.45, sw = 2.0;
@@ -1783,9 +1783,13 @@ labels.domElement.addEventListener("pointermove", (e) => {
   labels.domElement.style.cursor = hoverId || pickScreen() ? "pointer" : "grab";
 });
 labels.domElement.addEventListener("pointerleave", () => { hoverId = null; });
+// On the whole-office view only the robots that need you keep a name tag (point at any other to see its name);
+// zoomed in, every robot that isn't resting has one.
+const ATTENTION = new Set(["needs_approval", "error"]);
 function updateTagVisibility() {
+  const zoomed = !home || camera.position.distanceTo(controls.target) < home.dist * 0.5;
   for (const b of bots.values()) {
-    const show = !RESTING.has(b.state) || b.id === app.selected || b.id === hoverId;
+    const show = ATTENTION.has(b.state) || b.id === app.selected || b.id === hoverId || (zoomed && !RESTING.has(b.state));
     if (b.tag.visible !== show) b.tag.visible = show;
   }
 }
@@ -2017,6 +2021,7 @@ function focusOn(id) {
     : bot.g.getWorldPosition(new THREE.Vector3());
   toT.y = 0.7;
   if (bot.beam) toT.y = 0.5;
+  if (isPhone && app.selected === id) toT.z += 2.6; // aim in front of it, so it sits above the card's bottom sheet
   const toP = toT.clone().add(FOCUS_DIR.clone().multiplyScalar(bot.beam ? 7.5 : 9));
   if (reduceMotion) {
     controls.target.copy(toT);
@@ -2039,14 +2044,16 @@ function select(id, flyTo = false, keep = false) {
   renderList();
   renderCard();
   if (app.selected) loadPcTasks();
-  if (isPhone && app.selected && app.view === "list") $("card").scrollIntoView({ block: "start", behavior: reduceMotion ? "auto" : "smooth" });
 }
 
-// the card at the top of the side panel for the selected robot
+// the selected robot's card: it slides over the side panel (a sheet on phones). What it's doing and its main buttons
+// up top; the rest folds under Details, which stays open across refreshes once you open it.
 let removeArmed = null;
+const cardOpen = { more: false, steps: false };
 function renderCard() {
   const card = $("card");
   const a = app.agents.find((x) => x.id === app.selected);
+  document.body.classList.toggle("card-open", Boolean(a));
   if (!a) { card.hidden = true; return; }
   card.hidden = false;
   const st = STATES[stateOf(a)];
@@ -2080,29 +2087,20 @@ function renderCard() {
   const live_ = liveUrl(a);
   const askRc = !live_ && !isSub(a) && a.system === "Claude Code" && d.folder;
   const waiting = !isSub(a) && stateOf(a) === "needs_approval";
+  const keep = (k) => (e) => { cardOpen[k] = e.target.open; };
   card.replaceChildren(...[
-    h("header", {},
-      h("h2", {}, h("span", { class: "dot", color: st.hex }), a.name),
-      h("button", { type: "button", class: "x", "aria-label": "Close", onclick: () => select(null) }, "\u00d7")
-    ),
-    h("p", { class: "meta" },
-      badge(a.system),
-      h("span", {}, a.group),
-      h("b", { color: st.hex }, st.label),
-      live(a.updatedAt, { before: "last report ", after: " ago" }),
-      live(since, { fmt: "span", before: "in this state " })
+    h("header", { class: "card-top", color: st.hex },
+      h("div", { class: "card-head" },
+        h("h2", {}, h("span", { class: "dot", color: st.hex }), a.name),
+        h("p", { class: "meta" },
+          h("b", { color: st.hex }, st.label),
+          live(since, { fmt: "span", before: "for " }),
+          badge(a.system),
+          h("span", {}, a.group))),
+      h("button", { type: "button", class: "x", "aria-label": "Close (Esc)", title: "Close (Esc)", onclick: () => select(null) }, "\u00d7")
     ),
     h("p", { class: "doing" }, a.message || "No message yet."),
     waiting ? askView(a) : listView(a),
-    facts.length ? h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])) : null,
-    steps.length > 1 ? h("details", {},
-      h("summary", {}, `Recent steps (${steps.length})`),
-      h("ol", { class: "steps" }, steps.map((x) => h("li", {},
-        h("span", { class: "dot", color: (STATES[x.s] ?? STATES.idle).hex }),
-        h("span", {}, x.m || STATES[x.s]?.label || ""),
-        h("time", {}, time(x.t)))))
-    ) : null,
-    askRc ? h("p", { class: "hint" }, "To type to this session from here, run /rc in it (or turn on Remote Control for all sessions).") : null,
     waiting && d.hold ? h("p", { class: "hint" }, "This waits here until you mark it seen. The bot repeating the same request won't bring it back; something new will.") : null,
     !waiting && !isSub(a) && d.snooze ? snoozedView(a) : null,
     seenState.note && seenState.id === a.id ? h("p", { class: "hint warn", role: "status" }, seenState.note) : null,
@@ -2119,19 +2117,32 @@ function renderCard() {
       d.lastReport?.id ? h("button", { type: "button", class: "btn", title: d.lastReport.title, onclick: () => openReport(a.id, d.lastReport.id) }, "Read report") : null,
       ...taskButtons(a),
       app.view === "3d" ? h("button", { type: "button", class: "btn", onclick: () => focusOn(a.id) }, "Find in office") : null,
-      app.view === "list" ? h("button", { type: "button", class: "btn", onclick: () => seeInOffice(a.id) }, "See in office") : null,
-      h("button", {
+      app.view === "list" ? h("button", { type: "button", class: "btn", onclick: () => seeInOffice(a.id) }, "See in office") : null
+    ),
+    h("details", { class: "more", open: cardOpen.more ? "" : null, ontoggle: keep("more") },
+      h("summary", {}, "Details"),
+      h("p", { class: "meta" }, live(a.updatedAt, { before: "Last report ", after: " ago" })),
+      facts.length ? h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])) : null,
+      steps.length > 1 ? h("details", { open: cardOpen.steps ? "" : null, ontoggle: keep("steps") },
+        h("summary", {}, `Recent steps (${steps.length})`),
+        h("ol", { class: "steps" }, steps.map((x) => h("li", {},
+          h("span", { class: "dot", color: (STATES[x.s] ?? STATES.idle).hex }),
+          h("span", {}, x.m || STATES[x.s]?.label || ""),
+          h("time", {}, time(x.t)))))
+      ) : null,
+      askRc ? h("p", { class: "hint" }, "To type to this session from here, run /rc in it (or turn on Remote Control for all sessions).") : null,
+      h("div", { class: "actions" }, h("button", {
         type: "button",
         class: armed ? "btn danger" : "btn",
         onclick: () => (armed ? removeAgent(a) : ((removeArmed = a.id), renderCard())),
-      }, armed ? "Click again to remove" : "Remove from office")
+      }, armed ? "Click again to remove" : "Remove from office"))
     ),
   ].filter(Boolean));
 }
 
 // ======================================================================
 // What a waiting bot needs from you, from the "ask" it sends with its check-in: what to do, the things
-// waiting (picks, applications, emails, an episode) and a link. Shown on its card and in Check-up.
+// waiting (picks, applications, emails, an episode) and a link. Shown on its card and in the Inbox.
 
 const linkOk = (u) => /^https?:\/\//i.test(String(u || ""));
 const extLink = (u, text, cls) => h("a", { class: cls, href: u, target: "_blank", rel: "noopener noreferrer" }, text);
@@ -2265,7 +2276,7 @@ async function openFile(path, how) {
   renderCheckup();
 }
 
-// Check-up keeps an open "What's waiting" open across refreshes
+// the Inbox keeps an open "What's waiting" open across refreshes
 const checkupOpen = new Set();
 let checkupKey = "";
 
@@ -2430,7 +2441,7 @@ async function snoozeDesk(a, choice) {
 
 // ======================================================================
 // Daily spending limit, set on the card. In dollars at API prices; passing it sends one phone
-// alert that day and shows in Check-up and Usage. It never stops the bot.
+// alert that day and shows in the Inbox and Usage. It never stops the bot.
 
 const usd = (v) => `$${Number(v).toFixed(2)}`;
 const limitEdit = { id: "", value: "", note: "", busy: false, focus: false };
@@ -3017,7 +3028,7 @@ checkPush().then(() => renderCheckup());
 
 // ======================================================================
 // Morning summary (GET /api/summary): what needs you, missed runs, what ran, new reports.
-// Opens from the Check-up tab and from the 8:30 AM phone alert (?summary=1).
+// Opens from the Inbox tab and from the 8:30 AM phone alert (?summary=1).
 
 async function openSummary() {
   const dlg = $("report");
@@ -3053,7 +3064,7 @@ async function openSummary() {
     try {
       const res = await fetch("/api/summary/send", { method: "POST", credentials: "same-origin" });
       const data = await res.json().catch(() => ({}));
-      note.textContent = data.ok ? (data.sent ? "Sent to your phone." : "No phone has alerts turned on. Turn them on in Check-up.") : data.error || "That didn't work.";
+      note.textContent = data.ok ? (data.sent ? "Sent to your phone." : "No phone has alerts turned on. Turn them on in the Inbox.") : data.error || "That didn't work.";
     } catch {
       note.textContent = "Can't reach the HQ. Check your connection.";
     } finally {
@@ -3148,6 +3159,7 @@ function openTerminal(id) {
     termBody.replaceChildren();
   }
   $("term").hidden = false;
+  foldTerminal(false);
   document.body.classList.add("term-open");
   renderTermHead();
   renderTermFoot();
@@ -3320,6 +3332,13 @@ $("term-latest").addEventListener("click", () => {
   renderFollow();
 });
 $("term-close").addEventListener("click", closeTerminal);
+// Fold: the terminal shrinks to its title bar so the office shows; click again to open it
+function foldTerminal(folded) {
+  $("term").classList.toggle("folded", folded);
+  $("term-fold").setAttribute("aria-pressed", String(folded));
+  $("term-fold").textContent = folded ? "Open" : "Fold";
+}
+$("term-fold").addEventListener("click", () => foldTerminal(!$("term").classList.contains("folded")));
 $("term-ps").addEventListener("click", () => openShell(termAgent()?.detail?.folder || ""));
 $("term-size").addEventListener("click", () => {
   term.big = !term.big;
@@ -3532,15 +3551,21 @@ function counts() {
 
 function renderChips() {
   const c = counts();
-  $("chips").replaceChildren(...ORDER.map((s) => h("li", {}, h("button", {
-    type: "button", "aria-pressed": String(app.statusFilter === s),
-    title: app.statusFilter === s ? "Show everyone again" : `Show only the ones that are ${STATES[s].label.toLowerCase()}`,
+  const n = needsCount(checkupItems());
+  const needs = $("needs-btn");
+  needs.classList.toggle("clear", !n);
+  needs.title = n ? "Open the Inbox: what's waiting on you, errors, missed runs and bots making nothing" : "Nothing needs you right now. Open the Inbox";
+  needs.replaceChildren(h("span", { class: "dot", color: n ? STATES.needs_approval.hex : STATES.working.hex }),
+    n ? h("span", {}, h("b", {}, String(n)), ` need${n === 1 ? "s" : ""} you`) : "All clear");
+  for (const el of [$("inbox-n"), ...document.querySelectorAll(".phone-nav .tab-n")]) {
+    el.hidden = !n;
+    el.textContent = String(n);
+  }
+  $("chips").replaceChildren(...ORDER.filter((s) => c[s] || app.statusFilter === s).map((s) => h("li", {}, h("button", {
+    type: "button", "aria-pressed": String(app.statusFilter === s), "aria-label": `${STATES[s].label}: ${c[s]}`,
+    title: app.statusFilter === s ? "Show everyone again" : `${STATES[s].label}: ${c[s]}. Click to show only those`,
     onclick: () => filterStatus(s),
-  }, h("span", { class: "dot", color: STATES[s].hex }), STATES[s].label, h("b", {}, String(c[s]))))));
-  $("legend").replaceChildren(
-    ...ORDER.map((s) => h("li", {}, h("span", { class: "dot", color: STATES[s].hex }), STATES[s].label)),
-    h("li", {}, h("span", { class: "line", color: HANDOFF_HEX }), "Handoff")
-  );
+  }, h("span", { class: "dot", color: STATES[s].hex }), h("b", {}, String(c[s])), h("span", { class: "chip-l" }, STATES[s].label)))));
 }
 
 const found = (a) => !app.find || [a.name, nameOf(a), a.group, a.system].some((x) => String(x || "").toLowerCase().includes(app.find));
@@ -3586,6 +3611,12 @@ function nestSubs(members) {
   return out;
 }
 
+// "Claude Code: agent-hq" with a Claude Code badge next to it reads as just "agent-hq"
+function rowName(a) {
+  const n = nameOf(a);
+  const pre = `${String(a.system || "").toLowerCase()}: `;
+  return !isSub(a) && n.toLowerCase().startsWith(pre) && n.length > pre.length ? n.slice(pre.length) : n;
+}
 function renderTeam() {
   const panel = $("team");
   const list = visibleAgents();
@@ -3611,7 +3642,7 @@ function renderTeam() {
               onclick: () => select(a.id, true),
             },
               h("span", { class: "dot", color: st.hex }),
-              h("span", { class: "top" }, h("span", { class: "name" }, nameOf(a)), badge(a.system), a.detail?.app ? h("span", { class: "badge app-badge" }, a.detail.app) : null),
+              h("span", { class: "top" }, h("span", { class: "name", title: a.name }, rowName(a)), badge(a.system)),
               live(a.updatedAt, { tag: "time", attrs: { datetime: new Date(a.updatedAt).toISOString(), title: new Date(a.updatedAt).toLocaleString() } }),
               h("span", { class: "msg" }, h("span", { class: "state", color: st.hex }, st.label), a.message || "")
             ));
@@ -4013,17 +4044,13 @@ function renderPc() {
   b.hidden = !off;
   if (!off) return;
   b.textContent = helperOnly() ? `PowerShell helper offline ${ago(pcState.seen)}` : `PC offline ${ago(pcState.seen)}`;
-  b.title = `${pcText()} Click for Check-up.`;
+  b.title = `${pcText()} Click for the Inbox.`;
 }
 $("pc-off").addEventListener("click", () => $("tab-checkup").click());
 setInterval(() => { if (pcOffline()) renderPc(); }, 60_000); // keeps "offline 2h" current
 
-function renderCheckup() {
-  const panel = $("checkup-list");
-  renderChiefSlot();
-  renderPushBox();
-  renderReview();
-  const now = Date.now();
+// Everything the Inbox lists: [agent, state, title, detail, show what it's waiting on]
+function checkupItems(now = Date.now()) {
   const items = [];
   if (pcOffline()) items.push([{ id: "pc" }, "error", helperOnly() ? "The PowerShell helper isn't connected" : "Your PC is offline", pcText()]);
   for (const a of app.agents) {
@@ -4042,6 +4069,18 @@ function renderCheckup() {
     else if (st === "no_update") items.push([a, st, `${a.name} went quiet ${ago(a.updatedAt, now)} ago while working`, "It may have crashed or lost its connection."]);
     else if (age > 3 * 24 * 3600 * 1000) items.push([a, "idle", `${a.name} hasn't checked in for ${ago(a.updatedAt, now)}`, "Retired? Click it, then use Remove from office on its card."]);
   }
+  return items;
+}
+// how many of them need you (a bot that's been quiet for days is tidying up, not urgent)
+const needsCount = (items) => items.filter(([, st]) => st !== "idle").length;
+
+function renderCheckup() {
+  const panel = $("checkup-list");
+  renderChiefSlot();
+  renderPushBox();
+  renderReview();
+  const now = Date.now();
+  const items = checkupItems(now);
   // redraw only when something changed, so an open list doesn't jump on every refresh
   const key = JSON.stringify([items.map(([a, st, title, sub, ask]) => [a.id, st, title, sub, ask ? a.detail?.ask ?? null : null]),
     app.agents.length, [...checkupOpen], seenState, snoozeState, fileState, pcTasks.off, pcOffline() && pcState.seen,
@@ -4049,7 +4088,7 @@ function renderCheckup() {
   if (key === checkupKey && panel.childElementCount) return;
   checkupKey = key;
   if (!items.length) {
-    panel.replaceChildren(h("p", { class: "ok" }, h("span", { class: "dot", color: STATES.working.hex }), app.agents.length ? "All agents look healthy." : "No agents to check yet."));
+    panel.replaceChildren(h("p", { class: "ok" }, h("span", { class: "dot", color: STATES.working.hex }), app.agents.length ? "Nothing needs you. Every agent looks healthy." : "No agents to check yet."));
     return;
   }
   panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub, ask]) =>
@@ -4259,8 +4298,6 @@ function setView(view) {
   app.view = view;
   store.set(isPhone ? "hq-view-phone" : "hq-view", view);
   document.body.dataset.view = view;
-  // on phones the button names where it takes you; on wider screens it's a List view toggle
-  $("list-btn").textContent = isPhone && view === "list" ? "Office view" : "List view";
   $("list-btn").setAttribute("aria-pressed", String(!isPhone && view === "list"));
   $("done-btn").setAttribute("aria-pressed", String(view === "done"));
   $("scene").hidden = view !== "3d";
@@ -4270,6 +4307,7 @@ function setView(view) {
   if (view === "done") { renderDone(); loadDone(); }
   renderList();
   renderCard(); // its buttons depend on the view
+  renderPhoneNav();
 }
 
 function render() {
@@ -4525,7 +4563,7 @@ function startDemo() {
     deadlines.detail.ask = { do: "Finish it, then tell Chief it's done.",
       items: [{ t: "Conference abstract", s: `Due tomorrow (${new Date(now + 86400_000).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` }] };
   }
-  // a bot that keeps running and checking in but has made nothing for 3 days (the Check-up flags it)
+  // a bot that keeps running and checking in but has made nothing for 3 days (the Inbox flags it)
   const odds = app.agents.find((a) => a.name === "Odds engine");
   if (odds) odds.detail.output = { what: "picks", days: 2, last: 0, at: now - 3.2 * 86400_000, since: now - 30 * 86400_000 };
   // a bot waiting on you with files on your PC (Open and Show in folder)
@@ -4557,7 +4595,7 @@ function startDemo() {
   renderChiefSlot();
   render();
   drawBoardScreens();
-  if (PREVIEW || demoSite) {
+  if ((PREVIEW || demoSite) && !isPhone) {
     // show the robot card right away in the hosted preview
     setTimeout(() => {
       const a = app.agents[0];
@@ -4748,7 +4786,7 @@ function renderChief() {
   chiefView.key = key;
   const asks = d?.asks || [];
   const brief = d?.brief;
-  $("chief-list").replaceChildren(
+  $("chief-list").replaceChildren(...[
     chiefView.error ? h("p", { class: "push-box" }, chiefView.error) : null,
     asks.length ? h("ul", { class: "chief-asks" }, asks.map((a) => {
       const [label, st] = ASK_STATE[a.status] || ASK_STATE.waiting;
@@ -4760,7 +4798,7 @@ function renderChief() {
     h("section", { class: "push-box chief-brief" },
       h("h3", {}, "Latest brief", brief ? h("span", { class: "on-tag" }, `${ago(brief.ts)} ago`) : null),
       brief ? h("div", { class: "md" }, renderMarkdown(brief.body)) : h("p", {}, "Chief hasn't written a brief yet (8:40 AM and 9:10 PM).")),
-  );
+  ].filter(Boolean));
 }
 
 async function askChief() {
@@ -4801,7 +4839,7 @@ async function askChief() {
   }
 }
 
-// the top of Check-up: what Chief's latest brief says needs you
+// in the Inbox: what Chief's latest brief says needs you
 function renderChiefSlot() {
   const slot = $("chief-slot");
   if (!slot) return;
@@ -4839,21 +4877,74 @@ function enterDemoSite(m) {
 
 // ---------- tabs, theme, view, keys ----------
 
-document.querySelectorAll('[role="tab"]').forEach((tab) =>
-  tab.addEventListener("click", () => {
-    document.querySelectorAll('[role="tab"]').forEach((t) => {
-      const on = t === tab;
-      t.setAttribute("aria-selected", String(on));
-      $(t.getAttribute("aria-controls")).hidden = !on;
-    });
-    $("filters").hidden = tab.id !== "tab-team";
-    $("find-row").hidden = tab.id !== "tab-team";
-    if (tab.id === "tab-usage") renderUsage();
-    if (tab.id === "tab-money") renderMoney();
-    if (tab.id === "tab-checkup") renderReview();
-    if (tab.id === "tab-chief") { renderChief(); loadChief(true); }
-  })
-);
+// Inbox, Team, Chief and Stats; Stats switches between Usage, Activity and Money. The old tab ids still work
+// (?tab=money, a click on the Money board), and the panel remembers the last tab.
+const TOP_TABS = ["tab-checkup", "tab-team", "tab-chief", "tab-stats"];
+const STAT_TABS = ["tab-usage", "tab-activity", "tab-money"];
+let topTab = "tab-checkup";
+let statTab = STAT_TABS.includes(store.get("hq-stat-tab", "")) ? store.get("hq-stat-tab", "") : "tab-usage";
+function showTab(id, toPanel = false, load = true) {
+  if (STAT_TABS.includes(id)) {
+    statTab = id;
+    store.set("hq-stat-tab", id);
+    id = "tab-stats";
+  }
+  if (!TOP_TABS.includes(id)) return;
+  topTab = id;
+  store.set("hq-tab", id);
+  for (const t of TOP_TABS) {
+    const on = t === id;
+    $(t).setAttribute("aria-selected", String(on));
+    $($(t).getAttribute("aria-controls")).hidden = !on;
+  }
+  for (const t of STAT_TABS) {
+    const on = t === statTab;
+    $(t).setAttribute("aria-selected", String(on));
+    $($(t).getAttribute("aria-controls")).hidden = !on;
+  }
+  $("filters").hidden = id !== "tab-team";
+  $("find-row").hidden = id !== "tab-team";
+  if (id === "tab-stats" && statTab === "tab-usage") renderUsage();
+  if (id === "tab-stats" && statTab === "tab-money") renderMoney();
+  if (id === "tab-stats" && statTab === "tab-activity") renderActivity();
+  if (id === "tab-checkup") renderReview();
+  if (id === "tab-chief") { renderChief(); if (load) loadChief(true); }
+  if (isPhone && toPanel && app.view !== "list") setView("list"); // on a phone the panel is its own page
+  renderPhoneNav();
+}
+for (const t of [...TOP_TABS, ...STAT_TABS]) $(t).addEventListener("click", () => showTab(t, true));
+$("needs-btn").addEventListener("click", () => {
+  showTab("tab-checkup", true);
+  if (app.selected) select(null);
+  if (isPhone) window.scrollTo(0, 0);
+});
+
+// phones: Inbox, Team, Office, Chief and Stats along the bottom
+function renderPhoneNav() {
+  const cur = app.view === "3d" ? "office" : app.view === "list" ? topTab : "";
+  for (const b of document.querySelectorAll(".phone-nav [data-go]")) b.setAttribute("aria-current", b.dataset.go === cur ? "page" : "false");
+}
+document.querySelectorAll(".phone-nav [data-go]").forEach((b) => b.addEventListener("click", () => {
+  if (app.selected) select(null);
+  if (b.dataset.go === "office") setView("3d");
+  else {
+    showTab(b.dataset.go);
+    if (app.view !== "list") setView("list");
+  }
+  window.scrollTo(0, 0);
+  renderPhoneNav();
+}));
+
+// the menu closes after you pick something, or when you click anywhere else
+const menu = $("menu");
+menu.addEventListener("click", (e) => { if (e.target.closest("button, a") && !e.target.closest("[data-theme-btn]")) menu.open = false; });
+document.addEventListener("click", (e) => { if (menu.open && !menu.contains(e.target)) menu.open = false; });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !menu.open) return;
+  e.stopPropagation(); // Esc closes the menu, nothing else
+  menu.open = false;
+  menu.querySelector("summary").focus();
+}, true);
 
 document.querySelectorAll("[data-theme-btn]").forEach((b) =>
   b.addEventListener("click", () => {
@@ -4925,6 +5016,8 @@ if (document.fonts?.ready) document.fonts.ready.then(drawSign);
 // ---------- start ----------
 
 applyTheme();
+showTab(store.get("hq-tab", "tab-checkup"), false, false); // Chief's answers load with the first refresh
+if (topTab !== store.get("hq-tab", topTab)) showTab("tab-checkup", false, false);
 setView(app.view === "list" || app.view === "done" ? app.view : "3d");
 render();
 siteMode().then((m) => {

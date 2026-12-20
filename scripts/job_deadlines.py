@@ -150,7 +150,7 @@ def plan(rows: list[dict], today: date, due_days: int = DEFAULT_DUE_DAYS) -> dic
 
     ask = None
     if status == "needs_approval":
-        # the soonest first; the posting link opens from the card and Check-up
+        # the soonest first; the posting link opens from the card and the Inbox
         group = lambda r: 1 if r["_due"] is None else (2 if r["_due"] < today else 0)  # noqa: E731  coming up, none, passed
         order = sorted(todo, key=lambda r: (group(r), r["_due"] or today, -int(r.get("fit_rating") or 0)))
         items = []

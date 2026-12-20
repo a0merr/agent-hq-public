@@ -73,7 +73,24 @@ npx wrangler secret put HQ_TOKEN        # agents use this to check in
 npx wrangler secret put VIEW_PASSWORD   # you use this to open the page
 ```
 
-Open your URL, enter the viewer password, and press **Simulate work** to see a full office before any agent has checked in.
+Open your URL, enter the viewer password, and choose **Menu > Simulate work** to see a full office before any agent has checked in.
+
+## The screen
+
+- **Top bar:** **Needs you** counts everything waiting on you (bots waiting, errors, missed runs, bots making nothing)
+  and opens the Inbox. Next to it, a count for each status (zeros hidden; click one to show only those bots).
+  **Menu** has the lighting (Night, Day, Office), List view, What got done, Simulate work, Approvals and Log out.
+- **The office:** on the whole-office view only the bots that need you have name tags; point at any robot to see
+  its name, or zoom in to see every busy one. Click a robot for its card.
+- **Side panel, four tabs:** **Inbox** (what needs you first, then Chief's latest brief, the morning summary, the
+  weekly bot review and the phone alert settings), **Team** (every bot by room), **Chief**, and **Stats** (Usage,
+  Activity and Money behind one switch). It opens on the tab you last used.
+- **A bot's card** slides over the panel: what it's doing, what it's waiting on, and its main buttons; the rest is
+  under **Details**. Esc or the &times; closes it.
+- **A bot's terminal** opens along the bottom of the office. **Fold** shrinks it to its title bar; **Taller** gives it
+  the whole height.
+- **On a phone:** Inbox, Team, Office, Chief and Stats sit along the bottom. A card fills the screen, or sits as a
+  sheet under its robot when you're in the office.
 
 ## Public demo
 
@@ -286,7 +303,7 @@ Claude plan. To make another bot, copy the JSON file, change it, and schedule it
 Missed runs: the task wakes the PC from sleep for its run (if Windows allows wake timers: Control
 Panel > Power Options > Change plan settings > Change advanced power settings > Sleep > Allow wake
 timers > Enable). If the PC was off, the bot runs 3 minutes after you next log on, once per missed
-time. The bot's card shows its schedule and next run, and Check-up flags a run that didn't happen.
+time. The bot's card shows its schedule and next run, and the Inbox flags a run that didn't happen.
 Run `schedule-bot.ps1` again after updating Agent HQ to get these.
 
 ### Reports in the HQ
@@ -332,7 +349,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\schedule-bot.ps1 -Bot chief-a
 
 **Briefs on their own:** the **Chief** desk in the **Office** room writes a brief at 8:40 AM and 9:10 PM: what needs
 you, what it ran or restarted, each room's state, handoffs and work ready to ship. It turns yellow when something
-needs you. The latest brief is in the Chief tab, its "Needs you" lines head Check-up, and the Break Room TV shows it
+needs you. The latest brief is in the Chief tab, its "Needs you" lines head the Inbox, and the Break Room TV shows it
 every other 15 seconds.
 
 ```powershell
@@ -451,7 +468,7 @@ Same rules as Discord alerts: only when a bot *changes* to one of those, at most
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\new-push-keys.ps1
    ```
-2. On your phone, open the HQ, go to **Check-up**, and press **Turn on phone alerts**. Allow notifications.
+2. On your phone, open the HQ, go to **Inbox**, and press **Turn on phone alerts**. Allow notifications.
    On iPhone, first add the HQ to your Home Screen (Share, then **Add to Home Screen**) and open it from there.
 3. Press **Send a test**.
 
@@ -460,7 +477,7 @@ Tapping an alert opens the HQ at that bot. When a bot is waiting on you (or miss
 
 ### Approve from your phone
 
-**Approvals** (`/approve.html`, also the **Approvals** button in the top bar) is a one-column page
+**Approvals** (`/approve.html`, also **Menu > Approvals**) is a one-column page
 for your phone listing what's waiting on you, with a button for each:
 
 - **GoodPicks picks**: **Approve** or **Decline** (tap Decline twice). Your PC has GoodPicks record
@@ -486,12 +503,12 @@ Cloudflare Access email code for a month too, set the Access application's **Ses
 
 **Morning summary**: at 8:30 AM your time, phones with alerts on also get one summary: what needs
 you, missed runs, what each bot did since yesterday afternoon, and new reports. Tap it, or go to
-**Check-up** and press **Read today's summary**, to read it with buttons for each new report. Change
+**Inbox** and press **Read today's summary**, to read it with buttons for each new report. Change
 the hour (`SUMMARY_HOUR`, or `"off"`) and time zone (`HQ_TZ`) in `wrangler.jsonc`. A Cloudflare
 cron runs every 15 minutes (it also ends snoozes) and sends the summary once a day, at half past that hour. Each alert is encrypted for your phone, so the push
 service (Google, Apple or Mozilla) only passes it along. To stop, press **Turn off** on that phone.
 
-**Quiet hours** (in the Phone alerts box in Check-up, on by default from 11 PM to 7 AM in `HQ_TZ`):
+**Quiet hours** (in the Phone alerts box in the Inbox, on by default from 11 PM to 7 AM in `HQ_TZ`):
 alerts that come up in those hours wait instead of buzzing your phone. When quiet hours end, the
 cron sends one message, "While alerts were quiet: 2 things need you", naming only what still needs
 you (anything handled overnight is left out, and nothing comes if it's all handled). If the morning
@@ -500,7 +517,7 @@ summary goes out first, it already lists them, so there's no extra message. The 
 
 **PC offline**: the PowerShell helper says "ping" to the HQ every minute. If the HQ hasn't heard from
 your PC for 3 minutes (asleep, off, no internet, or the helper stopped), a red **PC offline** pill shows
-in the top bar and at the top of Check-up, since the bots on it aren't running. After 3 hours offline
+in the top bar and at the top of the Inbox, since the bots on it aren't running. After 3 hours offline
 your phone gets one alert ("Your PC has been offline for 3 hours"), once each time it goes offline and
 never in quiet hours (it comes after them). Change the wait with `PC_OFFLINE_HOURS` in `wrangler.jsonc`
 (`"off"` for no alert, for example if you turn the PC off every night). This needs PowerShell in the HQ
@@ -518,13 +535,13 @@ summary show the missed run too.
 
 **Running but producing nothing**: a bot can say what each run produced, `output: {"count": 3, "what": "picks",
 "days": 2}` in its check-in (Python: `checkin(..., output={...})`). If it keeps running and checking in but the
-count stays at 0 for `days` days (2 by default), Check-up flags it, your phone gets one alert for that stretch
+count stays at 0 for `days` days (2 by default), the Inbox flags it, your phone gets one alert for that stretch
 ("GoodPicks scheduler has made no picks in 2 days"), the morning summary lists it under **Running but producing
 nothing**, and Chief puts it first in his brief. A restart won't fix this kind of problem, so Chief reads the bot's log for
 the cause instead. The GoodPicks scheduler reports today's pick count on every finished job. This came from Dec 18 to 20 2026,
 when every GoodPicks run checked in healthy and made no pick.
 
-**Weekly bot review**: on Fridays the summary adds a 14-day review, and **Check-up** always shows it:
+**Weekly bot review**: on Fridays the summary adds a 14-day review, and **Inbox** always shows it:
 each bot is **Active** (ran on 5+ of the last 14 days), **Light use** (1-4 days, or checked in with no
 runs), **Quiet** (no check-in for 14 days) or **New** (first seen this week). Quiet bots are worth
 removing or fixing. Change the day with `REVIEW_DAY` in `wrangler.jsonc` (default `Friday`).
@@ -707,7 +724,7 @@ what a Claude plan charges.
 
 Open a bot's card and use **Set a limit** next to *Daily limit*. The limit is dollars a day at API
 prices, counted per desk in your time zone (`HQ_TZ`), and it needs the token tracking above. The day
-a bot passes it, you get one phone alert, a line in its terminal, a Check-up item, an amber row in
+a bot passes it, you get one phone alert, a line in its terminal, an Inbox item, an amber row in
 the Usage table and a line in the next morning summary. Passing a limit never stops the bot: stop
 it from its session if you want. Changing a limit starts that day fresh, so passing the new one
 alerts again.
@@ -752,7 +769,7 @@ Approval and error lights clear to idle after 12 hours. Change these times in `w
 
 For work that can wait on you for days (an episode to review, picks at the GoodPicks review gate,
 an application to submit), a bot sends `"hold": true` with `"needs_approval"`
-(`checkin(..., hold=True)` in `scripts/agent_hq.py`). That desk stays amber, in Check-up and in the
+(`checkin(..., hold=True)` in `scripts/agent_hq.py`). That desk stays amber, in the Inbox and in the
 morning summary, until you click **Mark seen** on its card or the bot reports something else.
 Mark seen sets it to idle ("Seen: ..."), and the same message from the bot after that stays quiet,
 so a bot that checks hourly can keep repeating it. A different message brings it back. Only a
@@ -760,7 +777,7 @@ logged-in viewer can mark a desk seen, never a bot.
 
 A waiting bot can also say exactly what it's waiting on with `"ask"` (`checkin(..., ask=...)`):
 what to do, the things waiting (up to 25, each with an optional second line and link) and one main
-link. The desk's card shows it in a **Waiting on you** box, and Check-up shows it under **What's
+link. The desk's card shows it in a **Waiting on you** box, and the Inbox shows it under **What's
 waiting**, with Mark seen and the link right there. Only http(s) links are kept.
 
 ```python
@@ -788,7 +805,7 @@ in your user folder that open in a viewer (videos, pictures, text, PDF and Offic
 programs or scripts. Show in folder works for anything in your user folder. Each press is written
 to `logs\shell.log`.
 
-**Snooze** sits next to Mark seen, on the card and in Check-up, for something you'll deal with later:
+**Snooze** sits next to Mark seen, on the card and in the Inbox, for something you'll deal with later:
 **1 hour**, **Tonight, 7 PM** (until 6:45 PM) or **Morning summary** (half past `SUMMARY_HOUR`).
 The desk goes idle ("Snoozed until 7:00 PM: ..."), and the bot repeating the same request keeps it
 snoozed. When the time comes, the cron (every 15 minutes) puts it back to waiting on you with its list

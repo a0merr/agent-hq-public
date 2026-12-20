@@ -7,7 +7,7 @@
 //   DELETE /api/agents/:id   remove a desk (Bearer HQ_TOKEN or viewer cookie)
 //   POST   /api/checkin      ... a bot that's waiting on you can add "ask": {do, items: [{t, s, u}], link: {t, u}, more}:
 //                            what to do, the things waiting (picks, applications, emails) and a link; the desk's card
-//                            and Check-up show it until the bot reports something else
+//                            and the Inbox show it until the bot reports something else
 //   POST   /api/agents/:id/seen  you've seen what it's waiting on: the desk goes idle, and the same
 //                            "needs approval" message from that bot doesn't bring it back (viewer login only)
 //   POST   /api/agents/:id/snooze  {for: "hour" | "tonight" | "morning" | "now"}: hides what it's waiting on until
@@ -600,10 +600,10 @@ async function checkin(request, env, url, ctx) {
     // "alert_every_min": 120 sends this desk's phone alert at most once per 120 minutes (busy bots, like a scanner)
     alertEveryMs: Math.min(Math.max(Number(body.alert_every_min) || 0, 0), 1440) * 60_000 || undefined,
   };
-  // what this run produced: Check-up flags a bot that keeps running but produces nothing (noOutput)
+  // what this run produced: the Inbox flags a bot that keeps running but produces nothing (noOutput)
   const output = cleanOutput(body.output);
   if (output) rec.output = output;
-  // scheduled bots say when they run next; Check-up flags the bot if that run doesn't happen
+  // scheduled bots say when they run next; the Inbox flags the bot if that run doesn't happen
   const next = Number(body.next_run);
   if (Number.isFinite(next) && next > now - 3600_000 && next < now + 40 * 86400_000) {
     rec.info.nextRun = Math.round(next);
@@ -1563,7 +1563,7 @@ export async function quietCatchup(env, now = Date.now()) {
   ].filter(Boolean).join(" ");
   const sent = await pushMessage(env, {
     title: `While alerts were quiet: ${plural(n, "thing")} ${n === 1 ? "needs" : "need"} you`,
-    body: clip(`${body} Tap to see them in Check-up.`, 180),
+    body: clip(`${body} Tap to see them in the Inbox.`, 180),
     url: "/?tab=checkup",
     tag: "quiet",
   }, env.HQ_URL || "https://agent-hq.example");
@@ -1748,7 +1748,7 @@ export async function outputWatch(env, now = Date.now()) {
   const sent = await pushMessage(env, {
     title: one ? `${one.a.name} has made no ${one.n.what} in ${one.n.days} days` : `${empty.length} bots are running but producing nothing`,
     body: (one ? "" : `${empty.map((m) => `${m.a.name} (no ${m.n.what} in ${m.n.days} days)`).join(", ")}. `)
-      + "It keeps running and checking in, so something upstream is probably blocking it. Tap for Check-up.",
+      + "It keeps running and checking in, so something upstream is probably blocking it. Tap for the Inbox.",
     url: "/?tab=checkup",
     tag: "output",
   }, env.HQ_URL || "https://agent-hq.example");
@@ -1948,7 +1948,7 @@ async function usageRoute(request, env, url) {
 // ---------- daily spending limits ----------
 // A limit is US dollars a day at API prices (Claude Code's cost counter), per desk, per day in HQ_TZ.
 // It is kept by desk id, so it outlives the desk. Passing it never stops a bot: you get one phone alert
-// per bot per day, a line in its terminal, a Check-up item and a line in the next morning summary.
+// per bot per day, a line in its terminal, an Inbox item and a line in the next morning summary.
 // DAILY_LIMIT_USD (off unless set) is the limit for desks that have none of their own.
 
 const ASK_ITEMS = 25;
@@ -2061,7 +2061,7 @@ export function snoozeText(m, until, now, env = {}) {
   return clean(`Snoozed until ${when}: ${m || "waiting on you"}`, 140);
 }
 
-// POST /api/agents/:id/snooze  from the card's and Check-up's Snooze buttons
+// POST /api/agents/:id/snooze  from the card's and the Inbox's Snooze buttons
 async function snoozeRoute(request, env, url, id) {
   const denied = await personOnly(request, env, url);
   if (denied) return denied;

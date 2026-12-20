@@ -25,27 +25,38 @@
 <body>
   <header class="bar">
     <div class="brand"><span class="logo" aria-hidden="true"></span><h1 id="title">Agent HQ</h1></div>
+    <!-- everything that needs you (waiting, errors, missed runs, bots making nothing); opens the Inbox -->
+    <button type="button" class="needs" id="needs-btn"></button>
     <ul class="chips" id="chips" aria-label="Agents by status"></ul>
     <div class="bar-right">
       <button type="button" class="pc-off" id="pc-off" hidden></button>
       <p class="conn" id="conn" role="status" aria-live="polite">Connecting</p>
-      <div class="seg" role="group" aria-label="Lighting">
-        <button type="button" data-theme-btn="night" aria-pressed="true">Night</button>
-        <button type="button" data-theme-btn="day" aria-pressed="false">Day</button>
-        <button type="button" data-theme-btn="office" aria-pressed="false">Office</button>
-      </div>
       <button type="button" class="btn" id="shell-btn" title="PowerShell on your PC"><span class="long">PowerShell</span><span class="short">Shell</span></button>
-      <button type="button" class="btn" id="list-btn" aria-pressed="false">List view</button>
-      <button type="button" class="btn" id="done-btn" aria-pressed="false" title="What the bots finished, by day">Done</button>
-      <button type="button" class="btn" id="demo-btn" aria-pressed="false">Simulate work</button>
-      <a class="btn" href="/approve.html" title="What's waiting on you, with Approve / Decline, and your logged-in devices">Approvals</a>
-      <button type="button" class="btn" id="logout-btn">Log out</button>
+      <details class="menu" id="menu">
+        <summary class="btn menu-btn" aria-label="Menu">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          <span class="long">Menu</span>
+        </summary>
+        <div class="menu-pop">
+          <p class="menu-h">Lighting</p>
+          <div class="seg" role="group" aria-label="Lighting">
+            <button type="button" data-theme-btn="night" aria-pressed="true">Night</button>
+            <button type="button" data-theme-btn="day" aria-pressed="false">Day</button>
+            <button type="button" data-theme-btn="office" aria-pressed="false">Office</button>
+          </div>
+          <p class="menu-h">Views</p>
+          <button type="button" class="menu-item" id="list-btn" aria-pressed="false">List view</button>
+          <button type="button" class="menu-item" id="done-btn" aria-pressed="false" title="What the bots finished, by day">What got done</button>
+          <button type="button" class="menu-item" id="demo-btn" aria-pressed="false">Simulate work</button>
+          <a class="menu-item" href="/approve.html" title="What's waiting on you, with Approve / Decline, and your logged-in devices">Approvals</a>
+          <button type="button" class="menu-item" id="logout-btn">Log out</button>
+        </div>
+      </details>
     </div>
   </header>
 
   <main class="main">
     <section class="scene" id="scene" aria-label="3D office. Each robot is an agent; its lights show the agent's status. Idle agents stay at their desks, dimmed, and a few at a time take a break in the break room. Click a robot to see what it is doing. The panel beside it has the same information.">
-      <ul class="legend" id="legend" aria-hidden="true"></ul>
       <button type="button" class="home-btn" id="home-btn" hidden title="Back to the whole office (Esc)">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v9.5h13V10"/><path d="M10 19.5v-5h4v5"/></svg>
         Home
@@ -66,32 +77,40 @@
     <aside class="panel">
       <div class="panel-grip" id="panel-grip" role="separator" aria-orientation="vertical" aria-label="Panel width" tabindex="0" title="Drag to make the panel wider or narrower. Double-click to reset."></div>
       <section class="card" id="card" hidden aria-label="Selected agent" aria-live="polite"></section>
-      <div class="tabs" role="tablist">
-        <button type="button" role="tab" id="tab-team" aria-selected="true" aria-controls="team">Team</button>
-        <button type="button" role="tab" id="tab-usage" aria-selected="false" aria-controls="usage">Usage</button>
-        <button type="button" role="tab" id="tab-activity" aria-selected="false" aria-controls="activity">Activity</button>
-        <button type="button" role="tab" id="tab-money" aria-selected="false" aria-controls="money">Money</button>
-        <button type="button" role="tab" id="tab-checkup" aria-selected="false" aria-controls="checkup">Check-up</button>
+      <div class="tabs" role="tablist" aria-label="Panel">
+        <button type="button" role="tab" id="tab-checkup" aria-selected="true" aria-controls="checkup">Inbox <span class="tab-n" id="inbox-n" hidden></span></button>
+        <button type="button" role="tab" id="tab-team" aria-selected="false" aria-controls="team">Team</button>
         <button type="button" role="tab" id="tab-chief" aria-selected="false" aria-controls="chief">Chief</button>
+        <button type="button" role="tab" id="tab-stats" aria-selected="false" aria-controls="stats">Stats</button>
       </div>
       <div class="find" id="find-row">
         <input type="search" id="find" placeholder="Find a bot  ( / )" aria-label="Find a bot by name" autocomplete="off" spellcheck="false">
       </div>
       <div class="filters" id="filters" role="group" aria-label="Filter by system"></div>
-      <div class="tabpanel" id="team" role="tabpanel" aria-labelledby="tab-team"></div>
-      <div class="tabpanel" id="usage" role="tabpanel" aria-labelledby="tab-usage" hidden></div>
-      <div class="tabpanel" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
-      <div class="tabpanel" id="money" role="tabpanel" aria-labelledby="tab-money" hidden></div>
-      <div class="tabpanel" id="checkup" role="tabpanel" aria-labelledby="tab-checkup" hidden>
+      <div class="tabpanel" id="team" role="tabpanel" aria-labelledby="tab-team" hidden></div>
+      <!-- Stats: usage, activity and money behind one switch -->
+      <div class="tabpanel" id="stats" role="tabpanel" aria-labelledby="tab-stats" hidden>
+        <div class="seg subtabs" role="tablist" aria-label="Stats">
+          <button type="button" role="tab" id="tab-usage" aria-selected="true" aria-controls="usage">Usage</button>
+          <button type="button" role="tab" id="tab-activity" aria-selected="false" aria-controls="activity">Activity</button>
+          <button type="button" role="tab" id="tab-money" aria-selected="false" aria-controls="money">Money</button>
+        </div>
+        <div class="subpanel" id="usage" role="tabpanel" aria-labelledby="tab-usage"></div>
+        <div class="subpanel" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
+        <div class="subpanel" id="money" role="tabpanel" aria-labelledby="tab-money" hidden></div>
+      </div>
+      <!-- Inbox: what needs you first, then Chief's brief, the summary, the bot review and phone alert settings -->
+      <div class="tabpanel" id="checkup" role="tabpanel" aria-labelledby="tab-checkup">
+        <h3 class="sec-h">Needs you</h3>
+        <div id="checkup-list"></div>
         <div id="chief-slot"></div>
         <section class="push-box summary-box" aria-labelledby="summary-title">
           <h3 id="summary-title">Morning summary</h3>
           <p>What needs you, missed runs, what ran since yesterday evening and new reports. With phone alerts on, it comes to your phone at 8:30 AM.</p>
           <div class="actions"><button type="button" class="btn btn-solid" id="summary-btn">Read today's summary</button></div>
         </section>
-        <div id="push-slot"></div>
-        <div id="checkup-list"></div>
         <div id="review-slot"></div>
+        <div id="push-slot"></div>
       </div>
       <div class="tabpanel" id="chief" role="tabpanel" aria-labelledby="tab-chief" hidden></div>
     </aside>
@@ -104,6 +123,7 @@
         <a class="term-btn term-live" id="term-live" href="https://claude.ai/code" target="_blank" rel="noopener noreferrer" hidden title="Type to it, approve and stop it on claude.ai/code">Open live session &#8599;</a>
         <button type="button" class="term-btn" id="term-ps" title="Open PowerShell on your PC in this agent's folder">PowerShell here</button>
         <button type="button" class="term-btn" id="term-size" aria-pressed="false">Taller</button>
+        <button type="button" class="term-btn" id="term-fold" aria-pressed="false" title="Fold it down to this bar, so the office shows; click again to open it">Fold</button>
         <button type="button" class="term-x" id="term-close" aria-label="Close terminal">&times;</button>
       </header>
       <div class="term-body" id="term-body" role="log" aria-live="off" aria-label="Terminal output" tabindex="0"></div>
@@ -124,6 +144,15 @@
       <p class="term-foot" id="shell-foot" hidden></p>
     </section>
   </main>
+
+  <!-- phones: the sections along the bottom (hidden on wider screens) -->
+  <nav class="phone-nav" id="phone-nav" aria-label="Sections">
+    <button type="button" data-go="tab-checkup"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h4l2 3h4l2-3h4M5 5h14l1 8v6H4v-6z"/></svg>Inbox<span class="tab-n" hidden></span></button>
+    <button type="button" data-go="tab-team"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 3-5 6-5s6 2 6 5M16 5a3 3 0 0 1 0 6M18 14c2 .7 3 2.5 3 5"/></svg>Team</button>
+    <button type="button" data-go="office"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V9l9-5 9 5v12M9 21v-6h6v6"/></svg>Office</button>
+    <button type="button" data-go="tab-chief"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18l-1 3 4-2h9a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v9a3 3 0 0 0 1 2z"/></svg>Chief</button>
+    <button type="button" data-go="tab-stats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V4M19 20v-7"/></svg>Stats</button>
+  </nav>
 
   <!-- a bot's full report (from bot.py or scripts/agent_hq.py report) -->
   <dialog class="report" id="report" aria-labelledby="report-title">

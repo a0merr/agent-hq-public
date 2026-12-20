@@ -167,7 +167,7 @@ ib.LOOP_EVERY = 600
 assert abs(ib._next_run() - (time.time() + 600)) < 5
 ib.LOOP_EVERY = 0
 assert cal[1] == "needs_approval" and cal[2]["hold"] is False and cal[2]["message"] == "Filming at JACK starts at 3:00 PM (Production)"
-ask = inbox[2]["ask"]  # what's waiting, for the card and Check-up
+ask = inbox[2]["ask"]  # what's waiting, for the card and the Inbox
 assert ask["items"][0]["t"] == "Ann: Contract | review" and ask["items"][0]["s"] == 'Received today 1:40 PM. Subject says "contract"', ask
 assert ask["items"][0]["u"] == "https://mail.google.com/mail/?authuser=media%40acmemedia.example#all/m1"
 assert ask["link"] == {"t": "Open Gmail", "u": "https://mail.google.com/mail/?authuser=media%40acmemedia.example#inbox"}
