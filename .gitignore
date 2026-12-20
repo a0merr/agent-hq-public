@@ -5,3 +5,8 @@ node_modules/
 logs/
 .claude/
 __pycache__/
+# Chief's own Claude Code settings and /brief are part of Agent HQ; its saved briefs aren't
+!chief/.claude/
+chief/briefs/
+chief/answers/
+chief/.claude/settings.local.json

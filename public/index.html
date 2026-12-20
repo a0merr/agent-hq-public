@@ -17,8 +17,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="./style.css">
-  <!-- three.js comes from a pinned CDN version. If you edit this map, update its hash in public/_headers. -->
-  <script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/" } }</script>
+  <!-- three.js is served from public/vendor (scripts/vendor_libs.py). If you edit this map, update its hash in
+       public/_headers; test/vendor.mjs checks it. -->
+  <script type="importmap">{ "imports": { "three": "/vendor/three@0.170.0/build/three.module.js", "three/addons/": "/vendor/three@0.170.0/examples/jsm/" } }</script>
   <script type="module" src="./app.js"></script>
 </head>
 <body>
@@ -35,7 +36,9 @@
       </div>
       <button type="button" class="btn" id="shell-btn" title="PowerShell on your PC"><span class="long">PowerShell</span><span class="short">Shell</span></button>
       <button type="button" class="btn" id="list-btn" aria-pressed="false">List view</button>
+      <button type="button" class="btn" id="done-btn" aria-pressed="false" title="What the bots finished, by day">Done</button>
       <button type="button" class="btn" id="demo-btn" aria-pressed="false">Simulate work</button>
+      <a class="btn" href="/approve.html" title="What's waiting on you, with Approve / Decline, and your logged-in devices">Approvals</a>
       <button type="button" class="btn" id="logout-btn">Log out</button>
     </div>
   </header>
@@ -54,6 +57,7 @@
       </div>
     </section>
     <section class="listview" id="listview" hidden aria-label="All agents"></section>
+    <section class="doneview" id="doneview" hidden aria-label="What the bots finished"></section>
 
     <aside class="panel">
       <div class="panel-grip" id="panel-grip" role="separator" aria-orientation="vertical" aria-label="Panel width" tabindex="0" title="Drag to make the panel wider or narrower. Double-click to reset."></div>
@@ -64,6 +68,7 @@
         <button type="button" role="tab" id="tab-activity" aria-selected="false" aria-controls="activity">Activity</button>
         <button type="button" role="tab" id="tab-money" aria-selected="false" aria-controls="money">Money</button>
         <button type="button" role="tab" id="tab-checkup" aria-selected="false" aria-controls="checkup">Check-up</button>
+        <button type="button" role="tab" id="tab-chief" aria-selected="false" aria-controls="chief">Chief</button>
       </div>
       <div class="find" id="find-row">
         <input type="search" id="find" placeholder="Find a bot  ( / )" aria-label="Find a bot by name" autocomplete="off" spellcheck="false">
@@ -74,6 +79,7 @@
       <div class="tabpanel" id="activity" role="tabpanel" aria-labelledby="tab-activity" hidden></div>
       <div class="tabpanel" id="money" role="tabpanel" aria-labelledby="tab-money" hidden></div>
       <div class="tabpanel" id="checkup" role="tabpanel" aria-labelledby="tab-checkup" hidden>
+        <div id="chief-slot"></div>
         <section class="push-box summary-box" aria-labelledby="summary-title">
           <h3 id="summary-title">Morning summary</h3>
           <p>What needs you, missed runs, what ran since yesterday evening and new reports. With phone alerts on, it comes to your phone at 8:30 AM.</p>
@@ -83,6 +89,7 @@
         <div id="checkup-list"></div>
         <div id="review-slot"></div>
       </div>
+      <div class="tabpanel" id="chief" role="tabpanel" aria-labelledby="tab-chief" hidden></div>
     </aside>
 
     <!-- live terminal for one agent: opened from its card -->

@@ -6,7 +6,7 @@ import hq_shell
 from hq_shell import Tasks
 
 calls = []
-state = {"AgentHQ - Job Hunter": "Ready", "AgentHQ - PowerShell helper": "Running", "AgentHQ - Example bot": "Running"}
+state = {"AgentHQ - Job Hunter": "Ready", "AgentHQ - PowerShell helper": "Running", "AgentHQ - GoodPicks scheduler": "Running"}
 def fake(args, timeout=30):
     calls.append(args)
     if args[0] == "powershell.exe":
@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as d:
     (d / "bots" / "job-hunter.json").write_text(json.dumps({"name": "Job Hunter"}))
     t = Tasks(run=fake, bots_dir=d / "bots", logs_dir=d / "logs", sleep=lambda s: None)
     names = [x["name"] for x in t.act("list", "")["tasks"]]
-    assert names == ["AgentHQ - Example bot", "AgentHQ - Job Hunter", "AgentHQ - PowerShell helper"], names
+    assert names == ["AgentHQ - GoodPicks scheduler", "AgentHQ - Job Hunter", "AgentHQ - PowerShell helper"], names
     helper = [x for x in t.list() if x["bot"] == "PowerShell helper"][0]
     assert helper["control"] is False
     assert t.act("stop", "AgentHQ - PowerShell helper")["ok"] is False
@@ -39,8 +39,8 @@ with tempfile.TemporaryDirectory() as d:
     assert (d / "logs" / "bot-job-hunter.lastrun").read_text() == "0", "Run now isn't skipped as already done"
     assert ["schtasks", "/Run", "/TN", "AgentHQ - Job Hunter"] in calls
     assert t.act("run", "AgentHQ - Job Hunter")["error"].endswith("already running.")
-    r = t.act("stop", "AgentHQ - Example bot")
-    assert r["ok"] and state["AgentHQ - Example bot"] == "Ready"
+    r = t.act("stop", "AgentHQ - GoodPicks scheduler")
+    assert r["ok"] and state["AgentHQ - GoodPicks scheduler"] == "Ready"
     # one task comes back as an object, not a list
     one = lambda a, timeout=30: types.SimpleNamespace(returncode=0, stdout=json.dumps({"name": "AgentHQ - Job Hunter", "state": "Ready"}), stderr="")
     assert len(Tasks(run=one, bots_dir=d / "bots").list()) == 1
@@ -100,8 +100,8 @@ with tempfile.TemporaryDirectory() as d:
 # Open / Show in folder: viewer files in your user folder only
 from hq_shell import Files
 with tempfile.TemporaryDirectory() as d:
-    home = Path(d) / "you"
-    ep = home / "Documents" / "video-pipeline" / "episodes" / "ep00-test" / "out"
+    home = Path(d) / "andre"
+    ep = home / "Documents" / "my-channel" / "episodes" / "ep00-test" / "out"
     ep.mkdir(parents=True)
     (ep / "final.mp4").write_bytes(b"x")
     (ep / "run.bat").write_text("echo hi")
@@ -159,7 +159,7 @@ with tempfile.TemporaryDirectory() as d:
     assert "abc123secret" not in r["text"]
     assert "doesn't write a log" in tl.act("log", "AgentHQ - Money")["error"], "only files in agent-hq\\logs"
     assert "no log yet" in tl.act("log", "AgentHQ - PowerShell helper")["error"], "reading its own log is fine; there isn't one here"
-    assert hq_shell.task_args_script("AgentHQ - Sam's bot").count("'Sam''s bot'") == 0 and "Sam''s bot" in hq_shell.task_args_script("AgentHQ - Sam's bot")
+    assert hq_shell.task_args_script("AgentHQ - the owner's bot").count("'the owner''s bot'") == 0 and "the owner''s bot" in hq_shell.task_args_script("AgentHQ - the owner's bot")
 
 # Mark applied: the Applications bot changes the tracker, then its desk checks again
 import job_deadlines

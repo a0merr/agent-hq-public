@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python ../scripts/chief.py:*)",
+      "Read",
+      "Glob",
+      "Grep",
+      "Edit(notes.md)"
+    ],
+    "deny": [
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/*credentials*)",
+      "Read(**/*token*.json)",
+      "Read(**/.ssh/**)"
+    ],
+    "additionalDirectories": [
+      "~/goodpicks",
+      "~/my-scanner",
+      "~/Documents/ai-job-search",
+      "~/Documents/my-channel",
+      "~/Documents/agent-hq"
+    ]
+  }
+}

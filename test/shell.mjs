@@ -6,7 +6,7 @@ import worker, { _resetSchemaForTests } from "../src/index.js";
 import { ShellRelay, accessLogin, _resetShellForTests } from "../src/shell.js";
 
 // ---------- a fake Cloudflare Access: our own signing key, served at the team's certs URL ----------
-const TEAM = "my-team";
+const TEAM = "your-team";
 const ISS = `https://${TEAM}.cloudflareaccess.com`;
 const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
 async function keyPair() {
@@ -24,7 +24,7 @@ globalThis.fetch = async (url) => {
 async function jwt(claims = {}, { key = real.privateKey, kid = "k1" } = {}) {
   const now = Math.floor(Date.now() / 1000);
   const head = enc({ alg: "RS256", kid, typ: "JWT" });
-  const body = enc({ iss: ISS, aud: ["aud123"], email: "Andrew@Example.com", exp: now + 3600, iat: now, ...claims });
+  const body = enc({ iss: ISS, aud: ["aud123"], email: "Owner@Example.com", exp: now + 3600, iat: now, ...claims });
   const sig = Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(`${head}.${body}`))).toString("base64url");
   return `${head}.${body}.${sig}`;
 }
@@ -32,7 +32,7 @@ async function jwt(claims = {}, { key = real.privateKey, kid = "k1" } = {}) {
 // ---------- the login checks on their own ----------
 const env0 = { ACCESS_TEAM: TEAM };
 const req = (token) => new Request("https://hq/x", { headers: token ? { "Cf-Access-Jwt-Assertion": token } : {} });
-assert.deepEqual(await accessLogin(req(await jwt()), env0), { email: "andrew@example.com" });
+assert.deepEqual(await accessLogin(req(await jwt()), env0), { email: "owner@example.com", aud: "aud123" });
 assert.equal(certFetches, 1);
 await accessLogin(req(await jwt()), env0);
 assert.equal(certFetches, 1, "signing keys are cached");
@@ -42,9 +42,9 @@ assert.match((await accessLogin(req(await jwt({ exp: 1 })), env0)).why, /expired
 assert.match((await accessLogin(req(await jwt({ iss: "https://evil.cloudflareaccess.com" })), env0)).why, /another team/);
 assert.match((await accessLogin(req(await jwt({}, { key: other.privateKey })), env0)).why, /didn't check out/);
 assert.match((await accessLogin(req(await jwt()), { ...env0, ACCESS_AUD: "nope" })).why, /another application/);
-assert.equal((await accessLogin(req(await jwt()), { ...env0, ACCESS_AUD: "aud123" })).email, "andrew@example.com");
+assert.equal((await accessLogin(req(await jwt()), { ...env0, ACCESS_AUD: "aud123" })).email, "owner@example.com");
 assert.match((await accessLogin(req(await jwt()), { ...env0, SHELL_EMAILS: "someone@else.com" })).why, /isn't allowed/);
-assert.equal((await accessLogin(req(await jwt()), { ...env0, SHELL_EMAILS: "x@y.z, andrew@example.com" })).email, "andrew@example.com");
+assert.equal((await accessLogin(req(await jwt()), { ...env0, SHELL_EMAILS: "x@y.z, owner@example.com" })).email, "owner@example.com");
 assert.match((await accessLogin(req(await jwt()), {})).why, /ACCESS_TEAM/);
 // a token signed with a key Access never published: refetches once, then refuses
 _resetShellForTests();
@@ -99,7 +99,17 @@ assert.equal(r.status, 401, "the agent token can't open a shell");
 r = await call("/api/shell/status", { headers: { Cookie: cookie } });
 assert.match((await r.json()).why, /Cloudflare Access login/);
 r = await call("/api/shell/status", { headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": await jwt() } });
-assert.deepEqual(await r.json(), { ok: true, email: "andrew@example.com", pc: true });
+// security review, Dec 19 2026: until SHELL_EMAILS and ACCESS_AUD pin it, the shell says how to
+let st = await r.json();
+assert.deepEqual([st.ok, st.email, st.pc], [true, "owner@example.com", true]);
+assert.match(st.warn, /"SHELL_EMAILS": "owner@example.com"/);
+assert.doesNotMatch(st.warn, /ACCESS_AUD/, "aud123 isn't an Access AUD tag, so it isn't offered");
+const audTag = "a".repeat(64);
+r = await call("/api/shell/status", { headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": await jwt({ aud: [audTag] }) } });
+assert.match((await r.json()).warn, new RegExp(`"ACCESS_AUD": "${audTag}"`));
+r = await call("/api/shell/status", { headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": await jwt({ aud: [audTag] }) } },
+  { ...env, SHELL_EMAILS: "owner@example.com", ACCESS_AUD: audTag });
+assert.deepEqual(await r.json(), { ok: true, email: "owner@example.com", pc: true });
 r = await call("/api/shell/status", { headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": await jwt() } }, { ...env, SHELL: "off" });
 assert.match((await r.json()).why, /PowerShell is off/);
 
@@ -117,7 +127,7 @@ forwarded = null;
 r = await call("/api/shell/connect", { headers: { ...good, "X-HQ-Role": "pc", "X-HQ-Email": "spoof@x.com" } });
 assert.equal(await r.text(), "relayed");
 assert.equal(forwarded.headers.get("X-HQ-Role"), "page", "a page can't pretend to be the PC");
-assert.equal(forwarded.headers.get("X-HQ-Email"), "andrew@example.com");
+assert.equal(forwarded.headers.get("X-HQ-Email"), "owner@example.com");
 
 // the PC's connection (on /api/checkin, which skips Access)
 r = await call("/api/checkin", { headers: ws });
@@ -145,7 +155,7 @@ r = await call("/api/tasks", { headers: { Authorization: "Bearer agent-secret", 
 assert.equal(r.status, 401, "the agent token can't run tasks");
 r = await call("/api/tasks", { headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw } });
 assert.equal((await r.json()).tasks[0].bot, "Job Hunter");
-assert.deepEqual(forwarded, { action: "list", name: "", email: "andrew@example.com" });
+assert.deepEqual(forwarded, { action: "list", name: "", email: "owner@example.com" });
 const post = (body, headers = {}) => call("/api/tasks", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
 r = await post({ action: "run", name: "AgentHQ - Job Hunter" }, { Origin: "https://evil.example" });
 assert.equal(r.status, 403, "another site can't press Run with your cookie");
@@ -158,20 +168,20 @@ assert.equal(r.status, 400);
 forwarded = null;
 r = await post({ action: "stop", name: "AgentHQ - Job Hunter" });
 assert.equal(r.status, 200);
-assert.deepEqual(forwarded, { action: "stop", name: "AgentHQ - Job Hunter", email: "andrew@example.com" });
+assert.deepEqual(forwarded, { action: "stop", name: "AgentHQ - Job Hunter", email: "owner@example.com" });
 r = await post({ action: "restart", name: "AgentHQ - Inbox" });
 assert.equal(r.status, 200, "Restart is allowed");
-assert.deepEqual(forwarded, { action: "restart", name: "AgentHQ - Inbox", email: "andrew@example.com" });
+assert.deepEqual(forwarded, { action: "restart", name: "AgentHQ - Inbox", email: "owner@example.com" });
 r = await post({ action: "log", name: "AgentHQ - Inbox" });
 assert.equal(r.status, 200, "Read log is allowed");
 // Open / Show in folder: a full Windows path, through the same checks
 const open = (body, headers = {}) => call("/api/open", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
-const vid = "C:\\Users\\you\\Documents\\video-pipeline\\episodes\\ep00-test\\out\\final.mp4";
+const vid = "C:\\Users\\you\\Documents\\my-channel\\episodes\\ep00-test\\out\\final.mp4";
 r = await open({ path: vid, how: "open" });
 assert.equal(r.status, 200);
-assert.deepEqual(forwarded, { action: "open", path: vid, email: "andrew@example.com" });
+assert.deepEqual(forwarded, { action: "open", path: vid, email: "owner@example.com" });
 r = await open({ path: vid, how: "reveal" });
-assert.deepEqual(forwarded, { action: "reveal", path: vid, email: "andrew@example.com" });
+assert.deepEqual(forwarded, { action: "reveal", path: vid, email: "owner@example.com" });
 assert.equal((await open({ path: vid, how: "run" })).status, 400);
 assert.equal((await open({ path: "/etc/passwd", how: "open" })).status, 400, "Windows paths only");
 assert.equal((await open({ path: "C:\\Users\\you\\..\\x.mp4", how: "open" })).status, 400, "no climbing out");
@@ -182,17 +192,17 @@ assert.equal(r.status, 401, "the agent token can't open files");
 const item = (body, headers = {}) => call("/api/item", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
 r = await item({ action: "applied", key: "0123456789abcdef" });
 assert.equal(r.status, 200);
-assert.deepEqual(forwarded, { action: "applied", key: "0123456789abcdef", email: "andrew@example.com" });
+assert.deepEqual(forwarded, { action: "applied", key: "0123456789abcdef", email: "owner@example.com" });
 assert.equal((await item({ action: "delete", key: "0123456789abcdef" })).status, 400);
 assert.equal((await item({ action: "applied", key: "x; rm" })).status, 400);
 assert.equal((await item({ action: "applied", key: "0123456789abcdef" }, { Origin: "https://evil.example" })).status, 403);
 // Log a Kalshi bet: checked here, then again on the PC
 const bet = (body, headers = {}) => call("/api/bet", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
-const goodBet = { ticker: "kxhighny-26dec18-b45.5", side: "NO", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "Sam 10", rid: "a1b2c3d4" };
+const goodBet = { ticker: "kxhighny-26dec18-b45.5", side: "NO", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "the owner 10", rid: "a1b2c3d4" };
 r = await bet(goodBet);
 assert.equal(r.status, 200);
-assert.deepEqual(forwarded, { action: "bet", email: "andrew@example.com",
-  bet: { ticker: "KXHIGHNY-26DEC18-B45.5", side: "no", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "Sam 10", rid: "a1b2c3d4" } });
+assert.deepEqual(forwarded, { action: "bet", email: "owner@example.com",
+  bet: { ticker: "KXHIGHNY-26DEC18-B45.5", side: "no", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "the owner 10", rid: "a1b2c3d4" } });
 for (const bad of [{ ticker: "Colts -3" }, { side: "maybe" }, { price: 100 }, { price: 1.5 }, { contracts: 0 }, { rid: "zz" }]) {
   assert.equal((await bet({ ...goodBet, ...bad })).status, 400, JSON.stringify(bad));
 }
@@ -235,7 +245,7 @@ const presence = async () => (await relay.fetch(new Request("https://relay/statu
 assert.deepEqual(await presence(), { pc: false, seen: null });
 assert.match((await (await relay.fetch(new Request("https://relay/task", { method: "POST", body: "{}" }))).json()).error, /isn't connected/);
 
-const { server: page } = await join("page", { "X-HQ-Email": "andrew@example.com" });
+const { server: page } = await join("page", { "X-HQ-Email": "owner@example.com" });
 const sid = page.att.sid;
 assert.match(sid, /^[a-z0-9]{12}$/);
 assert.deepEqual(page.sent.shift(), { t: "hello", sid, pc: false });
@@ -245,7 +255,7 @@ assert.deepEqual(page.sent.shift(), { t: "pc", online: false }, "no PC yet");
 const { server: pc } = await join("pc");
 assert.deepEqual(page.sent.shift(), { t: "pc", online: true });
 await say(page, { t: "open", cols: 9999, rows: "x", cwd: "C:\\Users\\you\\Documents" });
-assert.deepEqual(pc.sent.shift(), { sid, t: "open", cols: 500, rows: 30, email: "andrew@example.com", cwd: "C:\\Users\\you\\Documents" });
+assert.deepEqual(pc.sent.shift(), { sid, t: "open", cols: 500, rows: 30, email: "owner@example.com", cwd: "C:\\Users\\you\\Documents" });
 await say(page, { t: "in", d: "dir\r" });
 assert.deepEqual(pc.sent.shift(), { sid, t: "in", d: "dir\r" });
 await say(page, { t: "in", d: "x".repeat(70_000) });
@@ -267,36 +277,36 @@ assert.deepEqual(pc.sent.splice(0), [{ sid: "deadbeef0000", t: "close" }], "the 
 // Run now / Stop through the relay
 const ask = (body) => relay.fetch(new Request("https://relay/task", { method: "POST", body: JSON.stringify(body) }));
 pc.sent.length = 0;
-let pending = ask({ action: "run", name: "AgentHQ - Job Hunter", email: "andrew@example.com" });
+let pending = ask({ action: "run", name: "AgentHQ - Job Hunter", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q = pc.sent.shift();
 assert.equal(q.t, "task");
-assert.deepEqual({ ...q, id: 0 }, { t: "task", id: 0, action: "run", name: "AgentHQ - Job Hunter", email: "andrew@example.com" });
+assert.deepEqual({ ...q, id: 0 }, { t: "task", id: 0, action: "run", name: "AgentHQ - Job Hunter", email: "owner@example.com" });
 await say(page, { t: "task", id: q.id, ok: true, note: "fake" });
 await say(pc, { t: "task", id: q.id, ok: true, note: "Started.", tasks: [{ name: "AgentHQ - Job Hunter" }] });
 assert.deepEqual(await (await pending).json(), { pc: true, ok: true, note: "Started.", tasks: [{ name: "AgentHQ - Job Hunter" }] });
 assert.equal((await (await ask({ action: "format", name: "x" })).json()).ok, false);
-pending = ask({ action: "restart", name: "AgentHQ - Inbox", email: "andrew@example.com" });
+pending = ask({ action: "restart", name: "AgentHQ - Inbox", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q2 = pc.sent.shift();
 assert.equal(q2.action, "restart", "Restart reaches the PC");
 await say(pc, { t: "task", id: q2.id, ok: true, note: "Restarted." });
 assert.equal((await (await pending).json()).note, "Restarted.");
-pending = ask({ action: "open", path: "C:\\Users\\you\\a.mp4", email: "andrew@example.com" });
+pending = ask({ action: "open", path: "C:\\Users\\you\\a.mp4", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q3 = pc.sent.shift();
 assert.equal(q3.action, "open");
 assert.equal(q3.path, "C:\\Users\\you\\a.mp4", "the path reaches the PC");
 await say(pc, { t: "task", id: q3.id, ok: true, note: "Opened a.mp4 on your PC." });
 assert.equal((await (await pending).json()).note, "Opened a.mp4 on your PC.");
-pending = ask({ action: "applied", key: "0123456789abcdef", email: "andrew@example.com" });
+pending = ask({ action: "applied", key: "0123456789abcdef", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q4 = pc.sent.shift();
 assert.equal(q4.action, "applied");
 assert.equal(q4.key, "0123456789abcdef", "the key reaches the PC");
 await say(pc, { t: "task", id: q4.id, ok: true, note: "Marked Acme applied in the tracker." });
 assert.equal((await (await pending).json()).note, "Marked Acme applied in the tracker.");
-pending = ask({ action: "log", name: "AgentHQ - Inbox", email: "andrew@example.com" });
+pending = ask({ action: "log", name: "AgentHQ - Inbox", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q5 = pc.sent.shift();
 assert.equal(q5.action, "log");
@@ -352,4 +362,44 @@ for (let i = 0; i < 3; i++) await join("page");
 assert.equal((await join("page")).res.status, 429);
 
 globalThis.Response = RealResponse;
+
+// ---------- Ask Chief (Dec 19 2026) ----------
+{
+  const origin = { Origin: base, "Content-Type": "application/json" };
+  const ask = (q, headers = {}) => call("/api/chief/ask", { method: "POST", headers: { Cookie: cookie, ...origin, ...headers }, body: JSON.stringify({ q }) });
+  let r = await call("/api/chief/ask", { method: "POST", headers: { Authorization: "Bearer agent-secret", ...origin }, body: JSON.stringify({ q: "hi" }) });
+  assert.equal(r.status, 401, "a bot can't ask: a question is an instruction to Chief");
+  r = await call("/api/chief/ask", { method: "POST", headers: { Cookie: cookie, Origin: "https://evil.example", "Content-Type": "application/json" }, body: JSON.stringify({ q: "hi" }) });
+  assert.equal(r.status, 403);
+  r = await call("/api/chief/ask", { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify({ q: "hi" }) });
+  assert.equal(r.status, 403, "no Origin: not from the HQ page");
+  assert.equal((await ask("   ")).status, 400);
+  forwarded = null;
+  let a = await (await ask("What failed today? Bearer abcdefghijklmnop", { "Cf-Access-Jwt-Assertion": await jwt() })).json();
+  assert.deepEqual([a.ok, a.started], [true, true], "with an Access login it starts the PC's task at once");
+  assert.deepEqual(forwarded, { action: "run", name: "AgentHQ - Chief asks", email: "owner@example.com" });
+  a = await (await ask("Second question")).json();
+  assert.deepEqual([a.ok, a.started], [true, false]);
+  assert.match(a.note, /next check/);
+  const bot = (b) => call("/api/checkin?type=chief", { method: "POST", headers: { Authorization: "Bearer agent-secret", "Content-Type": "application/json" }, body: JSON.stringify(b) });
+  const list = (await (await bot({ action: "claim" })).json()).asks;
+  assert.deepEqual(list.map((x) => x.q), ["What failed today? Bearer [hidden]", "Second question"]);
+  assert.deepEqual((await (await bot({ action: "list" })).json()).asks, [], "claimed questions aren't handed out again");
+  assert.equal((await bot({ action: "answer", id: list[0].id, text: "" })).status, 400);
+  assert.equal((await bot({ action: "answer", id: 999, text: "x" })).status, 404);
+  assert.equal((await bot({ action: "answer", id: list[0].id, text: "Inbox timed out once.\nRestarted it." })).status, 200);
+  assert.equal((await bot({ action: "nope" })).status, 400);
+  const view = await (await call("/api/chief", { headers: { Cookie: cookie } })).json();
+  assert.deepEqual(view.asks.map((x) => x.status), ["working", "answered"]);
+  assert.equal(view.asks[1].answer, "Inbox timed out once.\nRestarted it.");
+  assert.equal(view.brief, null);
+  assert.equal((await call("/api/chief")).status, 401);
+  for (let i = 0; i < 9; i++) await ask(`q${i}`);
+  assert.equal((await ask("one too many")).status, 429, "ten open questions at most");
+  // Chief's latest brief, without its title and HQ-REPORT line
+  await call("/api/checkin?type=report", { method: "POST", headers: { Authorization: "Bearer agent-secret", "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Chief", title: "Chief, 2026-12-19-2110", body: "# Chief, 2026-12-19-2110\n\n**Needs you**\n- Nothing\n\nHQ-REPORT: done | All clear" }) });
+  const brief = (await (await call("/api/chief", { headers: { Cookie: cookie } })).json()).brief;
+  assert.equal(brief.body, "**Needs you**\n- Nothing");
+}
 console.log("shell test passed");

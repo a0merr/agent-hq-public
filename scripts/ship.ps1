@@ -9,10 +9,10 @@
 # It stops at the first failure: nothing is deployed if a test fails.
 #
 # Your other projects, from this folder too:
-#   npm run ship -- -Project mybot "What changed"
+#   npm run ship -- -Project goodpicks "What changed"    (or scanner, or plot)
 # runs that project's tests, restarts its bot if its code changed (-All: anyway), then lists the
-# changed files and asks which to commit before it commits and pushes. Folders in a project's
-# Skip list (runtime files) are never committed.
+# changed files and asks which to commit before it commits and pushes. Runtime files (GoodPicks's
+# data\ folder) are never committed.
 
 param([string]$Message = "", [switch]$All, [switch]$NoDeploy, [string]$Project = "")
 
@@ -20,11 +20,25 @@ $hq = Split-Path $PSScriptRoot -Parent
 Set-Location $hq
 
 function Step($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
-function Fail($text) { Write-Host ""; Write-Host "Stopped: $text" -ForegroundColor Red; exit 1 }
+function Fail($text) { Report error "Stopped: $text"; Write-Host ""; Write-Host "Stopped: $text" -ForegroundColor Red; exit 1 }
+
+# Each ship leaves a desk in Agent HQ's Dev sessions room ("goodpicks ships"): what shipped last, or
+# where it stopped. Uses the same HQ_URL and HQ_TOKEN as the bots; never stops a ship.
+$shipDesk = $null
+function Report($status, $text, $detail = "") {
+    if (-not $shipDesk -or -not $env:HQ_URL -or -not $env:HQ_TOKEN) { return }
+    $a = @((Join-Path $hq "scripts\checkin.py"), "--name", $shipDesk, "--group", "Dev sessions", "--system", "Git",
+           "--status", $status, "--message", $text)
+    if ($detail) { $a += @("--detail", $detail) }  # PowerShell drops empty arguments, so only when there is one
+    try { & python @a 2>&1 | Out-Null } catch { }
+}
 $projects = [ordered]@{
-    # an example: another repo with its own tests and the bot that runs it (Skip: folders never committed)
-    mybot = @{ Dir = "$HOME\my-bot"; Test = @("python", "-m", "pytest")
-               Bots = @("AgentHQ - Example bot"); Skip = @("data/") }
+    goodpicks = @{ Dir = "$HOME\goodpicks"; Test = @("python", "-m", "pytest")
+                   Bots = @("AgentHQ - GoodPicks scheduler"); Skip = @("data/") }
+    scanner   = @{ Dir = "$HOME\my-scanner"; Test = @("python", "-m", "unittest", "discover", "tests")
+                   Bots = @("AgentHQ - Price scanner"); Skip = @() }
+    plot      = @{ Dir = "$HOME\Documents\my-channel"; Test = @("python", "-m", "pytest", "-q")
+                   Bots = @(); Skip = @() }
 }
 
 function Restart-Bot($name) {
@@ -56,6 +70,7 @@ $everyBot = @($botsFor.Values | ForEach-Object { $_ } | Sort-Object -Unique)
 if ($Project) {
     $p = $projects[$Project.ToLower()]
     if (-not $p) { Fail ("there's no project called '$Project'. Use one of: " + ($projects.Keys -join ", ") + ".") }
+    $shipDesk = "$($Project.ToLower()) ships"
     if (-not (Test-Path $p.Dir)) { Fail "$($p.Dir) isn't there." }
     $root = (& git -C $p.Dir rev-parse --show-toplevel).Trim()
     $prefix = (& git -C $p.Dir rev-parse --show-prefix).Trim()
@@ -80,10 +95,12 @@ if ($Project) {
     $ok = $LASTEXITCODE -eq 0
     Pop-Location
     if (-not $ok) { Fail "$Project's tests failed, so nothing was restarted or committed." }
+    $did = @("Tests passed.")
 
     if ($p.Bots -and ($All -or $code)) {
         Step "Restarting $Project's bot"
         foreach ($name in $p.Bots) { Restart-Bot $name }
+        $did += "Restarted " + ($p.Bots -join ", ") + "."
     } elseif ($p.Bots) {
         Write-Host ""
         Write-Host "No Python files changed, so its bot wasn't restarted (add -All to restart it anyway)."
@@ -107,17 +124,22 @@ if ($Project) {
             if ($LASTEXITCODE -ne 0) { Fail "the commit didn't go through." }
             & git -C $root push
             if ($LASTEXITCODE -ne 0) { Fail "the push didn't go through. Your commit is saved; run git push again in $($p.Dir)." }
+            $sha = (& git -C $root rev-parse --short HEAD).Trim()
+            $did += "Committed and pushed: " + ($pick -join ", ") + "."
         }
     } elseif ($files) {
         Write-Host ""
         Write-Host ('Not committed. Add a message to commit: npm run ship -- -Project ' + $Project + ' "What changed"')
     }
+    if ($sha) { Report answered "Shipped ${sha}: $Message" ($did -join " ") }
+    else { Report answered "Tests passed; nothing committed" ($did -join " ") }
     Write-Host ""
     Write-Host "Shipped $Project." -ForegroundColor Green
     exit 0
 }
 
 # ---- what changed since the last ship ----
+$shipDesk = "agent-hq ships"
 $mark = Join-Path $hq "logs\last-ship.txt"
 $since = ""
 if (-not $All -and (Test-Path $mark)) {
@@ -195,6 +217,7 @@ if ($Message) {
     else {
         & git push
         if ($LASTEXITCODE -ne 0) { Fail "the push didn't go through. Your commit is saved; run git push again." }
+        $sha = (& git rev-parse --short HEAD).Trim()
     }
 }
 
@@ -211,6 +234,12 @@ if ($helperToo) {
         Restart-Bot $helper
     }
 }
+
+$did = @("Tests passed.")
+if ($deploy) { $did += "Deployed the Worker." }
+if ($restart) { $did += "Restarted " + ($restart -join ", ") + "." }
+if ($sha) { Report answered "Shipped ${sha}: $Message" ($did -join " ") }
+else { Report answered "Tests passed; nothing committed" ($did -join " ") }
 
 Write-Host ""
 Write-Host "Shipped." -ForegroundColor Green

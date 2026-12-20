@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Waiting on you · Agent HQ</title>
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <meta name="theme-color" content="#0e1628">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Agent HQ">
+  <link rel="stylesheet" href="./approve.css">
+  <script type="module" src="./approve.js"></script>
+</head>
+<body>
+  <!-- The phone's approval page: what your bots are waiting on, with Approve / Decline, I applied, Restart.
+       Nothing here publishes a pick, places a bet or applies to a job: it only records your answer. -->
+  <header class="top">
+    <h1>Waiting on you</h1>
+    <a class="top-link" href="/">Full HQ</a>
+  </header>
+  <p class="status" id="status" role="status" aria-live="polite">Loading…</p>
+  <main id="list"></main>
+
+  <section class="card chief" id="chief-box" hidden>
+    <h2>Ask Chief</h2>
+    <p class="hint">Your right-hand agent reads every desk and answers here. It never ships, sends, applies or bets.</p>
+    <form id="chief-form">
+      <textarea id="chief-q" rows="3" maxlength="1000" placeholder="What broke today? What should I do next?" aria-label="Your question for Chief"></textarea>
+      <div class="row"><button class="btn primary" type="submit" id="chief-send">Ask Chief</button></div>
+    </form>
+    <p class="result" id="chief-note" role="status" hidden></p>
+    <ul class="items" id="chief-answers"></ul>
+  </section>
+
+  <section class="devices" id="devices-box" hidden>
+    <h2>Logged-in devices</h2>
+    <p class="hint">Each one stays logged in for 30 days. Log out any you don't recognize.</p>
+    <ul id="devices"></ul>
+    <div class="row">
+      <button type="button" class="btn ghost" id="logout-others">Log out every other device</button>
+      <button type="button" class="btn ghost" id="logout-me">Log out this phone</button>
+    </div>
+  </section>
+
+  <form class="login" id="login" hidden>
+    <h2>Agent HQ</h2>
+    <label for="password">Viewer password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="btn primary" type="submit">Log in</button>
+    <p class="hint">This phone stays logged in for 30 days. You can log it out from the HQ any time.</p>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</body>
+</html>

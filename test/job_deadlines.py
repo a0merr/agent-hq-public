@@ -56,7 +56,7 @@ assert when(date(2026, 12, 18), today) == "Dec 18 (in 2 days)"
 import tempfile
 csv_text = ('date,company,sector,role,role_type,channel,status,contact_person,fit_rating,notes,cv_file,source,deadline\r\n'
             '2026-12-14,Microsoft,Technology,"Software Engineer Intern, CoreAI",internship,portal,drafted,,90,"Redmond, hybrid; gaps: Rust",cv/a.tex,https://x/1,\r\n'
-            '2026-12-16,Acme Bio,Biopharma,Summer Intern - Cybersecurity,internship,portal,drafted,,85,,cv/b.tex,https://x/2,2026-12-21\r\n'
+            '2026-12-16,Insmed,Biopharma,Summer Intern - Cybersecurity,internship,portal,drafted,,85,,cv/b.tex,https://x/2,2026-12-21\r\n'
             '2026-12-10,Acme,Tech,Intern,internship,portal,applied,,70,,cv/c.tex,,\r\n')
 with tempfile.TemporaryDirectory() as d:
     f = Path(d) / "job_search_tracker.csv"
@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as d:
     assert r["ok"] and r["note"] == "Marked Microsoft applied in the tracker.", r
     out = f.read_bytes().decode("utf-8")
     assert out == csv_text.replace(',drafted,,90,"Redmond, hybrid; gaps: Rust"', ',applied,,90,"Applied Dec 17 (marked in Agent HQ); Redmond, hybrid; gaps: Rust"'), out
-    r = mark_applied(row_key({"company": "Acme Bio", "role": "Summer Intern - Cybersecurity"}), date(2026, 12, 17), f)
+    r = mark_applied(row_key({"company": "Insmed", "role": "Summer Intern - Cybersecurity"}), date(2026, 12, 17), f)
     assert r["ok"] and ",applied,,85,Applied Dec 17 (marked in Agent HQ),cv/b.tex," in f.read_text(), f.read_text()
     assert "already applied" in mark_applied(row_key(ms), date(2026, 12, 17), f)["error"]
     assert mark_applied(row_key({"company": "Acme", "role": "Intern"}), path=f)["ok"] is False

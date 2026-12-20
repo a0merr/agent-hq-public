@@ -1,0 +1,24 @@
+{
+  "name": "Chief asks",
+  "room": "Office",
+  "folder": "~/Documents/agent-hq/chief",
+  "save_to": "answers",
+  "timeout_minutes": 15,
+  "working_message": "Answering your question",
+  "run_if": ["python", "../scripts/chief.py", "asks", "--any"],
+  "allow": [
+    "Bash(python ../scripts/chief.py:*)",
+    "Read",
+    "Glob",
+    "Grep",
+    "Skill(answer)"
+  ],
+  "deny": [
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Read(**/*credentials*)",
+    "Read(**/*token*.json)",
+    "Read(**/.ssh/**)"
+  ],
+  "prompt": "/answer\n\nThis run is unattended: nobody is there to answer questions, so never ask any, and end with the HQ-REPORT line as /answer says."
+}

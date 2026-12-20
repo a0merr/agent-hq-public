@@ -20,9 +20,9 @@ ib.STATE = tmp / "state.json"
 # ---- which emails count
 msg = lambda addr, subject, labels, name="Someone": {"id": subject, "account": "me@x.com", "name": name,  # noqa: E731
                                                      "addr": addr, "subject": subject, "ts": 1, "labels": labels}
-assert ib.why_important(msg("a@paysite.com", "hi", ["CATEGORY_PROMOTIONS"]), ["paysite.com"], []) == "sender on your list"
-assert ib.why_important(msg("a@mail.paysite.com", "hi", []), ["@paysite.com"], []) == "sender on your list"
-assert ib.why_important(msg("a@notpaysite.com", "hi", []), ["paysite.com"], []) == ""
+assert ib.why_important(msg("a@dubclub.com", "hi", ["CATEGORY_PROMOTIONS"]), ["dubclub.com"], []) == "sender on your list"
+assert ib.why_important(msg("a@mail.dubclub.com", "hi", []), ["@dubclub.com"], []) == "sender on your list"
+assert ib.why_important(msg("a@notdubclub.com", "hi", []), ["dubclub.com"], []) == ""
 assert ib.why_important(msg("boss@x.com", "hi", []), ["boss@x.com"], []) == "sender on your list"
 assert ib.why_important(msg("a@b.com", "Sponsorship for SideChannel", ["CATEGORY_UPDATES"]), [], list(ib.KEYWORDS)) == 'subject says "sponsorship"'
 assert ib.why_important(msg("a@b.com", "Sponsorship sale!", ["CATEGORY_PROMOTIONS"]), [], list(ib.KEYWORDS)) == ""
@@ -76,9 +76,9 @@ assert ib.clock(datetime(2026, 1, 1, 0, 5)) == "12:05 AM" and ib.clock(datetime(
 
 # ---- parsing what Google sends
 raw = {"id": "x1", "internalDate": "1797450000000", "labelIds": ["UNREAD", "IMPORTANT"],
-       "payload": {"headers": [{"name": "From", "value": '"PaySite Payouts" <Pay@PaySite.com>'}, {"name": "Subject", "value": "  Your\n payout  "}]}}
+       "payload": {"headers": [{"name": "From", "value": '"DubClub Payouts" <Pay@DubClub.com>'}, {"name": "Subject", "value": "  Your\n payout  "}]}}
 m = ib.parse_message(raw, "me@x.com")
-assert m["name"] == "PaySite Payouts" and m["addr"] == "pay@paysite.com" and m["subject"] == "Your payout" and m["ts"] == 1797450000
+assert m["name"] == "DubClub Payouts" and m["addr"] == "pay@dubclub.com" and m["subject"] == "Your payout" and m["ts"] == 1797450000
 e = ib.parse_event({"id": "e1", "summary": "Shoot", "start": {"dateTime": "2026-12-17T20:00:00Z"}, "end": {"dateTime": "2026-12-17T21:00:00Z"}}, "Production")
 assert e["start"] == datetime.fromisoformat("2026-12-17T20:00:00+00:00") and not e["all_day"]
 assert ib.parse_event({"status": "cancelled", "start": {"date": "2026-12-17"}}, "X") is None
@@ -290,7 +290,7 @@ assert ib.label_for(["partnership@acmemedia.example"], rules) == "Acme Media/Par
 assert ib.label_for(["media@acmemedia.example", "x@y.com"], rules) == "Acme Media"
 assert ib.label_for(["hello@sidechannel.example"], rules) == "SideChannel"
 assert ib.label_for(["me@notsidechannel.example", "a@sidechannel.example.evil.io"], rules) == ""
-assert ib.recipients({"to": '"Partners" <Partnership@acmemedia.example>, bob@x.com', "cc": "c@d.com"}) == \
+assert ib.recipients({"to": '"Partners" <Partnership@AcmeMedia.example>, bob@x.com', "cc": "c@d.com"}) == \
     ["partnership@acmemedia.example", "bob@x.com", "c@d.com"]
 
 gm = {"labels": [{"id": "INBOX", "name": "INBOX"}], "modified": [], "created": []}

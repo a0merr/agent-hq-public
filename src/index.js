@@ -22,8 +22,12 @@
 //   GET    /api/pc           is your PC connected, and when was it last heard from (viewer cookie)
 //   GET    /api/quiet | POST {on, from, to}  quiet hours for phone alerts (hours 0-23 in HQ_TZ; set: viewer login only).
 //                            Alerts in quiet hours wait and come as one message when they end.
-//   POST   /api/login        {password} -> sets the viewer cookie
-//   POST   /api/logout       clears the viewer cookie
+//   POST   /api/login        {password} -> sets the viewer cookie: a session for this device, good for 30 days
+//   POST   /api/logout       clears the viewer cookie and ends this device's session
+//   GET    /api/devices      the devices logged in to the HQ (viewer login); POST /api/devices/revoke {id} or
+//                            {others: true} logs one out, or every device but this one (old-style logins too)
+//   GET    /api/waiting      what's waiting on you, for the phone's approval page (public/approve.html): desks that
+//                            need you, with their lists, and bots that missed a run (viewer cookie)
 //   GET    /api/health       {ok: true}
 //   GET    /api/checkin      WebSocket from scripts/hq_shell.py on your PC (Bearer SHELL_TOKEN)
 //   GET    /api/shell/status can this browser open PowerShell, and is the PC connected?
@@ -34,6 +38,9 @@
 //   POST   /api/limits/:id   {daily_usd: 5} sets a desk's daily spending limit (API prices); {daily_usd: null} removes it.
 //                            Viewer login only: the agent token can't change a limit. Passing one never stops a bot.
 //   POST   /api/checkin?type=money  your P&L ledger's summary, from scripts/money.py (Bearer HQ_TOKEN)
+//   POST   /api/checkin?type=read&what=status|waiting|summary|review|done|reports&id=..|report&n=..
+//                            the same read-only views for scripts on the PC (scripts/chief.py, Bearer HQ_TOKEN):
+//                            /api/checkin is the one path Cloudflare Access lets through. Nothing here writes.
 //   GET    /api/money        that summary plus this month's API spending per bot (viewer cookie)
 //   GET    /api/review       each bot's last 14 days: active days, runs, reports; Active / Light use / Quiet / New
 //   GET    /api/summary      the morning summary: what needs you, missed runs, what ran overnight, new reports
@@ -42,6 +49,9 @@
 //                            runs, restarts or stops one, or reads the end of its log (secrets hidden on the PC)
 //   POST   /api/item         {action: "applied", key}: Mark applied on a listed application (same login checks as
 //                            PowerShell; the PC sets that one tracker row's status to "applied", nothing else)
+//                            {action: "pick", key, decision: "approve" | "decline"}: a GoodPicks draft pick. The PC has
+//                            GoodPicks record it (approved or rejected; never published from here), then the pick
+//                            leaves the desk's list
 //   POST   /api/bet          {ticker, side, price, contracts, fee, label, note, rid}: log a Kalshi bet you placed in your
 //                            P&L ledger on the PC (same login checks as PowerShell). It only logs; it never bets.
 //   POST   /api/open         {path, how: "open" | "reveal"}: opens a file a bot listed (a video, a thumbnail) on your
@@ -85,6 +95,8 @@ const COOKIE = "hq_session";
 const HOOK_THROTTLE_MS = 3_000; // identical hook updates are written at most every 3 s
 const KEEP_STEPS = 15; // recent steps kept per agent
 const KEEP_EVENTS = 500;
+const DONE_DAYS = 30; // the Done page keeps each bot's finished runs this long
+const READY_GAP_MS = 60 * 60_000; // "ready for you" rows: at most one an hour per bot (busy scanners)
 const ALERT_COOLDOWN_MS = 60_000;
 const SUB_DONE_TTL_MS = 10 * 60_000; // finished subagents leave the office after 10 minutes
 const SUB_MAX_AGE_MS = 2 * 3600_000; // subagents with no news for 2 hours are dropped
@@ -133,7 +145,10 @@ export default {
       if (pathname === "/api/checkin" && method === "POST") return await checkin(request, env, url, ctx);
       if (pathname === "/api/status" && method === "GET") return await status(request, env);
       if (pathname === "/api/login" && method === "POST") return await login(request, env);
-      if (pathname === "/api/logout" && method === "POST") return logout();
+      if (pathname === "/api/logout" && method === "POST") return await logout(request, env);
+      if (pathname === "/api/devices" && method === "GET") return await devicesRoute(request, env);
+      if (pathname === "/api/devices/revoke" && method === "POST") return await revokeDevice(request, env, url);
+      if (pathname === "/api/waiting" && method === "GET") return await waitingRoute(request, env);
 
       const del = pathname.match(/^\/api\/agents\/([a-z0-9-]{1,64})$/);
       if (del && method === "DELETE") return await removeAgent(request, env, del[1]);
@@ -153,7 +168,10 @@ export default {
       if (pathname === "/api/summary" && method === "GET") return await summaryRoute(request, env);
       if (pathname === "/api/usage" && method === "GET") return await usageRoute(request, env, url);
       if (pathname === "/api/review" && method === "GET") return await reviewRoute(request, env);
+      if (pathname === "/api/done" && method === "GET") return await doneRoute(request, env, url);
       if (pathname === "/api/money" && method === "GET") return await moneyRoute(request, env);
+      if (pathname === "/api/chief" && method === "GET") return await chiefRoute(request, env);
+      if (pathname === "/api/chief/ask" && method === "POST") return await chiefAsk(request, env, url);
       const lim = pathname.match(/^\/api\/limits\/([a-z0-9-]{1,64})$/);
       if (lim && method === "POST") return await setLimit(request, env, url, lim[1]);
       const seen = pathname.match(/^\/api\/agents\/([a-z0-9-]{1,64})\/seen$/);
@@ -219,6 +237,21 @@ async function ensureSchema(db) {
         ts INTEGER NOT NULL
       )`
     ),
+    // the Done page: every finished run (answered) or error a bot reports, with its note
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS done (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        grp TEXT NOT NULL,
+        system TEXT NOT NULL,
+        status TEXT NOT NULL,
+        message TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        ts INTEGER NOT NULL
+      )`
+    ),
+    db.prepare("CREATE INDEX IF NOT EXISTS done_ts ON done (ts)"),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,7 +305,30 @@ async function ensureSchema(db) {
     ),
     db.prepare("CREATE TABLE IF NOT EXISTS otel_last (k TEXT PRIMARY KEY, v REAL NOT NULL, ts INTEGER NOT NULL)"),
     db.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS login_fails (ip TEXT NOT NULL, ts INTEGER NOT NULL)"),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS chief_asks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        q TEXT NOT NULL,
+        asked INTEGER NOT NULL,
+        device TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'waiting',
+        answer TEXT NOT NULL DEFAULT '',
+        updated INTEGER NOT NULL
+      )`
+    ),
     db.prepare("CREATE TABLE IF NOT EXISTS limits (agent_id TEXT PRIMARY KEY, daily_usd REAL NOT NULL, updated INTEGER NOT NULL)"),
+    // one row per logged-in device (a phone, a PC): its session can be listed and logged out on its own
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY,
+        hash TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        created INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        seen INTEGER NOT NULL DEFAULT 0
+      )`
+    ),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS push_msgs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -297,10 +353,28 @@ async function ensureSchema(db) {
     await db.prepare("ALTER TABLE sessions ADD COLUMN ended INTEGER NOT NULL DEFAULT 0").run();
   }
   await backfillActivity(db);
+  await backfillDone(db);
   schemaReady = true;
 }
 
 // Daily activity starts now, but the events table already holds recent status changes: count those once.
+// The Done page starts with the finished runs and errors the events table still holds (no notes), once,
+// for desks still in the office (sessions and subagents stay out, as they do afterwards).
+async function backfillDone(db) {
+  if (await db.prepare("SELECT 1 FROM meta WHERE k = 'done_since'").first()) return;
+  await db.batch([
+    db.prepare(
+      `INSERT INTO done (agent_id, name, grp, system, status, message, note, ts)
+       SELECT e.agent_id, e.name, a.grp, a.system, e.status, e.message, '', e.ts
+       FROM events e JOIN agents a ON a.id = e.agent_id
+       WHERE e.status IN ('answered', 'error') AND json_extract(a.detail, '$.session') IS NULL
+         AND COALESCE(json_extract(a.detail, '$.kind'), '') != 'subagent' AND NOT EXISTS (SELECT 1 FROM done)
+       ORDER BY e.id`
+    ),
+    db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('done_since', ?)").bind(String(Date.now())),
+  ]);
+}
+
 async function backfillActivity(db) {
   if (await db.prepare("SELECT 1 FROM meta WHERE k = 'activity_since'").first()) return;
   const rows = (await db.prepare("SELECT agent_id, status, ts FROM events").all()).results;
@@ -347,6 +421,9 @@ async function checkin(request, env, url, ctx) {
   if (type === "report") return writeReport(request, env);
   if (type === "otlp") return writeOtlp(request, env, ctx);
   if (type === "money") return writeMoney(request, env);
+  if (type === "read") return readRoute(request, env, url);
+  if (type === "chief") return chiefBot(request, env, url, ctx);
+  if (type === "board") return writeBoard(request, env);
 
   let body;
   try {
@@ -539,15 +616,32 @@ async function checkin(request, env, url, ctx) {
 const CHECKIN_KIND = { working: "say", needs_approval: "ask", answered: "stop", error: "error", idle: "end" };
 const STATUS_TEXT = { working: "Working", needs_approval: "Waiting on you", answered: "Done", error: "Error", idle: "Idle" };
 
+// Read-only views for Chief (scripts/chief.py) and other scripts on the PC, behind the agent token. Each one is
+// the viewer route itself (they accept the agent token too), so what a script reads is what the page shows.
+async function readRoute(request, env, url) {
+  const what = url.searchParams.get("what") || "";
+  const id = (url.searchParams.get("id") || "").toLowerCase();
+  const n = url.searchParams.get("n") || "";
+  if (what === "status") return status(request, env);
+  if (what === "waiting") return waitingRoute(request, env);
+  if (what === "summary") return summaryRoute(request, env);
+  if (what === "review") return reviewRoute(request, env);
+  if (what === "done") return doneRoute(request, env, url);
+  if (what === "reports" && /^[a-z0-9-]{1,64}$/.test(id)) return listReports(request, env, id);
+  if (what === "report" && /^\d{1,12}$/.test(n)) return readReport(request, env, Number(n));
+  return json({ error: "what= status, waiting, summary, review, done, reports (with id=) or report (with n=)" }, 400);
+}
+
 async function status(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   const now = Date.now();
   if (Math.random() < 0.05) await cleanupSessions(env.DB, now, env);
-  const [agents, events, limRows, overRows] = await env.DB.batch([
+  const [agents, events, limRows, overRows, boardRows] = await env.DB.batch([
     env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents ORDER BY grp, name"),
     env.DB.prepare("SELECT agent_id, name, status, message, ts FROM events ORDER BY id DESC LIMIT 60"),
     env.DB.prepare("SELECT agent_id, daily_usd FROM limits"),
     env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE ?").bind(limitKey("%", dayKey(now))),
+    env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'board:%'"),
   ]);
   const overLimit = {};
   for (const r of overRows.results) {
@@ -578,6 +672,7 @@ async function status(request, env) {
     limits: Object.fromEntries(limRows.results.map((l) => [l.agent_id, l.daily_usd])),
     defaultLimit: defaultLimit(env) || null,
     overLimit,
+    boards: Object.fromEntries(boardRows.results.map((r) => [r.k.slice(6), parseDetail(r.v)])),
   });
 }
 
@@ -592,8 +687,19 @@ async function removeAgent(request, env, id) {
   return json({ ok: true, removed: res.meta?.changes ?? 0 });
 }
 
+// Security review, Dec 19 2026: the 600 ms pause slowed one guess at a time, not many sent at once. After
+// LOGIN_MAX_FAILS wrong passwords from one address in LOGIN_WINDOW_MS, that address waits out the window.
+export const LOGIN_MAX_FAILS = 10;
+export const LOGIN_WINDOW_MS = 15 * 60_000;
+
 async function login(request, env) {
   if (!env.VIEW_PASSWORD) return json({ error: "Set the VIEW_PASSWORD secret first." }, 500);
+  const ip = clean(request.headers.get("CF-Connecting-IP") || "unknown", 64);
+  const since = Date.now() - LOGIN_WINDOW_MS;
+  const fails = (await env.DB.prepare("SELECT COUNT(*) AS n FROM login_fails WHERE ip = ? AND ts > ?").bind(ip, since).first())?.n ?? 0;
+  if (fails >= LOGIN_MAX_FAILS) {
+    return json({ error: "Too many wrong passwords. Wait 15 minutes, then try again." }, 429, { "Retry-After": "900" });
+  }
   let password = "";
   try {
     password = String((await request.json()).password ?? "");
@@ -601,19 +707,183 @@ async function login(request, env) {
     /* fall through to the mismatch below */
   }
   if (!safeEqual(password, env.VIEW_PASSWORD)) {
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO login_fails (ip, ts) VALUES (?, ?)").bind(ip, Date.now()),
+      env.DB.prepare("DELETE FROM login_fails WHERE ts < ?").bind(since),
+    ]);
     await new Promise((r) => setTimeout(r, 600)); // slow down guessing
     return json({ error: "That password doesn't match." }, 401);
   }
-  const token = await viewerToken(env.VIEW_PASSWORD);
+  await env.DB.prepare("DELETE FROM login_fails WHERE ip = ?").bind(ip).run();
+  const token = await newDevice(env, request);
   return json({ ok: true }, 200, {
-    "Set-Cookie": `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000`,
+    "Set-Cookie": `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${DEVICE_DAYS * 86400}`,
   });
 }
 
-function logout() {
+async function logout(request, env) {
+  const d = parseDeviceCookie(readCookie(request, COOKIE));
+  if (d && env.DB) {
+    await ensureSchema(env.DB);
+    await env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(d.id).run();
+  }
   return json({ ok: true }, 200, {
     "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`,
   });
+}
+
+// ---------- devices ----------
+// Each login is a session for that one device (a phone, a PC), good for DEVICE_DAYS: the HQ remembers your
+// phone for 30 days, and you can log out any one device from the HQ (Devices) without touching the others.
+// The cookie is v2.<id>.<secret>; only a hash of the secret, tied to the viewer password, is stored, so
+// changing VIEW_PASSWORD logs every device out. Logins from before devices existed (one shared cookie) keep
+// working until you log out "every other device", which ends those too.
+export const DEVICE_DAYS = 30;
+
+function parseDeviceCookie(cookie) {
+  const m = /^v2\.([a-f0-9]{16})\.([A-Za-z0-9_-]{43})$/.exec(String(cookie || ""));
+  return m ? { id: m[1], secret: m[2] } : null;
+}
+
+async function deviceHash(env, secret) {
+  const data = new TextEncoder().encode(`${secret}.${await viewerToken(env.VIEW_PASSWORD)}`);
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function deviceLabel(ua) {
+  const s = String(ua || "");
+  const kind = /iPhone/.test(s) ? "iPhone" : /iPad/.test(s) ? "iPad" : /Android/.test(s) ? "Android phone"
+    : /Windows/.test(s) ? "Windows PC" : /Macintosh/.test(s) ? "Mac" : /Linux/.test(s) ? "Linux computer" : "A device";
+  const app = /Edg\//.test(s) ? "Edge" : /CriOS|Chrome\//.test(s) ? "Chrome" : /FxiOS|Firefox\//.test(s) ? "Firefox"
+    : /Safari\//.test(s) ? "Safari" : /AppleWebKit/.test(s) ? "Home Screen app" : "";
+  return app ? `${kind}, ${app}` : kind;
+}
+
+async function newDevice(env, request) {
+  await ensureSchema(env.DB);
+  const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
+  const id = [...rand(8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  let bin = "";
+  for (const b of rand(32)) bin += String.fromCharCode(b);
+  const secret = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO devices (id, hash, label, created, expires, seen) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(id, await deviceHash(env, secret), deviceLabel(request.headers.get("User-Agent")), now, now + DEVICE_DAYS * 86400_000, now),
+    env.DB.prepare("DELETE FROM devices WHERE expires < ?").bind(now),
+  ]);
+  return `v2.${id}.${secret}`;
+}
+
+// the device row behind this request's cookie, if it is a live device session
+async function deviceFor(request, env) {
+  const d = parseDeviceCookie(readCookie(request, COOKIE));
+  if (!d || !env.DB || !env.VIEW_PASSWORD) return null;
+  await ensureSchema(env.DB);
+  const row = await env.DB.prepare("SELECT id, hash, label, created, expires, seen FROM devices WHERE id = ?").bind(d.id).first();
+  const now = Date.now();
+  if (!row || row.expires < now || !safeEqual(row.hash, await deviceHash(env, d.secret))) return null;
+  if (now - row.seen > 3600_000) await env.DB.prepare("UPDATE devices SET seen = ? WHERE id = ?").bind(now, row.id).run();
+  return row;
+}
+
+async function oldLoginsOff(env) {
+  if (!env.DB) return false;
+  await ensureSchema(env.DB);
+  return (await env.DB.prepare("SELECT v FROM meta WHERE k = 'old_logins'").first())?.v === "off";
+}
+
+async function devicesRoute(request, env) {
+  const me = await deviceFor(request, env);
+  if (!me && !(await isPerson(request, env))) return json({ error: "Log in to the HQ first." }, 401);
+  const rows = (await env.DB.prepare("SELECT id, label, created, expires, seen FROM devices WHERE expires >= ? ORDER BY seen DESC")
+    .bind(Date.now()).all()).results;
+  return json({
+    devices: rows.map((r) => ({ ...r, current: !!me && r.id === me.id })),
+    this_device: me ? { id: me.id, expires: me.expires } : null,
+    old_logins: !(await oldLoginsOff(env)),
+  });
+}
+
+async function revokeDevice(request, env, url) {
+  const denied = await personOnly(request, env, url);
+  if (denied) return denied;
+  const body = await request.json().catch(() => ({}));
+  const me = await deviceFor(request, env);
+  if (body.others === true) {
+    const res = await env.DB.prepare("DELETE FROM devices WHERE id != ?").bind(me?.id || "").run();
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('old_logins', 'off')").run();
+    if (!me) { // asked from an old-style login, which this ends too
+      return json({ ok: true, removed: res.meta?.changes ?? 0, note: "Every device is logged out, this one too. Log in again." },
+        200, { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
+    }
+    return json({ ok: true, removed: res.meta?.changes ?? 0, note: "Every other device is logged out." });
+  }
+  const id = String(body.id || "");
+  if (!/^[a-f0-9]{16}$/.test(id)) return json({ error: "Send {id} or {others: true}." }, 400);
+  const res = await env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(id).run();
+  const self = me?.id === id;
+  return json({ ok: true, removed: res.meta?.changes ?? 0, note: self ? "This device is logged out." : "That device is logged out." },
+    200, self ? { "Set-Cookie": `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` } : {});
+}
+
+// ---------- the phone's approval page ----------
+// GET /api/waiting: desks waiting on you (not Claude Code sessions: those are approved in the session) with
+// their lists, desks with a list you act on (Applications' "To submit"), and scheduled bots that missed a run
+// while the PC was on (Restart from the page).
+async function waitingRoute(request, env) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to the HQ first." }, 401);
+  const now = Date.now();
+  const rows = (await env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents").all()).results;
+  const waiting = [];
+  const missed = [];
+  for (const a of rows) {
+    const d = parseDetail(a.detail);
+    const todo = (d.list?.items || []).filter((it) => it.a && it.k); // e.g. Applications' "To submit", with Mark applied
+    const live = liveState(a, now, env); // as the HQ shows it: an old request goes idle after STICKY_HOURS
+    if ((live === "needs_approval" && a.system !== "Claude Code") || todo.length) {
+      waiting.push({ id: a.id, name: a.name, group: a.grp, status: live, message: a.message, ask: live === "needs_approval" ? d.ask || null : null,
+        list: todo.length ? { title: d.list.title, items: todo } : null, updated: a.updated_at });
+    }
+    const next = d.kind === "subagent" ? 0 : missedRun(a, d, now, env);
+    if (next) missed.push({ id: a.id, name: a.name, next });
+  }
+  waiting.sort((x, y) => y.updated - x.updated);
+  return json({ waiting, missed, now });
+}
+
+// After Approve / Decline on a pick (or Mark applied): the item leaves the desk's list right away. A waiting
+// desk with nothing left goes idle, as Mark seen does; the bot's next check-in reads its own tracker fresh anyway.
+export async function dropItem(env, key, note, done = "All picks reviewed", now = Date.now()) {
+  const rows = (await env.DB.prepare("SELECT id, name, status, message, detail FROM agents").all()).results;
+  let dropped = 0;
+  for (const a of rows) {
+    const detail = parseDetail(a.detail);
+    const asked = Array.isArray(detail.ask?.items) ? detail.ask.items : [];
+    const listed = Array.isArray(detail.list?.items) ? detail.list.items : [];
+    if (!asked.some((it) => it.k === key) && !listed.some((it) => it.k === key)) continue;
+    dropped++;
+    if (listed.length) detail.list = { ...detail.list, items: listed.filter((it) => it.k !== key) };
+    const left = asked.filter((it) => it.k !== key);
+    if (!detail.ask || left.length || Number(detail.ask.more) > 0 || a.status !== "needs_approval") {
+      if (detail.ask) detail.ask = { ...detail.ask, items: left };
+      await env.DB.prepare("UPDATE agents SET detail = ? WHERE id = ?").bind(JSON.stringify(detail), a.id).run();
+    } else {
+      detail.seen = { m: a.message, t: now };
+      delete detail.hold;
+      delete detail.ask;
+      delete detail.alert;
+      const steps = Array.isArray(detail.steps) ? detail.steps : [];
+      detail.steps = [{ t: now, s: "idle", m: done }, ...steps].slice(0, KEEP_STEPS);
+      await env.DB.batch([
+        env.DB.prepare("UPDATE agents SET status = 'idle', message = ?, updated_at = ?, detail = ? WHERE id = ?")
+          .bind(done, now, JSON.stringify(detail), a.id),
+        env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(a.id, a.name, done, now),
+      ]);
+    }
+    await addLog(env.DB, [{ a: a.id, k: "note", t: clean(note, 200) }], now);
+  }
+  return dropped;
 }
 
 // ---------- data ----------
@@ -693,7 +963,21 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
         .bind(dayKey(now), r.id, r.status === "working" ? 1 : 0)
     );
   }
+  // the Done page: a bot finished a run, has something ready for you, or hit an error. Claude Code (and
+  // Codex, Gemini) sessions answer after every turn and subagents after every task, so they stay out; a
+  // ship desk stands for that work. A busy bot's "ready for you" lands at most once an hour.
+  const bot = !same && !detail.session && detail.kind !== "subagent";
+  let finished = bot && (r.status === "answered" || r.status === "error");
+  if (bot && r.status === "needs_approval") {
+    const last = await db.prepare("SELECT ts FROM done WHERE agent_id = ? AND status = 'needs_approval' ORDER BY id DESC LIMIT 1").bind(r.id).first();
+    finished = !last || now - last.ts >= READY_GAP_MS;
+  }
+  if (finished) {
+    stmts.push(db.prepare("INSERT INTO done (agent_id, name, grp, system, status, message, note, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(r.id, r.name, r.grp, r.system, r.status, r.message, String(detail.note || ""), now));
+  }
   await db.batch(stmts);
+  if (finished && Math.random() < 0.05) await db.prepare("DELETE FROM done WHERE ts < ?").bind(now - DONE_DAYS * 86400_000).run();
 
   if (changed && Math.random() < 0.05) {
     await db.prepare(`DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ${KEEP_EVENTS}`).run();
@@ -932,6 +1216,123 @@ async function readReport(request, env, n) {
   const r = await env.DB.prepare("SELECT id, agent_id, ts, title, body FROM reports WHERE id = ?").bind(n).first();
   if (!r) return json({ error: "That report is gone." }, 404);
   return json({ id: r.id, agentId: r.agent_id, ts: r.ts, title: r.title, body: r.body });
+}
+
+// ---------- Ask Chief ----------
+// The owner asks Chief from the HQ's Chief tab or the phone's Approvals page. Only a logged-in device can ask: a
+// question is an instruction to Chief, so no bot (the agent token) can write one. It waits in chief_asks; if the
+// PC is reachable its "AgentHQ - Chief asks" task starts at once (it also checks every 15 minutes), Chief claims
+// it (chief.py asks), answers (chief.py answer), and the answer shows in the HQ and as a phone alert.
+export const ASK_MAX = 1000;
+export const ASKS_WAITING_MAX = 10;
+const ASK_STALE_MS = 30 * 60_000; // claimed but unanswered this long: asked again
+export const ASK_TASK = "AgentHQ - Chief asks";
+
+// the brief without its "# Chief, <stamp>" title or the HQ-REPORT line meant for the desk
+export function briefText(body) {
+  return String(body || "").replace(/^# .*\n+/, "").replace(/^HQ-REPORT:.*$/gm, "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 8000);
+}
+
+async function chiefRoute(request, env) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  const [asks, brief] = await env.DB.batch([
+    env.DB.prepare("SELECT id, q, asked, status, answer, updated FROM chief_asks ORDER BY id DESC LIMIT 20"),
+    env.DB.prepare("SELECT id, ts, title, body FROM reports WHERE agent_id = 'chief' ORDER BY id DESC LIMIT 1"),
+  ]);
+  const b = brief.results[0];
+  return json({ asks: asks.results, brief: b ? { id: b.id, ts: b.ts, title: b.title, body: briefText(b.body) } : null });
+}
+
+async function chiefAsk(request, env, url) {
+  const denied = await personOnly(request, env, url);
+  if (denied) return denied;
+  if (request.headers.get("Origin") !== url.origin) return json({ error: "That page isn't the HQ." }, 403);
+  const body = await request.json().catch(() => ({}));
+  const q = hideSecrets(String(body?.q ?? "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")).trim().slice(0, ASK_MAX);
+  if (!q) return json({ error: "Type a question first." }, 400);
+  const open = (await env.DB.prepare("SELECT COUNT(*) AS n FROM chief_asks WHERE status IN ('waiting', 'working')").first())?.n ?? 0;
+  if (open >= ASKS_WAITING_MAX) return json({ error: `Chief already has ${open} questions to answer. Wait for those first.` }, 429);
+  const now = Date.now();
+  const dev = await deviceFor(request, env);
+  const row = await env.DB.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated) VALUES (?, ?, ?, 'waiting', '', ?) RETURNING id")
+    .bind(q, now, dev?.label || "", now).first();
+  let started = false; // start Chief on the PC now, through the same login checks as Run now
+  const gate = await shellGate(request, env, url).catch(() => ({}));
+  if (gate.email) {
+    try {
+      const res = await relayStub(env).fetch("https://relay/task", {
+        method: "POST", body: JSON.stringify({ action: "run", name: ASK_TASK, email: gate.email }),
+      });
+      started = !!(await res.json())?.ok;
+    } catch {
+      /* the PC is offline: its 15-minute check answers it */
+    }
+  }
+  return json({ ok: true, id: row.id, started,
+    note: started ? "Chief is on it." : "Saved. Chief answers on its next check (every 15 minutes while your PC is on)." });
+}
+
+// POST /api/checkin?type=chief {action: list | claim | answer}: Chief's side (chief.py), with the agent token
+async function chiefBot(request, env, url, ctx) {
+  const body = await request.json().catch(() => ({}));
+  const now = Date.now();
+  const action = String(body?.action || "");
+  if (action === "list" || action === "claim") {
+    const rows = (await env.DB.prepare(
+      "SELECT id, q, asked, status FROM chief_asks WHERE status = 'waiting' OR (status = 'working' AND updated < ?) ORDER BY id"
+    ).bind(now - ASK_STALE_MS).all()).results;
+    if (action === "claim" && rows.length) {
+      await env.DB.batch(rows.map((r) => env.DB.prepare("UPDATE chief_asks SET status = 'working', updated = ? WHERE id = ?").bind(now, r.id)));
+    }
+    return json({ asks: rows });
+  }
+  if (action === "answer") {
+    const id = Number(body.id);
+    const text = block(body.text, 6000, 150);
+    if (!Number.isInteger(id) || !text) return json({ error: "Send {action: answer, id, text}." }, 400);
+    const row = await env.DB.prepare("SELECT id, q FROM chief_asks WHERE id = ?").bind(id).first();
+    if (!row) return json({ error: "No question with that number." }, 404);
+    await env.DB.prepare("UPDATE chief_asks SET status = 'answered', answer = ?, updated = ? WHERE id = ?").bind(text, now, id).run();
+    if (!isQuiet(await quietSettings(env), now, zone)) {
+      const first = text.split("\n").find((l) => l.trim()) || "";
+      background(ctx, pushMessage(env, { title: "Chief answered", body: clip(`${clean(row.q, 80)}: ${clean(first, 120)}`, 180),
+        url: "/?tab=chief", tag: `chief-${id}` }, url.origin));
+    }
+    return json({ ok: true });
+  }
+  return json({ error: "Send {action: list, claim or answer}." }, 400);
+}
+
+// ---------- boards: a project's numbers on a screen in its room ----------
+// POST /api/checkin?type=board {key, data}: GoodPicks's scripts/hq_board.py sends its model board; it's kept in
+// meta as board:<key>, sent with /api/status, and drawn on the screen in that room. Only short text and numbers.
+const BOARD_TONES = new Set(["good", "bad", "warn", "plain"]);
+export function cleanBoard(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const tone = (t) => (BOARD_TONES.has(t) ? t : "plain");
+  const int = (v, lo, hi) => (Number.isInteger(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : null);
+  const out = {
+    title: clean(raw.title, 40) || "Board",
+    updated: Number.isFinite(Number(raw.updated)) ? Number(raw.updated) : Date.now(),
+    headline: redact(raw.headline, 160),
+    tiles: firstN(raw.tiles, 4).map((t) => ({ label: clean(t?.label, 32), value: clean(t?.value, 28), tone: tone(t?.tone) }))
+      .filter((t) => t.label && t.value),
+    lines: firstN(raw.lines, 14).map((l) => (typeof l === "string" ? { t: redact(l, 140), tone: "plain" } : { t: redact(l?.t, 140), tone: tone(l?.tone) }))
+      .filter((l) => l.t),
+  };
+  const p = raw.progress;
+  const of = int(p?.of, 1, 20);
+  if (p && of) out.progress = { label: clean(p.label, 40), done: int(p.done, 0, of) ?? 0, of };
+  return out;
+}
+
+async function writeBoard(request, env) {
+  const body = await request.json().catch(() => null);
+  const key = String(body?.key || "").toLowerCase();
+  const data = cleanBoard(body?.data);
+  if (!/^[a-z0-9-]{1,40}$/.test(key) || !data) return json({ error: "Send {key, data: {title, headline, tiles, lines, progress}}." }, 400);
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(`board:${key}`, JSON.stringify(data)).run();
+  return json({ ok: true });
 }
 
 // ---------- phone alerts (Web Push) ----------
@@ -1230,8 +1631,8 @@ export async function missedWatch(env, now = Date.now()) {
   const sent = await pushMessage(env, {
     title: one ? `${one.a.name} missed its ${at(one.next)} run` : `${missed.length} bots missed a run`,
     body: (one ? "" : `${missed.map((m) => m.a.name).join(", ")}. `)
-      + "Your PC is on, so it has probably stopped. Tap to see it; Read log shows why and Restart starts it again.",
-    url: one ? `/?agent=${encodeURIComponent(one.a.id)}` : "/?tab=checkup",
+      + "Your PC is on, so it has probably stopped. Tap to restart it from your phone.",
+    url: one ? `/approve.html?agent=${encodeURIComponent(one.a.id)}` : "/approve.html", // Restart from the approval page
     tag: "missed",
   }, env.HQ_URL || "https://agent-hq.example");
   await env.DB.batch(missed.map((m) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(`missed:${m.a.id}`, String(m.next))));
@@ -1242,7 +1643,9 @@ export async function missedWatch(env, now = Date.now()) {
 export async function sendPush(env, rec, origin) {
   return pushMessage(env, {
     ...alertMessage(rec),
-    url: rec.id ? `/?agent=${encodeURIComponent(rec.id)}` : "/",
+    url: !rec.id ? "/" : rec.status === "needs_approval" && rec.system !== "Claude Code"
+      ? `/approve.html?agent=${encodeURIComponent(rec.id)}` // the phone's approval page: Approve / Decline there
+      : `/?agent=${encodeURIComponent(rec.id)}`,
     tag: rec.id || "hq",
   }, origin);
 }
@@ -1438,7 +1841,7 @@ const askUrl = (u) => {
 };
 // A waiting bot's "ask": what to do, the things waiting (each a line, a second line and a link) and one
 // main link. Only http(s) links are kept; text is cleaned and secrets hidden like everything else.
-export const ITEM_ACTIONS = ["applied"];
+export const ITEM_ACTIONS = ["applied", "pick"]; // Mark applied; Approve / Decline a GoodPicks pick
 
 // {title, items}: like an ask's items, shown on the card whatever the status (the Applications desk's "To submit")
 export function cleanList(raw) {
@@ -1736,6 +2139,30 @@ export async function botReview(env, now = Date.now()) {
   return { days: REVIEW_DAYS, today, trackingSince, counts, bots };
 }
 
+// GET /api/done?since=<ms>: what the bots finished since then (at most DONE_DAYS back), newest first,
+// with the reports they posted. Viewer only.
+async function doneRoute(request, env, url) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  const now = Date.now();
+  const asked = Number(url.searchParams.get("since"));
+  const since = Math.max(Number.isFinite(asked) && asked > 0 ? asked : now - 86400_000, now - DONE_DAYS * 86400_000);
+  const [runs, reports] = await env.DB.batch([
+    env.DB.prepare("SELECT id, agent_id, name, grp, system, status, message, note, ts FROM done WHERE ts >= ? ORDER BY id DESC LIMIT 2000").bind(since),
+    env.DB.prepare(
+      `SELECT r.id, r.agent_id, r.ts, r.title, a.name, a.grp FROM reports r LEFT JOIN agents a ON a.id = r.agent_id
+       WHERE r.ts >= ? ORDER BY r.id DESC LIMIT 200`
+    ).bind(since),
+  ]);
+  return json({
+    since,
+    keepDays: DONE_DAYS,
+    runs: runs.results.map((x) => ({ id: x.id, agentId: x.agent_id, name: x.name, group: x.grp, system: x.system,
+      status: x.status, message: x.message, note: x.note, ts: x.ts })),
+    reports: reports.results.map((x) => ({ id: x.id, agentId: x.agent_id, name: x.name || x.agent_id, group: x.grp || "",
+      title: x.title, ts: x.ts })),
+  });
+}
+
 async function reviewRoute(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   return json(await botReview(env));
@@ -1821,6 +2248,25 @@ export async function buildSummary(env, now = Date.now()) {
   // once a week (REVIEW_DAY, Friday by default): the 14-day bot review
   if (localTime(now, tz, { weekday: "long" }) === (env.REVIEW_DAY || "Friday")) {
     zone = tz;
+    // the week from the Done page, room by room
+    const week = (await env.DB.prepare("SELECT grp, status, COUNT(*) AS n FROM done WHERE ts >= ? GROUP BY grp, status")
+      .bind(now - 7 * 86400_000).all()).results;
+    if (week.length) {
+      const rooms = new Map();
+      for (const w of week) {
+        const x = rooms.get(w.grp) ?? { answered: 0, needs_approval: 0, error: 0 };
+        x[w.status] = (x[w.status] || 0) + w.n;
+        rooms.set(w.grp, x);
+      }
+      const all = { answered: 0, needs_approval: 0, error: 0 };
+      for (const x of rooms.values()) for (const k of Object.keys(all)) all[k] += x[k] || 0;
+      const bits = (x) => [x.answered && plural(x.answered, "run finished", "runs finished"),
+        x.needs_approval && `${x.needs_approval} ready for you`, x.error && plural(x.error, "error")].filter(Boolean).join(", ");
+      sections.push({ heading: "This week", lines: [
+        `- ${bits(all)} in the last 7 days. The Done page lists each one.`,
+        ...[...rooms].sort((a, b) => a[0].localeCompare(b[0])).map(([g, x]) => `- **${g || "Other"}**: ${bits(x)}`),
+      ] });
+    }
     const rv = await botReview(env, now);
     const c = rv.counts;
     sections.push({ heading: "Weekly bot review", lines: [
@@ -2139,7 +2585,19 @@ async function shellGate(request, env, url) {
   if (origin && origin !== url.origin) return { status: 403, why: "That page isn't the HQ." };
   const login = await accessLogin(request, env);
   if (!login.email) return { status: 403, why: login.why };
-  return { email: login.email };
+  return { email: login.email, aud: login.aud || "" };
+}
+
+// Security review, Dec 19 2026: with SHELL_EMAILS and ACCESS_AUD empty, PowerShell opens for anyone Cloudflare
+// Access lets in, with a login for any application on the same Access team. Say so on the shell, with the values
+// to pin it to (read from the caller's own verified Access login).
+export function shellWarning(env, gate) {
+  const add = [];
+  if (!String(env.SHELL_EMAILS || "").trim()) add.push(`"SHELL_EMAILS": "${gate.email}"`);
+  if (!String(env.ACCESS_AUD || "").trim() && /^[A-Za-z0-9]{16,128}$/.test(gate.aud || "")) add.push(`"ACCESS_AUD": "${gate.aud}"`);
+  if (!add.length) return "";
+  return `Lock PowerShell to you: add ${add.join(" and ")} to "vars" in wrangler.jsonc, then npm run ship. Until then, `
+    + "anyone your Cloudflare Access lets in, for any app on your Access team, can open it.";
 }
 
 async function shellStatus(request, env, url) {
@@ -2151,7 +2609,8 @@ async function shellStatus(request, env, url) {
   } catch {
     /* relay not reachable: report the PC as offline */
   }
-  return json({ ok: true, email: gate.email, pc });
+  const warn = shellWarning(env, gate);
+  return json({ ok: true, email: gate.email, pc, ...(warn ? { warn } : {}) });
 }
 
 async function shellPage(request, env, url) {
@@ -2246,9 +2705,20 @@ async function pcItem(request, env, url) {
   const action = String(body.action || "");
   const key = String(body.key || "");
   if (!ITEM_ACTIONS.includes(action) || !/^[a-f0-9]{16}$/.test(key)) return json({ ok: false, error: "Send {action: applied, key}." }, 400);
+  const decision = String(body.decision || "");
+  if (action === "pick" && decision !== "approve" && decision !== "decline") {
+    return json({ ok: false, error: "Send {action: pick, key, decision: approve or decline}." }, 400);
+  }
   try {
-    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action, key, email: gate.email }) });
-    return json(await res.json());
+    const task = action === "pick" ? { action, key, decision, email: gate.email } : { action, key, email: gate.email };
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify(task) });
+    const answer = await res.json();
+    if (answer?.ok && env.DB) {
+      await ensureSchema(env.DB);
+      if (action === "pick") await dropItem(env, key, answer.note || (decision === "approve" ? "Approved from the HQ" : "Declined from the HQ"));
+      else await dropItem(env, key, answer.note || "Marked applied from the HQ", "Nothing left to mark");
+    }
+    return json(answer);
   } catch {
     return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
   }
@@ -2278,7 +2748,10 @@ async function isViewer(request, env) {
 async function isPerson(request, env) {
   if (!env.VIEW_PASSWORD) return false;
   const cookie = readCookie(request, COOKIE);
-  return !!cookie && safeEqual(cookie, await viewerToken(env.VIEW_PASSWORD));
+  if (!cookie) return false;
+  if (cookie.startsWith("v2.")) return !!(await deviceFor(request, env)); // a device session (see devices)
+  if (await oldLoginsOff(env)) return false;
+  return safeEqual(cookie, await viewerToken(env.VIEW_PASSWORD)); // a login from before device sessions
 }
 
 async function viewerToken(password) {

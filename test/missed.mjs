@@ -53,7 +53,7 @@ assert.equal(await missedWatch(env, next + 31 * MIN), "sent to 0");
 let m = pushes().at(-1);
 assert.match(m.title, /^Money missed its \d{1,2}:\d{2} (AM|PM) run$/);
 assert.match(m.body, /^Your PC is on, so it has probably stopped/);
-assert.equal(m.url, "/?agent=money");
+assert.equal(m.url, "/approve.html?agent=money"); // Restart from the phone
 assert.equal(m.tag, "missed");
 assert.equal(await missedWatch(env, next + 60 * MIN), "none", "once per missed run");
 assert.equal(pushes().length, 1);
@@ -63,13 +63,13 @@ assert.ok(JSON.stringify(sum).includes("Money"), "the morning summary still list
 // it checks in again: fine; then a new run is missed -> a new alert, two at once are one message
 const next2 = Date.now() + 60 * MIN;
 await checkin({ name: "Money", status: "idle", message: "All settled", next_run: next2, schedule: "Hourly" });
-await checkin({ name: "Example bot", status: "answered", message: "autograde_hourly finished", next_run: next2 });
+await checkin({ name: "GoodPicks scheduler", status: "answered", message: "autograde_hourly finished", next_run: next2 });
 assert.equal(await missedWatch(env, next2 - 5 * MIN), "none");
 assert.equal(await missedWatch(env, next2 + 31 * MIN), "sent to 0");
 m = pushes().at(-1);
 assert.equal(m.title, "2 bots missed a run");
-assert.match(m.body, /^Example bot, Money\. Your PC is on/);
-assert.equal(m.url, "/?tab=checkup");
+assert.match(m.body, /^GoodPicks scheduler, Money\. Your PC is on/);
+assert.equal(m.url, "/approve.html"); // lists both, each with Restart
 
 // a bot stuck on "working" past its next run counts too
 const next3 = Date.now() + 60 * MIN;

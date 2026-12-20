@@ -39,49 +39,49 @@ age("plain-bot", 13);
 assert.equal(shown("plain-bot"), "idle");
 
 // with hold: still waiting two days later, and the morning summary lists it
-r = await checkin({ name: "Video pipeline", status: "needs_approval", message: "Ep 0 ready to review: out/final.mp4", hold: true });
+r = await checkin({ name: "My Channel", status: "needs_approval", message: "Ep 0 ready to review: out/final.mp4", hold: true });
 assert.equal(r.status, 200);
-age("video-pipeline", 47);
-assert.equal(shown("video-pipeline"), "needs_approval");
+age("my-channel", 47);
+assert.equal(shown("my-channel"), "needs_approval");
 let sum = await buildSummary(env);
-assert.ok(JSON.stringify(sum).includes("Video pipeline"), "held desk is in the summary");
+assert.ok(JSON.stringify(sum).includes("My Channel"), "held desk is in the summary");
 
 // a bot can't dismiss its own request; a viewer can
-r = await seen("video-pipeline", auth);
+r = await seen("my-channel", auth);
 assert.equal(r.status, 401);
-r = await seen("video-pipeline", { ...viewer, Origin: "https://evil.example" });
+r = await seen("my-channel", { ...viewer, Origin: "https://evil.example" });
 assert.equal(r.status, 403);
-r = await seen("video-pipeline");
+r = await seen("my-channel");
 assert.equal(r.status, 200);
-let a = row("video-pipeline");
+let a = row("my-channel");
 assert.equal(a.status, "idle");
 assert.equal(a.message, "Seen: Ep 0 ready to review: out/final.mp4");
 assert.equal(JSON.parse(a.detail).hold, undefined);
-assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE agent_id = 'video-pipeline' AND status = 'idle'").get().n, 1);
+assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE agent_id = 'my-channel' AND status = 'idle'").get().n, 1);
 
 // the same request again (an hourly check repeating itself) stays quiet: no status change, no alert
-r = await checkin({ name: "Video pipeline", status: "needs_approval", message: "Ep 0 ready to review: out/final.mp4", hold: true });
-a = row("video-pipeline");
+r = await checkin({ name: "My Channel", status: "needs_approval", message: "Ep 0 ready to review: out/final.mp4", hold: true });
+a = row("my-channel");
 assert.equal(a.status, "idle");
 assert.equal(a.message, "Seen: Ep 0 ready to review: out/final.mp4");
 assert.equal(JSON.parse(a.detail).alert, undefined);
-assert.equal(db.prepare("SELECT COUNT(*) AS n FROM log WHERE agent_id = 'video-pipeline' AND kind = 'ask'").get().n, 1, "no new terminal line");
+assert.equal(db.prepare("SELECT COUNT(*) AS n FROM log WHERE agent_id = 'my-channel' AND kind = 'ask'").get().n, 1, "no new terminal line");
 
 // working in between, then the same request: still quiet
-await checkin({ name: "Video pipeline", status: "working", message: "Ep 1: narration (1/4)" });
-await checkin({ name: "Video pipeline", status: "needs_approval", message: "Ep 0 ready to review: out/final.mp4", hold: true });
-assert.equal(row("video-pipeline").status, "idle");
+await checkin({ name: "My Channel", status: "working", message: "Ep 1: narration (1/4)" });
+await checkin({ name: "My Channel", status: "needs_approval", message: "Ep 0 ready to review: out/final.mp4", hold: true });
+assert.equal(row("my-channel").status, "idle");
 
 // something new to see brings it back, held
-await checkin({ name: "Video pipeline", status: "needs_approval", message: "Ep 1 ready to review: out/final.mp4", hold: true });
-a = row("video-pipeline");
+await checkin({ name: "My Channel", status: "needs_approval", message: "Ep 1 ready to review: out/final.mp4", hold: true });
+a = row("my-channel");
 assert.equal(a.status, "needs_approval");
 assert.equal(JSON.parse(a.detail).hold, true);
 assert.equal(JSON.parse(a.detail).seen, undefined);
 
 // any later check-in without hold drops it (Claude Code hooks never set hold)
-await checkin({ name: "Video pipeline", status: "answered", message: "Done" });
-assert.equal(JSON.parse(row("video-pipeline").detail).hold, undefined);
+await checkin({ name: "My Channel", status: "answered", message: "Done" });
+assert.equal(JSON.parse(row("my-channel").detail).hold, undefined);
 
 // marking a desk that isn't waiting changes nothing; an unknown desk is a 404
 await checkin({ name: "Busy bot", status: "working", message: "Scanning" });
@@ -157,7 +157,7 @@ assert.ok(Date.now() - alerted().t < 60_000, "alerts again after two hours");
 const files = cleanAsk({ items: [
   { t: "The video", s: "C:\\Users\\you\\ep00\\out\\final.mp4" },
   { t: "Thumbnail", s: "1280x720", f: "C:\\Users\\you\\ep00\\out\\thumbnail.jpg" },
-  { t: "Acme Bio", s: "Closes Dec 21" },
+  { t: "Insmed", s: "Closes Dec 21" },
   { t: "Bad", f: "/etc/passwd" },
 ] });
 assert.equal(files.items[0].f, "C:\\Users\\you\\ep00\\out\\final.mp4");
@@ -166,8 +166,8 @@ assert.equal(files.items[2].f, undefined);
 assert.equal(files.items[3].f, undefined, "Windows paths only");
 
 // Mark applied: an item keeps its action and key; anything else is dropped
-const acts = cleanAsk({ items: [{ t: "Acme Bio", a: "applied", k: "0123456789abcdef" }, { t: "Bad", a: "delete", k: "0123456789abcdef" }, { t: "Short", a: "applied", k: "12" }] });
-assert.deepEqual(acts.items, [{ t: "Acme Bio", a: "applied", k: "0123456789abcdef" }, { t: "Bad" }, { t: "Short" }]);
+const acts = cleanAsk({ items: [{ t: "Insmed", a: "applied", k: "0123456789abcdef" }, { t: "Bad", a: "delete", k: "0123456789abcdef" }, { t: "Short", a: "applied", k: "12" }] });
+assert.deepEqual(acts.items, [{ t: "Insmed", a: "applied", k: "0123456789abcdef" }, { t: "Bad" }, { t: "Short" }]);
 // a list the card shows whatever the status; a check-in without one clears it
 assert.deepEqual(cleanList({ title: "To submit", items: [{ t: "Acme: Intern", s: "No deadline stated" }] }), { title: "To submit", items: [{ t: "Acme: Intern", s: "No deadline stated" }] });
 assert.equal(cleanList({ title: "Empty", items: [] }), undefined);

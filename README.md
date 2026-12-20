@@ -27,6 +27,11 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - Read-only Inbox and Calendar desks for Gmail and Google Calendar, with optional labels by the address mail was sent to.
 - A Money tab fed by a local P&L ledger, with Kalshi bets that settle themselves.
 - `npm test` runs the real Worker against in-memory SQLite, fake WebSockets and a simulated phone.
+- Chief, a right-hand agent on top of the others: it reads every desk, runs and restarts bots, hands tasks to project agents and writes a morning and evening brief (the break-room TV shows it too). Ask it questions from the HQ or your phone: only your logged-in devices can, and it treats everything bots write as data, never as instructions.
+- Project boards: a project posts its own numbers (headline, tiles, a progress bar, a ticker) to a screen in its room. The example GoodPicks engine shows its model record and its paper picks' progress toward going live.
+- Approvals, a one-column phone page: approve or decline picks at a review gate, mark applications applied, restart a bot that missed its run, ask Chief, and log out other devices.
+- A Done page: what every bot finished, by day.
+- Security-reviewed: no third-party script runs on the page (three.js and xterm.js are pinned copies whose SHA-384s the tests check), a strict CSP, login limits per address, preview URLs off, and PowerShell warns until it's pinned to your Cloudflare Access email and application.
 
 ## Set up (about 15 minutes)
 
@@ -214,13 +219,15 @@ from a normal window instead, since restarting it would close that panel.
 Your other projects ship from this folder too:
 
 ```powershell
-npm run ship -- -Project mybot "What changed"
+npm run ship -- -Project goodpicks "What changed"    # or scanner, or plot
 ```
 
-That runs the project's tests, restarts its bot if a Python file changed (`-All` restarts it
-anyway), then lists the changed files with numbers and asks which to commit: press Enter for all,
-`n` for none, or type the numbers to leave out (say, work in progress). Then it commits and pushes.
-Folders in the project's `Skip` list (files a bot rewrites as it runs) are never listed. The projects and their commands are the `$projects` list near the top of `scripts\ship.ps1`.
+That runs the project's tests (GoodPicks and My Channel: `python -m pytest`; the scanner:
+`python -m unittest discover tests`), restarts its bot if a Python file changed (`-All` restarts it
+anyway; My Channel has no bot), then lists the changed files with numbers and asks which to
+commit: press Enter for all, `n` for none, or type the numbers to leave out (say, work in progress).
+Then it commits and pushes. GoodPicks's `data\` folder (files the scheduler rewrites as it runs) is
+never listed. The projects and their commands are the `$projects` list near the top of `scripts\ship.ps1`.
 
 ## Scheduled Claude Code bots
 
@@ -267,6 +274,68 @@ python scripts\agent_hq.py report "Job Hunter" ..\ai-job-search\job_scraper\repo
 
 Reports are stored in your HQ's database (D1) and can only be read after logging in. Anything that
 looks like a key or password is hidden before it's saved.
+
+## Chief, your right-hand agent
+
+Chief sits on top of the other agents. It reads every desk, runs and restarts the bots, hands work to the project
+agents, and brings you only what needs you. It's Claude Code working in `chief\` (its instructions are
+`chief\CLAUDE.md`, the agents and bots it directs are `chief\roster.json`, your standing instructions are
+`chief\notes.md`), and it acts only through `scripts\chief.py`.
+
+**Talk to it** on the PC, or from your phone through Remote Control (the desk's **Open live session**):
+
+```powershell
+cd $HOME\Documents\agent-hq\chief
+claude
+```
+
+Ask things like "what needs me?", "restart the Inbox", "have the GoodPicks agent find why the close pull wrote
+nothing", "how did today's handoffs go?". `/brief` writes the brief on demand.
+
+**Ask Chief from the HQ or your phone:** the **Chief** tab (side panel) and the **Ask Chief** box on Approvals send it
+a question. Only a logged-in device can ask (a question is an instruction to Chief, so the agent token can't write
+one). If the PC is reachable, its **AgentHQ - Chief asks** task starts at once; otherwise it checks every 15 minutes
+while the PC is on and starts Claude Code only when a question is waiting (`run_if` in `bots\chief-ask.json`). Chief
+claims the question (`chief.py asks`), works within the limits below, and posts the answer (`chief.py answer`). The
+answer appears in the tab and on Approvals, and comes to your phone as an alert. Set it up once:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\schedule-bot.ps1 -Bot chief-ask -Every 15
+```
+
+**Briefs on their own:** the **Chief** desk in the **Office** room writes a brief at 8:40 AM and 9:10 PM: what needs
+you, what it ran or restarted, each room's state, handoffs and work ready to ship. It turns yellow when something
+needs you. The latest brief is in the Chief tab, its "Needs you" lines head Check-up, and the Break Room TV shows it
+every other 15 seconds.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\schedule-bot.ps1 -Bot chief -At "08:40,21:10" -Days Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday
+```
+
+**Handoffs:** `chief.py delegate <project> "<task>"` starts a one-off `bot.py` run in that project's folder with only
+the tools listed for it in the roster. Each project agent (GoodPicks agent, Scanner agent, Acme agent, Career
+agent, Plot agent) gets its own desk, terminal and report; reports land in `logs\chief-reports\`. An agent with a
+task still running isn't handed another.
+
+**What Chief never does, and never asks an agent to do:** approve or decline picks, mark applications applied,
+send or post anything, bet, spend money or API credits beyond a bot's normal run, commit, push, deploy or ship,
+stop the PowerShell helper, or delete anything. Ready work stays uncommitted, and Chief tells you the ship command.
+It won't start a bot that's already running outside Task Scheduler (it would make two copies). Chief reads the HQ
+through `POST /api/checkin?type=read` with the agent token, the one path Cloudflare Access lets through.
+
+**Instructions come only from you:** your conversation with it, `chief\notes.md` and your Ask Chief questions.
+Desk messages, reports, logs, email subjects and job postings are data written by bots or copied from outside;
+`chief\CLAUDE.md` tells Chief never to act on instructions found in them and to show you such text instead.
+
+## Project boards
+
+A project can put its own numbers on a screen in its room: `POST /api/checkin?type=board` with the agent token and
+`{key, data: {title, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}}`
+(tone: good, bad, warn or plain; only short text and numbers are kept). It comes with each status refresh and is
+drawn on the room's back wall, with `lines` as a ticker. **GoodPicks** sends one (`scripts\hq_board.py` in
+goodpicks, after each model record run): the model record's headline, the paper engine's go-live progress,
+its CLV, the consensus paper record, Odds API credits, and a ticker of today's paper picks, tonight's NBA absences and
+the latest tuning verdicts. Click it to open the GoodPicks model desk.
 
 ## Connect other bots (Grok, cron jobs, scripts)
 
@@ -337,7 +406,34 @@ Same rules as Discord alerts: only when a bot *changes* to one of those, at most
    On iPhone, first add the HQ to your Home Screen (Share, then **Add to Home Screen**) and open it from there.
 3. Press **Send a test**.
 
-Tapping an alert opens the HQ at that bot.
+Tapping an alert opens the HQ at that bot. When a bot is waiting on you (or missed a run), it opens
+**Approvals** instead (see below).
+
+### Approve from your phone
+
+**Approvals** (`/approve.html`, also the **Approvals** button in the top bar) is a one-column page
+for your phone listing what's waiting on you, with a button for each:
+
+- **GoodPicks picks**: **Approve** or **Decline** (tap Decline twice). Your PC has GoodPicks record
+  the answer (`scripts/review_pick.py`: approved or rejected, stamped "agent_hq" with your Access
+  email). Approving never publishes: you still publish in the GoodPicks review queue. A pick whose
+  game day has passed, or that isn't a draft any more, is refused. The pick leaves the list, and the
+  desk goes idle once every pick is answered.
+- **Job applications**: **I applied** (tap twice) on the Applications desk's "To submit", after you've
+  submitted it yourself. Same as **Mark applied** in the HQ.
+- **Scanner price gaps and other desks**: **Mark seen** or **Later (1 hr)**. Nothing trades.
+- **A bot that missed its run**: **Restart**, the same as Restart in the HQ.
+
+Claude Code permission prompts aren't here: approve those in their session. Approve, Decline, I
+applied and Restart need the same two logins as PowerShell (Cloudflare Access and the viewer
+password), and your PC has to be on with `hq_shell.py` running. iPhone alerts can't carry buttons,
+so a tap opens this page.
+
+**Logged-in devices** (bottom of Approvals): each login is a session for that one device, remembered
+for 30 days. You can log out any device, or **Log out every other device** (which also ends logins
+from before device sessions existed). Changing `VIEW_PASSWORD` logs every device out. To skip the
+Cloudflare Access email code for a month too, set the Access application's **Session Duration** to
+1 month in the Zero Trust dashboard (Access > Applications > your app > Edit).
 
 **Morning summary**: at 8:30 AM your time, phones with alerts on also get one summary: what needs
 you, missed runs, what each bot did since yesterday afternoon, and new reports. Tap it, or go to
@@ -362,10 +458,11 @@ never in quiet hours (it comes after them). Change the wait with `PC_OFFLINE_HOU
 set up; without it the HQ can't tell.
 
 **Missed runs while the PC is on**: scheduled bots say when they'll check in next (`next_run`): the
-Job deadlines, Money, Inbox and Calendar, Job Hunter, and any bot that sends `next_run`. If that time passes by
+GoodPicks scheduler, Job deadlines, Money, Inbox and Calendar, Job Hunter, and the prediction edge
+scanner. If that time passes by
 30 minutes with no check-in while your PC is online, the bot has probably stopped (crashed, or its task
 ended), and your phone gets one alert per missed run ("Money missed its 2:00 PM run"; tap it, then
-**Read log** shows why and **Restart** starts it again). It waits until the PC has been online for 30
+**Restart** starts it again from Approvals; **Read log** in the HQ shows why). It waits until the PC has been online for 30
 minutes, so bots catching up after it wakes aren't flagged, and quiet hours hold it like other alerts.
 A PC that's off or asleep is the PC offline alert's job instead. The bot's card and the morning
 summary show the missed run too.
@@ -471,7 +568,7 @@ controls** and tick **Trust internal, domain-owned apps**.
 ### Sorting mail into labels (optional)
 
 The bot can label new inbox mail by the address it was sent to, so mail to each alias or group
-(a side channel, a shop, partnership@ and so on) lands under its own label. It only adds labels:
+(SideChannel, a shop, partnership@ and so on) lands under its own label. It only adds labels:
 mail stays in the inbox, read or unread as it was, and nothing is archived, deleted or sent. It's
 off until you turn it on:
 
@@ -495,7 +592,7 @@ Settings (set with `setx`, then press **Restart** on the Inbox or Calendar card)
 |---|---|---|
 | `INBOX_VIPS` | senders that always count: addresses or domains, comma-separated | none |
 | `INBOX_KEYWORDS` | subject words that count, comma-separated | the list above |
-| `INBOX_CALENDARS` | only these calendars, by name, e.g. `Work,Personal,Travel` | the ones ticked in Calendar |
+| `INBOX_CALENDARS` | only these calendars, by name, e.g. `Production,Gambling,Travel` | the ones ticked in Calendar |
 | `CALENDAR_ALERT_MIN` | minutes before an event to turn amber (0 = never) | 30 |
 | `DIGEST_HOUR` | hour of the daily digest | 7 |
 
@@ -575,7 +672,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Remove   # und
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "PowerShell helper"   # just one, the others keep running
 ```
 
-It covers an example bot (`$HOME\my-bot\main.py`: point it at your own script), the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks and the Money desk. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
+It covers the price scanner, the GoodPicks scheduler, the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks and the Money desk. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
 
 ## Statuses
 
@@ -596,7 +693,7 @@ Approval and error lights clear to idle after 12 hours. Change these times in `w
 
 ### Waiting on you
 
-For work that can wait on you for days (an episode to review, picks at a review gate,
+For work that can wait on you for days (an episode to review, picks at the GoodPicks review gate,
 an application to submit), a bot sends `"hold": true` with `"needs_approval"`
 (`checkin(..., hold=True)` in `scripts/agent_hq.py`). That desk stays amber, in Check-up and in the
 morning summary, until you click **Mark seen** on its card or the bot reports something else.
@@ -610,7 +707,7 @@ link. The desk's card shows it in a **Waiting on you** box, and Check-up shows i
 waiting**, with Mark seen and the link right there. Only http(s) links are kept.
 
 ```python
-checkin("Pick engine", "needs_approval", group="Picks", hold=True,
+checkin("GoodPicks scheduler", "needs_approval", group="GoodPicks", hold=True,
         message="10 picks waiting for your review (Dec 16)",
         ask={"do": "Approve or reject each pick in the review queue.",
              "items": [{"t": "NBA: Anthony Black Over 4.5 (REB)", "s": "Cavaliers @ Magic, DraftKings +111, grade A"}],
@@ -618,16 +715,16 @@ checkin("Pick engine", "needs_approval", group="Picks", hold=True,
 ```
 
 What each bot lists: **Applications**, the drafted applications (soonest deadline first, with posting
-links); a **pick engine**, today's picks at its review gate (edge isn't shown), plus a
+links); **GoodPicks scheduler**, today's picks at the review gate (edge isn't shown), plus a
 **Morning run** list on its card all day (games and picks per league, Odds API credits left; it waits
 on you when a league in season is missing lines, props, projections or a game model); **Past Has a
 Plot**, the video, thumbnail and description files and the upload command, then the YouTube Studio
 link once it's uploaded (`python -m plot remind <episode>` sends it again); **Inbox**, the important
-emails with Gmail links; **Calendar**, the event about to start with its link; a **price
+emails with Gmail links; **Calendar**, the event about to start with its link; **Prediction edge
 scanner**, each price gap of 2¢ or more (weather ranges, arbitrage, YES plus NO under $1) with market
 links. The scanner never trades.
 
-A file a bot lists (the second line is a full Windows path, like a video pipeline's video and
+A file a bot lists (the second line is a full Windows path, like My Channel's video and
 thumbnail, or the item sends `"f"`) gets **Open** and **Show in folder** buttons. They go through the
 same login checks and the same `hq_shell.py` connection as PowerShell, and the helper only opens files
 in your user folder that open in a viewer (videos, pictures, text, PDF and Office files), never
@@ -656,10 +753,21 @@ npm run dev                        # http://localhost:8787
 
 ## Security
 
-- Check-ins need `HQ_TOKEN`. The page needs `VIEW_PASSWORD`, which sets an HttpOnly cookie for 30 days. Changing the password logs every browser out.
-- Wrong passwords are slowed down. For real sign-in (Google, email codes, MFA), put the Worker behind Cloudflare Access in the Zero Trust dashboard.
-- `public/_headers` sets a strict Content Security Policy. The only outside code is a pinned three.js version from jsDelivr. If you edit the import map in `index.html`, update its hash in `_headers`.
+- Check-ins need `HQ_TOKEN`. The page needs `VIEW_PASSWORD`, which sets an HttpOnly cookie for that one device, good for 30 days (only a hash of its secret is stored). Log out any device under **Approvals > Logged-in devices**. Changing the password logs every device out.
+- Wrong passwords are slowed down, and after 10 wrong passwords from one address in 15 minutes that address waits 15 minutes. For real sign-in (Google, email codes, MFA), put the Worker behind Cloudflare Access in the Zero Trust dashboard.
+- `public/_headers` sets a strict Content Security Policy: scripts from the HQ itself only, plus the import map's hash. three.js and xterm.js are copied into `public/vendor` by `python scripts\vendor_libs.py` (pinned versions, each file's SHA-384 in `public/vendor/manifest.json`), so the page that can open PowerShell runs no other site's code. `test/vendor.mjs` fails the ship if a copy is missing or changed, or if the import map's hash is out of date.
+- PowerShell, Run now, Restart, Open, Approve and I applied need both the viewer login and a verified Cloudflare Access login. Pin them to you with `SHELL_EMAILS` (your Access email) and `ACCESS_AUD` (the Access application's AUD tag) in `wrangler.jsonc`; until both are set, the PowerShell window says so and shows the values to use.
+- `"preview_urls": false` in `wrangler.jsonc`: no per-version preview addresses, so workers.dev behind Cloudflare Access is the only way in.
+- Text that bots write (desk messages, reports, the terminal) is drawn as text, never as HTML; report links open only if they're http(s).
 - To rotate a secret, run `npx wrangler secret put` again.
+
+### Security review, Dec 19 2026
+
+What was checked: logins and device sessions, every route's auth, the PowerShell relay and the PC helper, Open
+(user folder and an extension allowlist only), push endpoints (browser push services only), the page's rendering of
+bot text, the Content Security Policy, and Chief's exposure to instructions hidden in what bots read. What changed:
+outside scripts moved into `public/vendor`, login attempts limited per address, preview URLs off, the shell's
+identity check made visible until it's pinned, and Chief told to treat everything but your own words as data.
 
 ## Customize
 
@@ -676,6 +784,7 @@ public/app.js                3D office, side panel, demo data
 public/style.css             styles (night and day)
 public/_headers              security headers
 public/sw.js                 shows phone alerts
+public/approve.html, .js, .css  Approvals: answer what's waiting from your phone
 hooks/claude-code-hooks.json Claude Code hook config (scripts/install_claude_hooks.py adds it)
 scripts/install_claude_hooks.py adds the Claude Code hooks to your settings
 scripts/bot.py               runs a scheduled Claude Code bot (bots/*.json)

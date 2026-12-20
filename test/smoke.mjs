@@ -53,7 +53,7 @@ assert.deepEqual(await r.json(), { ok: true, id: "kalshi-scanner" });
 const hook = (event, extra = {}, qs = "") =>
   call("/api/checkin" + qs, {
     method: "POST", headers: auth,
-    body: JSON.stringify({ session_id: "s1", cwd: "C:\\Users\\drew\\agent-hq", hook_event_name: event, prompt: "SECRET PROMPT TEXT", ...extra }),
+    body: JSON.stringify({ session_id: "s1", cwd: "C:\\Users\\you\\agent-hq", hook_event_name: event, prompt: "SECRET PROMPT TEXT", ...extra }),
   });
 r = await hook("UserPromptSubmit");
 assert.equal(r.status, 204);
@@ -78,6 +78,21 @@ assert.equal(r.status, 401);
 r = await call("/api/login", { method: "POST", body: JSON.stringify({ password: "view-secret" }) });
 assert.equal(r.status, 200);
 const setCookie = r.headers.get("Set-Cookie");
+// security review, Dec 19 2026: 10 wrong passwords from one address in 15 minutes and it waits, even with the right one
+{
+  const ip = (a) => ({ "CF-Connecting-IP": a });
+  for (let i = 0; i < 10; i++) env.DB.db.prepare("INSERT INTO login_fails (ip, ts) VALUES (?, ?)").run("203.0.113.9", Date.now());
+  env.DB.db.prepare("INSERT INTO login_fails (ip, ts) VALUES (?, ?)").run("198.51.100.7", Date.now() - 16 * 60_000);
+  let lr = await call("/api/login", { method: "POST", headers: ip("203.0.113.9"), body: JSON.stringify({ password: "view-secret" }) });
+  assert.equal(lr.status, 429);
+  assert.equal(lr.headers.get("Retry-After"), "900");
+  lr = await call("/api/login", { method: "POST", headers: ip("198.51.100.7"), body: JSON.stringify({ password: "wrong" }) });
+  assert.equal(lr.status, 401, "another address, and old failures don't count");
+  assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM login_fails WHERE ip = '198.51.100.7'").get().n, 1, "old rows are swept");
+  lr = await call("/api/login", { method: "POST", headers: ip("198.51.100.7"), body: JSON.stringify({ password: "view-secret" }) });
+  assert.equal(lr.status, 200);
+  assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM login_fails WHERE ip = '198.51.100.7'").get().n, 0, "a right password clears them");
+}
 assert.match(setCookie, /HttpOnly; Secure; SameSite=Strict/);
 const cookie = setCookie.split(";")[0];
 
@@ -93,11 +108,25 @@ assert.equal(byId["cc-agent-hq"].group, "Dev sessions");
 assert.equal(byId["cc-agent-hq"].state, "needs_approval");
 assert.equal(byId["cc-agent-hq"].message, 'Wants to use Bash: curl -H "Authorization: Bearer [hidden]" https://example.com');
 const det = byId["cc-agent-hq"].detail;
-assert.equal(det.folder, "C:\\Users\\drew\\agent-hq");
+assert.equal(det.folder, "C:\\Users\\you\\agent-hq");
 assert.equal(det.session, "s1");
 assert.equal(det.tool, "Bash");
 assert.deepEqual(det.steps.map((x) => x.s), ["needs_approval", "working", "working"]);
 assert.equal(byId["kalshi-scanner"].detail.steps.length, 1);
+
+// boards (Dec 19 2026): a project's numbers for the screen in its room, sent with the status
+r = await call("/api/checkin?type=board", { method: "POST", headers: auth, body: JSON.stringify({ key: "goodpicks", data: {
+  title: "GoodPicks model", headline: "Model v1.6.0 3-1-0", tiles: [{ label: "CLV", value: "+1.2% on 4", tone: "good" }],
+  lines: ["Tonight: Jaylen Brown out", { t: "Paper: Tatum Over 27.5", tone: "warn" }], progress: { label: "Go-live checks", done: 2, of: 4 } } }) });
+assert.equal(r.status, 200);
+assert.equal((await call("/api/checkin?type=board", { method: "POST", headers: auth, body: JSON.stringify({ key: "Bad Key!", data: {} }) })).status, 400);
+assert.equal((await call("/api/checkin?type=board", { method: "POST", body: JSON.stringify({ key: "x", data: {} }) })).status, 401);
+{
+  const board = (await (await call("/api/status", { headers: { Cookie: cookie } })).json()).boards.goodpicks;
+  assert.equal(board.headline, "Model v1.6.0 3-1-0");
+  assert.deepEqual(board.progress, { label: "Go-live checks", done: 2, of: 4 });
+  assert.deepEqual(board.lines.map((l) => [l.t, l.tone]), [["Tonight: Jaylen Brown out", "plain"], ["Paper: Tatum Over 27.5", "warn"]]);
+}
 
 // a check-in without a detail note clears the previous note
 await call("/api/checkin", { method: "POST", headers: auth, body: JSON.stringify({ name: "Noted", status: "error", message: "x", detail: "Failed: step one" }) });
@@ -215,7 +244,7 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   const env6 = { ...env, DB: new D1() };
   _resetSchemaForTests();
   const hookAt = (event, extra = {}) => worker.fetch(new Request(base + "/api/checkin", { method: "POST", headers: auth,
-    body: JSON.stringify({ session_id: "s9", cwd: "C:\\Users\\drew\\school", hook_event_name: event, ...extra }) }), env6);
+    body: JSON.stringify({ session_id: "s9", cwd: "C:\\Users\\you\\school", hook_event_name: event, ...extra }) }), env6);
   const statusOf = async () => (await (await worker.fetch(new Request(base + "/api/status", { headers: auth }), env6)).json()).agents;
 
   await hookAt("UserPromptSubmit");
@@ -324,15 +353,15 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   const env8 = { ...env, DB: new D1() };
   _resetSchemaForTests();
   const gm = (event, extra = {}) => worker.fetch(new Request(base + "/api/checkin?system=Gemini", { method: "POST", headers: auth,
-    body: JSON.stringify({ session_id: "g1", cwd: "C:\\Users\\you\\stats-engine", hook_event_name: event, ...extra }) }), env8);
-  const now = async () => (await (await worker.fetch(new Request(base + "/api/status", { headers: auth }), env8)).json()).agents.find((x) => x.id === "gemini-stats-engine");
+    body: JSON.stringify({ session_id: "g1", cwd: "C:\\Users\\you\\goodpicks", hook_event_name: event, ...extra }) }), env8);
+  const now = async () => (await (await worker.fetch(new Request(base + "/api/status", { headers: auth }), env8)).json()).agents.find((x) => x.id === "gemini-goodpicks");
   await gm("UserPromptSubmit", { hq_ts: Date.now() });
   let a = await now();
-  assert.equal(a.name, "Gemini: stats-engine");
+  assert.equal(a.name, "Gemini: goodpicks");
   assert.equal(a.system, "Gemini");
   await gm("PreToolUse", { tool_name: "run_shell_command", tool_input: { command: "python scheduler.py --run" }, hq_ts: Date.now() + 1 });
   assert.equal((await now()).message, "Using run_shell_command: python scheduler.py --run");
-  await gm("PreToolUse", { tool_name: "read_file", tool_input: { absolute_path: "C:\\Users\\you\\stats-engine\\src\\odds.py" }, hq_ts: Date.now() + 2 });
+  await gm("PreToolUse", { tool_name: "read_file", tool_input: { absolute_path: "C:\\Users\\you\\goodpicks\\src\\odds.py" }, hq_ts: Date.now() + 2 });
   assert.match((await now()).message, /^Using read_file: .*odds\.py$/);
   await gm("PermissionRequest", { tool_name: "run_shell_command", hq_ts: Date.now() + 3 });
   assert.equal((await now()).state, "needs_approval");
@@ -347,8 +376,11 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   const go = (path, init = {}) => worker.fetch(new Request(base + path, init), env9);
   const cc = (event, extra = {}) => go("/api/checkin", { method: "POST", headers: auth,
     body: JSON.stringify({ session_id: "s9", cwd: "C:\\Users\\you\\agent-hq", hook_event_name: event, prompt: "PRIVATE PROMPT", ...extra }) });
+  // a login belongs to its own database (each device's session is a row), so log in to this one
+  const cookie9 = (await go("/api/login", { method: "POST", body: JSON.stringify({ password: "view-secret" }) }))
+    .headers.get("Set-Cookie").split(";")[0];
   const lines = async (id, after = 0) => {
-    const res = await go(`/api/log/${id}${after ? `?after=${after}` : ""}`, { headers: { Cookie: cookie } });
+    const res = await go(`/api/log/${id}${after ? `?after=${after}` : ""}`, { headers: { Cookie: cookie9 } });
     assert.equal(res.status, 200);
     return (await res.json()).lines;
   };
@@ -441,8 +473,8 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
 
   // Remote Control: the session's live link comes in a header and goes away when the session ends
   const rcHook = (event, remote) => go("/api/checkin", { method: "POST", headers: { ...auth, "X-HQ-Remote": remote },
-    body: JSON.stringify({ session_id: "s5", cwd: "C:\\Users\\you\\pick-engine", hook_event_name: event }) });
-  const rcNow = async () => (await (await go("/api/status", { headers: auth })).json()).agents.find((x) => x.id === "cc-pick-engine").detail.rc;
+    body: JSON.stringify({ session_id: "s5", cwd: "C:\\Users\\you\\goodpicks", hook_event_name: event }) });
+  const rcNow = async () => (await (await go("/api/status", { headers: auth })).json()).agents.find((x) => x.id === "cc-goodpicks").detail.rc;
   await rcHook("UserPromptSubmit", "$CLAUDE_CODE_BRIDGE_SESSION_ID");
   assert.equal(await rcNow(), undefined, "an unfilled variable isn't a link");
   await rcHook("UserPromptSubmit", "cse_01ABCdefGHI");
@@ -450,7 +482,7 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   await rcHook("Stop", "");
   assert.equal(await rcNow(), "session_01ABCdefGHI", "kept between events");
   await rcHook("SessionEnd", "");
-  assert.ok(!(await (await go("/api/status", { headers: auth })).json()).agents.some((x) => x.id === "cc-pick-engine"), "a closed session leaves the office");
+  assert.ok(!(await (await go("/api/status", { headers: auth })).json()).agents.some((x) => x.id === "cc-goodpicks"), "a closed session leaves the office");
   assert.equal((await import("../src/index.js")).remoteId("bad id; rm -rf"), "");
 
   // TERMINAL=false stores nothing

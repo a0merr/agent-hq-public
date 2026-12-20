@@ -25,7 +25,7 @@ const RESTING = new Set(["idle", "no_update"]); // dimmed, name tag hidden until
 const BREAK_MAX = 3; // idle robots on a break at once (no_update robots always wait in the break room)
 const BREAK_MS = 3 * 60_000; // who is on break changes every 3 minutes
 const ROOM_COLORS = ["#14b8a6", "#f97316", "#6366f1", "#eab308", "#ec4899", "#3b82f6", "#22c55e", "#a855f7"];
-const SYSTEM_COLORS = { "claude code": "#fb923c", claude: "#f5c9a3", codex: "#4ade80", gemini: "#8ab4f8", grok: "#e5e7eb", python: "#93c5fd", elevenlabs: "#c4b5fd" };
+const SYSTEM_COLORS = { "claude code": "#fb923c", claude: "#f5c9a3", codex: "#4ade80", git: "#fca5a5", gemini: "#8ab4f8", grok: "#e5e7eb", python: "#93c5fd", elevenlabs: "#c4b5fd" };
 const systemColor = (s) => SYSTEM_COLORS[String(s).toLowerCase()] ?? "#cbd5e1";
 const HANDOFF_HEX = "#c084fc"; // glowing line between a session and its subagents
 const isSub = (a) => a?.detail?.kind === "subagent";
@@ -422,7 +422,7 @@ function canvasScreen(parent, cx, cy, z, pw, ph, cw, chh) {
   const plane = new THREE.Mesh(new THREE.PlaneGeometry(pw, ph), mat);
   plane.position.set(cx, cy, z);
   parent.add(plane);
-  return { canvas, tex, g: canvas.getContext("2d") };
+  return { canvas, tex, g: canvas.getContext("2d"), mat, plane };
 }
 const font = (weight, px) => `${weight} ${px}px Inter, 'Segoe UI', sans-serif`;
 
@@ -440,6 +440,7 @@ function buildBreakRoom(parent, d) {
   block(parent, M.dark, 3.2, 0.2, 2.6, 0.08, 1.05, 0.85);
   tvScreen = canvasScreen(parent, 4.5, 1.475, 0.3, 2.4, 0.71, 512, 152); // live counts, see drawTv
   tvScreen.key = "";
+  clickScreens.push({ mesh: tvScreen.plane, tab: "tab-checkup" }); // click the TV: Check-up
   drawTv();
   // bookshelf against the back wall, left of the TV
   const sx = 0.8, sz = 0.45, sw = 2.0;
@@ -564,6 +565,7 @@ function buildDepartment(parent, x, z, d, name, color, members) {
   const back = new THREE.MeshStandardMaterial({ color: 0x0b1424, roughness: 0.8 });
   block(parent, back, x + 0.45, z + 0.43, DW - 0.9, 0.12, 0, 1.0); // glass partition at the back
   if (/^money$/i.test(name)) buildMoneyScreen(parent, x, z);
+  if (/^goodpicks$/i.test(name)) buildBoardScreen(parent, x, z, "goodpicks");
   // every slot gets a desk, so a room with one robot still looks like a working office
   const slots = Math.max(members.length, deskRows(d) * 3);
   const spare = new THREE.Color(color).multiplyScalar(0.55); // empty desks' chairs, a shade darker
@@ -584,18 +586,24 @@ function buildDepartment(parent, x, z, d, name, color, members) {
 
 let tvScreen = null;
 let moneyScreen = null;
+let clickScreens = []; // { mesh, tab }: screens you can click to open a side-panel tab
+// Chief's tab: its latest brief and your questions (GET /api/chief); here because the TV reads it too
+const chiefView = { data: null, at: 0, error: "", note: "", sending: false, key: "" };
 
 // The TV: how many robots are working, waiting on you, done and broken, and who needs you. Redrawn on each
 // refresh and once a minute for the clock.
+// Every other 15 seconds, when Chief has written one, it shows Chief's latest brief instead.
 function drawTv() {
   if (!tvScreen) return;
+  const brief = chiefView.data?.brief;
+  if (brief && Math.floor(Date.now() / 15_000) % 2 === 1) return drawTvBrief(brief);
   const list = app.agents.filter((a) => !isSub(a));
   const count = (st) => list.filter((a) => stateOf(a) === st).length;
   const cells = [["working", "Working"], ["needs_approval", "Waiting"], ["answered", "Done"], ["error", "Error"]].map(([st, label]) => [st, label, count(st)]);
   const waiting = list.filter((a) => stateOf(a) === "needs_approval").map((a) => nameOf(a));
   const now = new Date();
   const time = now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  const key = JSON.stringify([cells, waiting, time]);
+  const key = JSON.stringify(["office", cells, waiting, time]);
   if (key === tvScreen.key) return;
   tvScreen.key = key;
   const { g, canvas: c, tex } = tvScreen;
@@ -627,6 +635,42 @@ function drawTv() {
   tex.needsUpdate = true;
 }
 
+// Chief's brief on the TV: its "Needs you" lines (or its first lines), as many as fit
+function briefLines(body, n = 3) {
+  const lines = String(body || "").split("\n").map((l) => l.replace(/[*`_#>]/g, "").replace(/^\s*[-+]\s*/, "").trim()).filter(Boolean);
+  const at = lines.findIndex((l) => /^needs you/i.test(l));
+  const pick = at >= 0 ? lines.slice(at).map((l, i) => (i === 0 ? l.replace(/^needs you\s*[-:]?\s*/i, "") : l)).filter(Boolean) : lines;
+  const end = pick.findIndex((l, i) => i > 0 && /^(i handled|agents|handoffs|ready to ship|week in review)\b/i.test(l));
+  return (end > 0 ? pick.slice(0, end) : pick).slice(0, n);
+}
+function drawTvBrief(brief) {
+  const lines = briefLines(brief.body);
+  const when = new Date(brief.ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const key = JSON.stringify(["brief", brief.id, lines]);
+  if (key === tvScreen.key) return;
+  tvScreen.key = key;
+  const { g, canvas: c, tex } = tvScreen;
+  g.fillStyle = "#0b0f1f";
+  g.fillRect(0, 0, c.width, c.height);
+  g.textBaseline = "alphabetic";
+  g.font = font(700, 15);
+  g.fillStyle = "#c4b5fd";
+  g.fillText("CHIEF'S BRIEF", 16, 24);
+  g.textAlign = "right";
+  g.fillStyle = "#94a3b8";
+  g.fillText(when, c.width - 16, 24);
+  g.textAlign = "left";
+  g.font = font(600, 17);
+  (lines.length ? lines : ["Nothing needs you"]).forEach((l, i) => {
+    let t = l;
+    while (g.measureText(t).width > c.width - 32 && t.length > 8) t = t.slice(0, -2);
+    if (t !== l) t = t.replace(/.$/, "\u2026");
+    g.fillStyle = i === 0 ? "#e2e8f0" : "#94a3b8";
+    g.fillText(t, 16, 58 + i * 32);
+  });
+  tex.needsUpdate = true;
+}
+
 // The Money room's board: this month's and all-time net, bets won-lost and open bets from your P&L
 // ledger (GET /api/money, refreshed every 5 minutes), with a ticker of systems, open bets and results.
 function buildMoneyScreen(parent, x, z) {
@@ -636,6 +680,8 @@ function buildMoneyScreen(parent, x, z) {
     tick: canvasScreen(parent, x + 5, 1.17, z + 0.54, 6.0, 0.28, 4096, 48),
     key: "",
   };
+  moneyScreen.room = { x, z };
+  for (const part of [moneyScreen.head, moneyScreen.tick]) clickScreens.push({ mesh: part.plane, tab: "tab-money" }); // click the board: Money
   const tt = moneyScreen.tick.tex;
   tt.wrapS = THREE.RepeatWrapping;
   tt.repeat.x = (48 * (6.0 / 0.28)) / 4096; // show the canvas at its true aspect, about a quarter at a time
@@ -646,7 +692,8 @@ const bigMoney = (c) => `${c > 0 ? "+" : c < 0 ? "\u2212" : ""}$${Math.round(Mat
 function drawMoneyScreen() {
   if (!moneyScreen) return;
   const m = moneyView.data?.money;
-  const key = m ? JSON.stringify([m.updated, m.monthTotal, m.allTotal, m.open.length, m.recent.length]) : `none:${moneyView.error}`;
+  const fl = moneyScreen.flash;
+  const key = (m ? JSON.stringify([m.updated, m.monthTotal, m.allTotal, m.open.length, m.recent.length]) : `none:${moneyView.error}`) + (fl ? `|${fl.text}|${fl.sub}` : "");
   if (key === moneyScreen.key) return;
   moneyScreen.key = key;
   const tone = (n) => (n > 0 ? "#4ade80" : n < 0 ? "#f87171" : "#e2e8f0");
@@ -680,6 +727,20 @@ function drawMoneyScreen() {
     g.fillStyle = "#34d399";
     g.fillText("P&L LEDGER", 40, 206);
   }
+  if (fl) { // a bet just settled: its result across the board for a few seconds
+    g.fillStyle = "#03140f";
+    g.fillRect(0, 0, c.width, c.height);
+    g.fillStyle = fl.color;
+    g.fillRect(0, 0, c.width, 10);
+    g.fillRect(0, c.height - 10, c.width, 10);
+    g.textAlign = "center";
+    g.font = font(900, 92);
+    g.fillText(fl.text, c.width / 2, 130, c.width - 60);
+    g.font = font(600, 30);
+    g.fillStyle = "#cbd5e1";
+    g.fillText(fl.sub, c.width / 2, 188, c.width - 60);
+    g.textAlign = "left";
+  }
   tex.needsUpdate = true;
   // the ticker: one strip of items, repeated (and squeezed a little) to fill the canvas exactly, so it loops
   const tk = moneyScreen.tick;
@@ -712,6 +773,204 @@ function drawMoneyScreen() {
   }
   tg.setTransform(1, 0, 0, 1, 0, 0);
   tk.tex.needsUpdate = true;
+}
+
+// ---------- project boards: a project's own numbers on a screen in its room ----------
+// GoodPicks's scripts/hq_board.py sends its model board (POST /api/checkin?type=board); it comes with each
+// status refresh as app.boards. Clicking the board opens the GoodPicks model desk.
+let boardScreens = {};
+const BOARD_TONE = { good: "#4ade80", bad: "#f87171", warn: "#fbbf24", plain: "#e2e8f0" };
+function buildBoardScreen(parent, x, z, key) {
+  block(parent, M.dark, x + 1.9, z + 0.43, 6.2, 0.1, 1.0, 1.75);
+  const s = {
+    head: canvasScreen(parent, x + 5, 1.98, z + 0.54, 6.0, 1.36, 1024, 232),
+    tick: canvasScreen(parent, x + 5, 1.17, z + 0.54, 6.0, 0.28, 4096, 48),
+    key: "",
+  };
+  boardScreens[key] = s;
+  for (const part of [s.head, s.tick]) clickScreens.push({ mesh: part.plane, agent: "goodpicks-model", tab: "tab-team" });
+  s.tick.tex.wrapS = THREE.RepeatWrapping;
+  s.tick.tex.repeat.x = (48 * (6.0 / 0.28)) / 4096;
+  drawBoardScreens();
+}
+function clipText(g, text, w) {
+  let t = String(text || "");
+  if (g.measureText(t).width <= w) return t;
+  while (t.length > 4 && g.measureText(`${t}\u2026`).width > w) t = t.slice(0, -1);
+  return `${t}\u2026`;
+}
+function drawBoardScreens() {
+  for (const [key, s] of Object.entries(boardScreens)) {
+    const b = app.boards?.[key];
+    const k = JSON.stringify(b || null);
+    if (k === s.key) continue;
+    s.key = k;
+    const { g, canvas: c, tex } = s.head;
+    g.fillStyle = "#140f03";
+    g.fillRect(0, 0, c.width, c.height);
+    g.textBaseline = "alphabetic";
+    if (!b) {
+      g.font = font(700, 40);
+      g.fillStyle = "#94a3b8";
+      g.fillText("Waiting for GoodPicks's model board", 40, 132);
+    } else {
+      g.font = font(700, 22);
+      g.fillStyle = "#fbbf24";
+      g.fillText(String(b.title || key).toUpperCase(), 40, 40);
+      g.textAlign = "right";
+      g.fillStyle = "#94a3b8";
+      g.fillText(`updated ${ago(b.updated)} ago`, c.width - 40, 40);
+      g.textAlign = "left";
+      g.font = font(700, 28);
+      g.fillStyle = "#f8fafc";
+      g.fillText(clipText(g, b.headline, c.width - 80), 40, 80);
+      (b.tiles || []).forEach((t, i) => {
+        const x = 40 + i * 248;
+        g.font = font(600, 21);
+        g.fillStyle = "#94a3b8";
+        g.fillText(clipText(g, t.label, 228), x, 122);
+        g.font = font(800, 40);
+        g.fillStyle = BOARD_TONE[t.tone] || BOARD_TONE.plain;
+        g.fillText(clipText(g, t.value, 228), x, 166);
+      });
+      if (b.progress) {
+        const { done, of, label } = b.progress;
+        g.font = font(600, 20);
+        g.fillStyle = "#94a3b8";
+        g.fillText(`${label || "Progress"}: ${done} of ${of}`, 40, 210);
+        const x0 = 380, w = c.width - 40 - x0, seg = w / of;
+        for (let i = 0; i < of; i++) {
+          g.fillStyle = i < done ? "#4ade80" : "#3f3a26";
+          g.fillRect(x0 + i * seg + 3, 194, seg - 6, 18);
+        }
+      }
+    }
+    tex.needsUpdate = true;
+    const tk = s.tick;
+    const tg = tk.g;
+    const items = (b?.lines?.length ? b.lines : [{ t: b ? "Nothing new tonight" : "No board yet", tone: "plain" }])
+      .map((l) => [l.t, l.tone === "plain" ? "#cbd5e1" : BOARD_TONE[l.tone]]);
+    tg.setTransform(1, 0, 0, 1, 0, 0);
+    tg.fillStyle = "#0b0802";
+    tg.fillRect(0, 0, tk.canvas.width, tk.canvas.height);
+    tg.font = font(700, 26);
+    tg.textBaseline = "middle";
+    const gap = 70;
+    const unit = items.reduce((w, [text]) => w + tg.measureText(text).width + gap, 0) || 1;
+    const reps = Math.max(1, Math.round(tk.canvas.width / unit));
+    tg.setTransform(tk.canvas.width / (reps * unit), 0, 0, 1, 0, 0);
+    let x = 0;
+    for (let r = 0; r < reps; r++) {
+      for (const [text, color] of items) {
+        tg.fillStyle = color;
+        tg.fillText(text, x, 25);
+        x += tg.measureText(text).width;
+        tg.fillStyle = "#5c4a13";
+        tg.fillText("\u25c6", x + gap / 2 - 8, 25);
+        x += gap;
+      }
+    }
+    tg.setTransform(1, 0, 0, 1, 0, 0);
+    tk.tex.needsUpdate = true;
+  }
+}
+
+// ---------- bet celebrations ----------
+// When a bet in your P&L ledger settles, the Money board shows the result for 8 seconds; a win also bursts
+// confetti over the room. Bets already settled when the page first sees them are remembered, not celebrated.
+
+const betKey = (b) => [b.system, b.market, b.side, b.date].join("|");
+function checkSettled() {
+  const m = moneyView.data?.money;
+  if (!m || app.demo) return;
+  let raw = null;
+  try { raw = JSON.parse(store.get("hq-bets-seen", "")); } catch { /* first visit */ }
+  const first = !Array.isArray(raw);
+  const seen = new Set(first ? [] : raw);
+  const fresh = m.recent.filter((b) => b.status !== "void" && !seen.has(betKey(b)));
+  if (!first && !fresh.length) return;
+  for (const b of m.recent) seen.add(betKey(b));
+  store.set("hq-bets-seen", JSON.stringify([...seen].slice(-300)));
+  if (!first) celebrate(fresh.filter((b) => b.status === "won"), fresh.filter((b) => b.status !== "won"));
+}
+
+let flashTimer = null;
+function celebrate(won, lost) {
+  if (!moneyScreen) return;
+  const all = [...won, ...lost];
+  const net = all.reduce((n, b) => n + (b.pnl ?? 0), 0);
+  const one = all.length === 1 ? all[0] : null;
+  moneyScreen.flash = {
+    text: `${net >= 0 ? "WON" : "LOST"} ${bigMoney(net)}`,
+    sub: one ? [one.market, one.system].filter(Boolean).join(" \u00b7 ") : `${won.length} won, ${lost.length} lost`,
+    color: net >= 0 ? "#4ade80" : "#f87171",
+  };
+  drawMoneyScreen();
+  if (net > 0) launchConfetti();
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => {
+    if (!moneyScreen) return;
+    moneyScreen.flash = null;
+    moneyScreen.head.mat.color.setScalar(0.82);
+    drawMoneyScreen();
+  }, 8000);
+}
+
+// confetti: one instanced mesh of paper bits that burst from the board toward you, flutter down and fade
+const CONFETTI_N = 140;
+const CONFETTI_COLORS = ["#4ade80", "#facc15", "#38bdf8", "#f472b6", "#a78bfa", "#fb923c"].map((c) => new THREE.Color(c));
+let confetti = null;
+function launchConfetti() {
+  if (!moneyScreen || reduceMotion) return;
+  if (!confetti) {
+    const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.12, 0.18), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }), CONFETTI_N);
+    mesh.frustumCulled = false;
+    for (let i = 0; i < CONFETTI_N; i++) mesh.setColorAt(i, CONFETTI_COLORS[i % CONFETTI_COLORS.length]);
+    office.add(mesh);
+    confetti = { mesh, parts: [], age: 0 };
+  }
+  const { x, z } = moneyScreen.room;
+  confetti.parts = Array.from({ length: CONFETTI_N }, () => ({
+    p: new THREE.Vector3(x + 5 + (Math.random() - 0.5) * 4, 2.4 + Math.random() * 0.6, z + 0.8 + Math.random() * 0.5),
+    v: new THREE.Vector3((Math.random() - 0.5) * 5, 2 + Math.random() * 3, 0.5 + Math.random() * 3.5),
+    r: new THREE.Euler(Math.random() * 6, Math.random() * 6, Math.random() * 6),
+    w: new THREE.Vector3((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12),
+  }));
+  confetti.age = 0;
+  confetti.mesh.visible = true;
+}
+const _m4 = new THREE.Matrix4();
+const _q = new THREE.Quaternion();
+const _sc = new THREE.Vector3();
+function updateConfetti(dt) {
+  if (!confetti?.mesh.visible) return;
+  const age = (confetti.age += dt); // counted in frames' time, so a slow tab plays it whole
+  if (age > 6) { confetti.mesh.visible = false; return; }
+  _sc.setScalar(age > 5 ? 6 - age : 1); // shrinks away in the last second
+  confetti.parts.forEach((c, i) => {
+    if (c.p.y > 0.03) {
+      c.v.y -= 6 * dt; // gravity
+      c.v.multiplyScalar(1 - 1.6 * dt); // air
+      c.v.y = Math.max(c.v.y, -1.4); // flutters, doesn't drop
+      c.p.addScaledVector(c.v, dt);
+      c.r.x += c.w.x * dt; c.r.y += c.w.y * dt; c.r.z += c.w.z * dt;
+    } else {
+      c.p.y = 0.03;
+      c.r.set(-Math.PI / 2, 0, c.r.z); // lies flat on the floor
+    }
+    confetti.mesh.setMatrixAt(i, _m4.compose(c.p, _q.setFromEuler(c.r), _sc));
+  });
+  confetti.mesh.instanceMatrix.needsUpdate = true;
+}
+
+// the simulation settles a pretend Kalshi bet now and then (most of them wins)
+let betTimer = null;
+function demoBet() {
+  if (!app.demo) return;
+  const won = Math.random() < 0.75;
+  const b = { market: `KXHIGH${pickOne(["NY", "CHI", "MIA", "AUS", "DEN"])}`, system: "kalshi", status: won ? "won" : "lost",
+    pnl: won ? 4000 + Math.round(Math.random() * 16000) : -(30000 + Math.round(Math.random() * 70000)) };
+  celebrate(won ? [b] : [], won ? [] : [b]);
 }
 
 // rows of desks that fit in a department room of depth d (matches roomDepth in rebuildOffice)
@@ -818,6 +1077,9 @@ function rebuildOffice() {
   chairMats.clear(); // disposed with the office above
   tvScreen = null;
   moneyScreen = null;
+  boardScreens = {};
+  confetti = null;
+  clickScreens = [];
   ambientScreens = [];
   sign = null;
 
@@ -1397,19 +1659,33 @@ function pick(e) {
   const hit = ray.intersectObjects(targets, true).find((i) => i.object.userData.agentId);
   return hit ? hit.object.userData.agentId : null;
 }
+// a screen under the pointer (call after pick(), which aims the ray)
+function pickScreen() {
+  const hit = ray.intersectObjects(clickScreens.map((x) => x.mesh), false)[0];
+  return hit ? clickScreens.find((x) => x.mesh === hit.object) : null;
+}
+function openTab(id) {
+  const tab = $(id);
+  if (!tab) return;
+  tab.click();
+  $(tab.getAttribute("aria-controls"))?.scrollIntoView({ block: "nearest", behavior: reduceMotion ? "auto" : "smooth" });
+}
 let downAt = null;
 labels.domElement.addEventListener("pointerdown", (e) => { downAt = [e.clientX, e.clientY]; });
 labels.domElement.addEventListener("pointerup", (e) => {
   if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 5) return; // a drag, not a click
   const id = pick(e);
+  const screen = id ? null : pickScreen();
   if (id) select(id, true, true);
+  else if (screen?.agent && app.agents.some((a) => a.id === screen.agent)) select(screen.agent, true, true);
+  else if (screen) openTab(screen.tab);
   else if (app.selected) select(null);
 });
 // Idle robots' name tags stay hidden until you point at the robot (or select it), so busy robots stand out.
 let hoverId = null;
 labels.domElement.addEventListener("pointermove", (e) => {
   hoverId = pick(e);
-  labels.domElement.style.cursor = hoverId ? "pointer" : "grab";
+  labels.domElement.style.cursor = hoverId || pickScreen() ? "pointer" : "grab";
 });
 labels.domElement.addEventListener("pointerleave", () => { hoverId = null; });
 function updateTagVisibility() {
@@ -1422,7 +1698,7 @@ function updateTagVisibility() {
 new ResizeObserver(() => fitCamera(false)).observe(wrap);
 
 const clockT = new THREE.Clock();
-setInterval(() => drawTv(), 30_000); // the TV's clock
+setInterval(() => drawTv(), 15_000); // the TV's clock, and its turn between the office and Chief's brief
 // How busy the office is, 0 to 1, for the server racks: working robots (subagents too), robots waiting on
 // you, and check-ins in the last 5 minutes. Worked out on each refresh.
 let serverLoad = 0;
@@ -1548,7 +1824,12 @@ renderer.setAnimationLoop(() => {
     if (fly.k >= 1) fly = null;
   }
   updateDrift(dt);
-  if (!reduceMotion && moneyScreen) moneyScreen.tick.tex.offset.x += dt * 0.025;
+  if (!reduceMotion) for (const s of Object.values(boardScreens)) s.tick.tex.offset.x += dt * 0.025;
+  if (!reduceMotion && moneyScreen) {
+    moneyScreen.tick.tex.offset.x += dt * 0.025;
+    if (moneyScreen.flash) moneyScreen.head.mat.color.setScalar(0.82 + 0.3 * Math.max(0, Math.sin(t * 8)));
+  }
+  updateConfetti(dt);
   controls.update();
   updateHomeButton();
   composer.render();
@@ -1557,16 +1838,20 @@ renderer.setAnimationLoop(() => {
   spreadTags();
 });
 
-// Robots resting side by side have tags in the same spot on screen. Each frame, a resting robot's tag
-// that would cover a tag nearer the bottom of the screen, or a room sign, moves up until it's clear, at
-// any zoom. A room sign that still covers a name tag (a robot at its desk can't move) fades behind it.
+// Robots side by side have tags in the same spot on screen. Each frame, a tag that would cover a tag
+// nearer the bottom of the screen moves up until it's clear, at any zoom, with a thin line back down to
+// its robot. The selected robot's tag never moves; resting robots' tags also stay off the room signs.
+// A room sign under a desk robot's tag slides sideways (up to ROOM_SLIDE px) to the nearest clear spot;
+// one that still covers a name tag fades behind it.
+const ROOM_SLIDE = 160;
 const overlaps = (a, b, gap = 2) => a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
 function spreadTags() {
   const rooms = [];
   for (const el of roomTags) {
     if (el.style.display === "none") continue;
     const r = el.getBoundingClientRect();
-    if (r.width) rooms.push({ el, left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+    const dx = el._dx || 0; // how far it slid last frame
+    if (r.width) rooms.push({ el, left: r.left, right: r.right, top: r.top, bottom: r.bottom, dx });
   }
   const tags = [];
   for (const b of bots.values()) {
@@ -1574,14 +1859,17 @@ function spreadTags() {
     const r = b.el.getBoundingClientRect();
     if (!r.width) continue;
     const shift = b.shift || 0;
-    tags.push({ b, movable: b.el.classList.contains("rest"), left: r.left, right: r.right, bottom: r.bottom + shift, h: r.height, shift });
+    const rest = b.el.classList.contains("rest");
+    // 0: the selected robot's tag stays put; 1: robots at desks; 2: resting robots (move first)
+    const rank = b.el.classList.contains("on") ? 0 : rest ? 2 : 1;
+    tags.push({ b, rank, avoidRooms: rest, left: r.left, right: r.right, bottom: r.bottom + shift, h: r.height, shift });
   }
-  tags.sort((p, q) => (p.movable - q.movable) || (q.bottom - p.bottom)); // fixed tags first, then from the bottom up
+  tags.sort((p, q) => (p.rank - q.rank) || (q.bottom - p.bottom)); // by rank, then from the bottom up
   const placed = [];
-  const blockers = (t) => (t.movable ? [...rooms, ...placed] : placed);
+  const blockers = (t) => (t.avoidRooms ? [...rooms, ...placed] : placed);
   for (const t of tags) {
     let bottom = t.bottom;
-    if (t.movable) {
+    if (t.rank) {
       for (let moved = true, tries = 0; moved && tries < 40; tries++) {
         moved = false;
         for (const p of blockers(t)) {
@@ -1592,14 +1880,32 @@ function spreadTags() {
         }
       }
     }
-    placed.push({ left: t.left, right: t.right, top: bottom - t.h, bottom });
+    placed.push({ left: t.left, right: t.right, top: bottom - t.h, bottom, rest: t.avoidRooms });
     const shift = Math.round(t.bottom - bottom);
     if (shift !== t.shift) {
       t.b.shift = shift;
       t.b.el.style.marginTop = shift ? `${-shift}px` : "";
+      t.b.el.style.setProperty("--lift", `${shift}px`);
+      t.b.el.classList.toggle("lifted", shift > 6); // draws the line down to its robot
     }
   }
+  // room signs give way to desk robots' tags (resting tags already moved off them)
+  const desks = placed.filter((p) => !p.rest);
+  const slid = [];
   for (const rm of rooms) {
+    const at = (dx) => ({ left: rm.left - rm.dx + dx, right: rm.right - rm.dx + dx, top: rm.top, bottom: rm.bottom });
+    const clear = (dx) => !desks.some((p) => overlaps(p, at(dx), 2)) && !slid.some((s) => overlaps(s, at(dx), 6));
+    let dx = 0;
+    if (!clear(0)) {
+      dx = rm.dx && clear(rm.dx) ? rm.dx : 0; // keep last frame's spot while it works, so signs don't jitter
+      for (let step = 8; !dx && step <= ROOM_SLIDE; step += 8) dx = clear(-step) ? -step : clear(step) ? step : 0;
+    }
+    if (dx !== rm.dx) {
+      rm.el._dx = dx;
+      rm.el.style.marginLeft = dx ? `${dx}px` : "";
+    }
+    Object.assign(rm, at(dx));
+    slid.push(rm);
     const under = placed.some((p) => overlaps(p, rm, 0));
     if (rm.el.classList.contains("under") !== under) rm.el.classList.toggle("under", under);
     rm.el.style.zIndex = under ? "0" : "100000"; // the label renderer re-sorts depth every frame
@@ -2290,7 +2596,7 @@ I found **6 new postings**: 2 high, 3 medium and 1 low match. All of them are sa
 
 | # | Fit | Title | Company | Location | Link |
 |---|-----|-------|---------|----------|------|
-| 1 | High | Security Engineering Intern | Example Corp | Louisville, KY | [Link](https://example.com/jobs/1) |
+| 1 | High | Security Engineering Intern | Example Corp | Remote | [Link](https://example.com/jobs/1) |
 | 2 | High | AI Software Engineer Intern | Sample Labs | Remote (US) | [Link](https://example.com/jobs/2) |
 | 3 | Medium | Data Engineering Intern | Demo Health | Nashville, TN | [Link](https://example.com/jobs/3) |
 
@@ -2716,6 +3022,7 @@ function openPendingAgent() {
 }
 navigator.serviceWorker?.addEventListener("message", (e) => {
   if (e.data?.type !== "open-agent") return;
+  if (String(e.data.url).startsWith("/approve.html")) { location.assign(e.data.url); return; } // the approval page
   const params = new URL(e.data.url, location.origin).searchParams;
   pendingAgent = params.get("agent");
   pendingSummary = params.has("summary");
@@ -2928,8 +3235,9 @@ $("term-size").addEventListener("click", () => {
 // Opening one needs your Cloudflare Access login and the viewer password (checked by the Worker).
 // ======================================================================
 
-const XTERM = "https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0";
-const XTERM_FIT = "https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.mjs";
+// served from the HQ itself (scripts/vendor_libs.py): the page that opens PowerShell runs no other site's code
+const XTERM = "/vendor/@xterm/xterm@6.0.0";
+const XTERM_FIT = "/vendor/@xterm/addon-fit@0.11.0/lib/addon-fit.mjs";
 const shell = { ws: null, term: null, fit: null, lib: null, opened: false, ended: false, live: false, cwd: "", big: false, ping: null };
 
 async function loadXterm() {
@@ -2945,8 +3253,9 @@ function shellState(text, st = "idle") {
   $("shell-dot").style.setProperty("--c", STATES[st].hex);
 }
 function shellNote(text) {
-  $("shell-foot").textContent = text;
-  $("shell-foot").hidden = !text;
+  const t = text || shell.warn || ""; // the security warning stays up whenever nothing else is said
+  $("shell-foot").textContent = t;
+  $("shell-foot").hidden = !t;
 }
 const showNewShell = (on) => { $("shell-new").hidden = !on; };
 function shellSend(msg) {
@@ -2994,12 +3303,14 @@ async function startShell() {
     shellNote(status.why || "PowerShell isn't available.");
     return;
   }
+  shell.warn = status.warn || "";
+  shellNote("");
   let lib;
   try {
     lib = await loadXterm();
   } catch {
     shellState("Couldn't load", "error");
-    shellNote("Couldn't load the terminal (xterm.js from cdn.jsdelivr.net). Reload the page and try again.");
+    shellNote("Couldn't load the terminal (xterm.js). Reload the page and try again.");
     return;
   }
   if (!shell.term) {
@@ -3395,7 +3706,7 @@ function buildBetBox() {
   const price = input("price", { type: "number", min: "1", max: "99", step: "1", required: "", inputmode: "numeric", placeholder: "96" });
   const contracts = input("contracts", { type: "number", min: "1", step: "1", required: "", inputmode: "numeric", placeholder: "20" });
   const fee = input("fee", { type: "number", min: "0", step: "0.01", inputmode: "decimal", placeholder: "0.00" });
-  const note = input("note", { type: "text", maxlength: "100", placeholder: "Sam 10 + Alex 10 (optional)" });
+  const note = input("note", { type: "text", maxlength: "100", placeholder: "Me 10 + Friend 10 (optional)" });
   const total = h("p", { class: "bet-total" });
   const status = h("p", { class: "bet-note", role: "status" });
   const submit = h("button", { type: "submit", class: "btn btn-solid" }, "Log bet");
@@ -3453,6 +3764,7 @@ function renderMoney() {
   const panel = $("money");
   if (!panel.hidden) loadMoney();
   drawMoneyScreen();
+  checkSettled();
   const d = moneyView.data;
   if (!d) {
     panel.replaceChildren(h("div", { class: "usage" }, h("p", {}, moneyView.error || "Loading\u2026")));
@@ -3596,6 +3908,7 @@ setInterval(() => { if (pcOffline()) renderPc(); }, 60_000); // keeps "offline 2
 
 function renderCheckup() {
   const panel = $("checkup-list");
+  renderChiefSlot();
   renderPushBox();
   renderReview();
   const now = Date.now();
@@ -3690,6 +4003,130 @@ function renderList() {
     : h("p", { class: "none" }, "No agents have checked in yet."));
 }
 
+// ======================================================================
+// Done: what the bots finished (GET /api/done). Every finished run (answered) and error a bot reports,
+// with its note and the reports it posted, newest first, grouped by day. The HQ keeps them 30 days.
+// Claude Code sessions stay out (they answer every turn); their ship desks stand for that work.
+
+const DONE_RANGES = [["today", "Today"], ["week", "7 days"], ["month", "30 days"]];
+const doneView = { range: store.get("hq-done-range", "today"), room: "", data: null, error: "", at: 0, open: new Set() };
+
+function doneSince(range) {
+  if (range === "month") return Date.now() - 30 * 86400_000;
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  if (range === "week") d.setDate(d.getDate() - 6);
+  return d.getTime();
+}
+
+function dayLabel(ts) {
+  const d = new Date(ts);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" });
+}
+
+function demoDone() {
+  const now = Date.now();
+  const runs = app.agents.filter((a) => !isSub(a) && a.message).map((a, i) => ({
+    id: i + 1, agentId: a.id, name: a.name, group: a.group, system: a.system,
+    status: stateOf(a) === "error" ? "error" : "answered", message: a.message, note: "", ts: now - i * 23 * 60_000,
+  }));
+  return { runs, reports: [] };
+}
+
+async function loadDone() {
+  doneView.at = Date.now();
+  if (app.demo) { doneView.data = demoDone(); doneView.error = ""; renderDone(); return; }
+  const range = doneView.range;
+  try {
+    const d = await getJson(`/api/done?since=${doneSince(range)}`);
+    if (range !== doneView.range) return; // another range was picked while this one loaded
+    doneView.data = d;
+    doneView.error = "";
+  } catch (err) {
+    doneView.error = err.message;
+  }
+  renderDone();
+}
+
+function doneRow(x) {
+  const st = STATES[x.report ? "answered" : x.status] ?? STATES.answered;
+  const here = app.agents.some((a) => a.id === x.agentId);
+  const who = here
+    ? h("button", { type: "button", class: "done-who", title: "Show this bot's card", onclick: () => select(x.agentId, false, true) }, x.name)
+    : h("span", { class: "done-who" }, x.name);
+  const what = x.report
+    ? h("button", { type: "button", class: "done-report", onclick: () => openReport(x.agentId, x.id) }, `Report: ${x.title}`)
+    : h("span", { class: "done-msg" }, x.message || (x.status === "error" ? "Hit an error" : x.status === "needs_approval" ? "Has something for you" : "Finished a run"));
+  const tag = x.status === "needs_approval" ? h("span", { class: "done-tag", color: st.hex }, "Ready for you") : null;
+  const open = doneView.open.has(x.key);
+  const toggle = () => { if (open) doneView.open.delete(x.key); else doneView.open.add(x.key); renderDone(); };
+  const note = !x.report && x.note && x.note !== x.message
+    ? h("span", { class: open ? "done-detail open" : "done-detail", title: open ? "Click to fold" : "Click to read all of it", onclick: toggle }, x.note)
+    : null;
+  return h("li", { class: x.status === "error" ? "err" : null },
+    h("time", { datetime: new Date(x.ts).toISOString() }, clock(x.ts)),
+    h("span", { class: "dot", color: st.hex }),
+    h("span", { class: "done-body" },
+      h("span", { class: "done-line" }, who, x.group ? h("span", { class: "done-room" }, x.group) : null, tag, what),
+      note));
+}
+
+function renderDone() {
+  if (app.view !== "done") return;
+  const panel = $("doneview");
+  const pick = (k) => {
+    if (doneView.range === k) return;
+    doneView.range = k;
+    store.set("hq-done-range", k);
+    doneView.data = null;
+    renderDone();
+    loadDone();
+  };
+  const head = h("div", { class: "done-head" },
+    h("div", {}, h("h2", {}, "What the bots finished"),
+      h("p", { class: "done-note" }, "Every run a bot finishes, everything it has ready for you, and every error, newest first. Kept 30 days.")),
+    h("div", { class: "seg", role: "group", "aria-label": "How far back" }, DONE_RANGES.map(([k, label]) =>
+      h("button", { type: "button", "aria-pressed": String(doneView.range === k), onclick: () => pick(k) }, label))));
+  const d = doneView.data;
+  if (!d) { panel.replaceChildren(head, h("p", { class: "none" }, doneView.error || "Loading\u2026")); return; }
+  const items = [...d.runs.map((x) => ({ ...x, key: `r${x.id}` })), ...d.reports.map((x) => ({ ...x, key: `p${x.id}`, report: true }))]
+    .sort((a, b) => b.ts - a.ts);
+  const rooms = [...new Set(items.map((x) => x.group).filter(Boolean))].sort();
+  if (doneView.room && !rooms.includes(doneView.room)) doneView.room = "";
+  const chips = rooms.length > 1 ? h("ul", { class: "chips done-rooms", "aria-label": "Rooms" }, ["", ...rooms].map((g) =>
+    h("li", {}, h("button", { type: "button", "aria-pressed": String(doneView.room === g), onclick: () => { doneView.room = g; renderDone(); } }, g || "All rooms")))) : null;
+  const shown = items.filter((x) => !doneView.room || x.group === doneView.room);
+  if (!shown.length) {
+    panel.replaceChildren(...[head, chips, h("p", { class: "none" }, doneView.range === "today"
+      ? "Nothing finished yet today. A bot shows up here each time it finishes a run or hits an error."
+      : "Nothing finished in this time.")].filter(Boolean));
+    return;
+  }
+  const count = (f) => shown.filter(f).length;
+  const words = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const sum = h("p", { class: "done-sum" }, [
+    words(count((x) => !x.report && x.status === "answered"), "run finished", "runs finished"),
+    words(count((x) => !x.report && x.status === "needs_approval"), "ready for you", "ready for you"),
+    words(count((x) => !x.report && x.status === "error"), "error", "errors"),
+    words(count((x) => x.report), "report", "reports"),
+  ].join(" \u00b7 "));
+  const days = new Map();
+  for (const x of shown) {
+    const k = dayLabel(x.ts);
+    if (!days.has(k)) days.set(k, []);
+    days.get(k).push(x);
+  }
+  panel.replaceChildren(...[head, chips, sum, ...[...days].map(([day, list]) => h("section", { class: "done-day" },
+    h("h3", {}, day, h("span", {}, ` \u00b7 ${list.length}`)),
+    h("ol", { class: "done-list" }, list.map(doneRow))))].filter(Boolean));
+}
+setInterval(() => { if (app.view === "done" && !document.hidden && Date.now() - doneView.at > 60_000) loadDone(); }, 15_000);
+
 function renderConn() {
   const c = $("conn");
   c.classList.toggle("bad", app.failed && !app.demo);
@@ -3710,9 +4147,12 @@ function setView(view) {
   // on phones the button names where it takes you; on wider screens it's a List view toggle
   $("list-btn").textContent = isPhone && view === "list" ? "Office view" : "List view";
   $("list-btn").setAttribute("aria-pressed", String(!isPhone && view === "list"));
+  $("done-btn").setAttribute("aria-pressed", String(view === "done"));
   $("scene").hidden = view !== "3d";
   $("listview").hidden = view !== "list";
+  $("doneview").hidden = view !== "done";
   if (view === "3d") { fitCamera(true); clockT.getDelta(); }
+  if (view === "done") { renderDone(); loadDone(); }
   renderList();
   renderCard(); // its buttons depend on the view
 }
@@ -3765,8 +4205,10 @@ async function refresh() {
     if (app.demo) return; // simulation was switched on while waiting
     hideLogin();
     Object.assign(app, { title: data.title, agents: data.agents, events: data.events, lastOk: Date.now(), failed: false,
-      limits: data.limits || {}, defaultLimit: data.defaultLimit || 0, overLimit: data.overLimit || {} });
+      limits: data.limits || {}, defaultLimit: data.defaultLimit || 0, overLimit: data.overLimit || {}, boards: data.boards || {} });
     render();
+    drawBoardScreens();
+    if (!$("chief").hidden || Date.now() - chiefView.at > 5 * 60_000) loadChief();
     openPendingAgent();
     if (push.state === "checking") checkPush().then(renderCheckup);
     if (Date.now() - pcState.at > 60_000) loadPc();
@@ -3808,7 +4250,7 @@ $("logout-btn").addEventListener("click", async () => {
 
 const DEMO = [
   ["Claude Code: agent-hq", "Dev sessions", "Claude Code"],
-  ["Claude Code: pick-engine", "Dev sessions", "Claude Code"],
+  ["Claude Code: goodpicks", "Dev sessions", "Claude Code"],
   ["Codex: edgelab", "Dev sessions", "Codex"],
   ["CSE 546 helper", "School", "Claude"],
   ["CIS 481 notes", "School", "Claude"],
@@ -3843,6 +4285,7 @@ function startDemo() {
   hideLogin();
   if (term.id) closeTerminal();
   const now = Date.now();
+  if (app.title === "Agent HQ") app.title = "Agent HQ";
   app.agents = DEMO.map(([name, group, system], i) => {
     const status = demoStatus();
     const message = pickOne(DEMO_MSG[status]);
@@ -3915,6 +4358,9 @@ function startDemo() {
   }, 2200);
   clearInterval(subTimer);
   subTimer = setInterval(stepDemoSubs, 3000);
+  clearInterval(betTimer);
+  betTimer = setInterval(demoBet, 45_000);
+  setTimeout(demoBet, 8000);
 }
 
 // ---------- simulated subagents ----------
@@ -4032,6 +4478,7 @@ function stopDemo() {
   closeTerminal();
   clearInterval(demoTimer);
   clearInterval(subTimer);
+  clearInterval(betTimer);
   Object.assign(app, { agents: [], events: [], lastOk: 0, failed: false });
   render();
   refresh();
@@ -4039,6 +4486,99 @@ function stopDemo() {
 
 $("demo-btn").addEventListener("click", () => (app.demo ? stopDemo() : startDemo()));
 document.querySelectorAll("[data-demo-on]").forEach((b) => b.addEventListener("click", startDemo));
+
+// ---------- Chief: ask your right-hand agent, read its latest brief ----------
+// A question goes to POST /api/chief/ask; the PC's "AgentHQ - Chief asks" task answers it (at once when the PC is
+// reachable, otherwise on its 15-minute check), and the answer appears here and as a phone alert.
+
+async function loadChief(force = false) {
+  if (app.demo || (!force && Date.now() - chiefView.at < 20_000)) return;
+  chiefView.at = Date.now();
+  try {
+    const res = await fetch("/api/chief", { credentials: "same-origin", cache: "no-store" });
+    if (res.status === 401) return showLogin();
+    if (!res.ok) throw new Error(String(res.status));
+    chiefView.data = await res.json();
+    chiefView.error = "";
+  } catch {
+    chiefView.error = "Couldn't load Chief's answers. Check your connection.";
+  }
+  renderChief();
+  renderChiefSlot();
+  drawTv();
+}
+
+const ASK_STATE = { waiting: ["Waiting", "needs_approval"], working: ["Working on it", "working"], answered: ["Answered", "answered"] };
+function renderChief() {
+  const panel = $("chief");
+  if (!panel) return;
+  if (!$("chief-form")) {  // built once, so a refresh never wipes what you're typing
+    const q = h("textarea", { id: "chief-q", rows: "3", maxlength: "1000", placeholder: "Ask Chief anything about your agents: what broke, what's waiting, what to do next", "aria-label": "Your question for Chief" });
+    const send = h("button", { type: "submit", class: "btn btn-solid", id: "chief-send" }, "Ask Chief");
+    const form = h("form", { id: "chief-form", class: "push-box chief-ask", onsubmit: (e) => { e.preventDefault(); askChief(); } },
+      h("h3", {}, h("span", { class: "dot", color: "#a78bfa" }), "Ask Chief"),
+      h("p", {}, "Chief reads every desk, runs and restarts bots, and hands work to the project agents. It never ships, sends, applies or bets."),
+      q, h("div", { class: "actions" }, send), h("p", { class: "push-note", id: "chief-note", hidden: true }));
+    q.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); askChief(); } });
+    panel.replaceChildren(form, h("div", { id: "chief-list" }));
+  }
+  const d = chiefView.data;
+  const key = JSON.stringify([d, chiefView.error, Math.floor(Date.now() / 60_000)]);
+  if (key === chiefView.key) return;
+  chiefView.key = key;
+  const asks = d?.asks || [];
+  const brief = d?.brief;
+  $("chief-list").replaceChildren(
+    chiefView.error ? h("p", { class: "push-box" }, chiefView.error) : null,
+    asks.length ? h("ul", { class: "chief-asks" }, asks.map((a) => {
+      const [label, st] = ASK_STATE[a.status] || ASK_STATE.waiting;
+      return h("li", { class: "chief-q" },
+        h("p", { class: "chief-q-head" }, h("span", { class: "dot", color: STATES[st].hex }), h("b", {}, label), ` \u00b7 asked ${ago(a.asked)} ago`),
+        h("p", { class: "chief-q-text" }, a.q),
+        a.answer ? h("div", { class: "md chief-a" }, renderMarkdown(a.answer)) : null);
+    })) : h("p", { class: "push-box" }, "No questions yet. Ask one above."),
+    h("section", { class: "push-box chief-brief" },
+      h("h3", {}, "Latest brief", brief ? h("span", { class: "on-tag" }, `${ago(brief.ts)} ago`) : null),
+      brief ? h("div", { class: "md" }, renderMarkdown(brief.body)) : h("p", {}, "Chief hasn't written a brief yet (8:40 AM and 9:10 PM).")),
+  );
+}
+
+async function askChief() {
+  const box = $("chief-q");
+  const q = box.value.trim();
+  const note = $("chief-note");
+  if (!q || chiefView.sending) return;
+  chiefView.sending = true;
+  $("chief-send").setAttribute("aria-disabled", "true");
+  try {
+    const res = await fetch("/api/chief/ask", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ q }) });
+    const out = await res.json().catch(() => ({}));
+    if (res.status === 401) showLogin();
+    note.textContent = res.ok ? out.note : out.error || "That didn't send.";
+    if (res.ok) box.value = "";
+  } catch {
+    note.textContent = "Couldn't reach the HQ. Your question is still in the box.";
+  } finally {
+    note.hidden = false;
+    chiefView.sending = false;
+    $("chief-send").removeAttribute("aria-disabled");
+    loadChief(true);
+  }
+}
+
+// the top of Check-up: what Chief's latest brief says needs you
+function renderChiefSlot() {
+  const slot = $("chief-slot");
+  if (!slot) return;
+  const brief = chiefView.data?.brief;
+  const open = (chiefView.data?.asks || []).filter((a) => a.status !== "answered").length;
+  if (!brief && !open) return slot.replaceChildren();
+  slot.replaceChildren(h("section", { class: "push-box" },
+    h("h3", {}, h("span", { class: "dot", color: "#a78bfa" }), "Chief", brief ? h("span", { class: "on-tag" }, `brief ${ago(brief.ts)} ago`) : null),
+    brief ? h("ul", { class: "chief-lines" }, (briefLines(brief.body, 4).length ? briefLines(brief.body, 4) : ["Nothing needs you"]).map((l) => h("li", {}, l))) : null,
+    open ? h("p", {}, `${open} question${open === 1 ? "" : "s"} waiting for an answer.`) : null,
+    h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: () => openTab("tab-chief") }, "Open Chief"))));
+}
 
 // ---------- tabs, theme, view, keys ----------
 
@@ -4054,6 +4594,7 @@ document.querySelectorAll('[role="tab"]').forEach((tab) =>
     if (tab.id === "tab-usage") renderUsage();
     if (tab.id === "tab-money") renderMoney();
     if (tab.id === "tab-checkup") renderReview();
+    if (tab.id === "tab-chief") { renderChief(); loadChief(true); }
   })
 );
 
@@ -4066,6 +4607,7 @@ document.querySelectorAll("[data-theme-btn]").forEach((b) =>
 );
 
 $("list-btn").addEventListener("click", () => setView(app.view === "list" ? "3d" : "list"));
+$("done-btn").addEventListener("click", () => setView(app.view === "done" ? "3d" : "done"));
 
 $("home-btn").addEventListener("click", goHome);
 // Find a bot: / (anywhere but a text box) jumps to the Find box; typing narrows the Team list (or the list
@@ -4112,7 +4654,7 @@ if (document.fonts?.ready) document.fonts.ready.then(drawSign);
 // ---------- start ----------
 
 applyTheme();
-setView(app.view === "list" ? "list" : "3d");
+setView(app.view === "list" || app.view === "done" ? app.view : "3d");
 render();
 if (app.demo) startDemo();
 else refresh();

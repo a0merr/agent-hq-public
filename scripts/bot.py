@@ -4,7 +4,10 @@
     python scripts\\bot.py job-hunter --dry-run  show what it would run
     python scripts\\bot.py job-hunter --at 08:12 --days Monday,Tuesday,Wednesday,Thursday,Friday
         the scheduled form (schedule-bot.ps1 sets it up): runs only if the latest scheduled time has
-        no run yet, so a run missed while the PC was off or asleep happens at the next log-on
+        no run yet, so a run missed while the PC was off or asleep happens at the next log-on.
+        Several times a day: --at 08:40,21:10
+    python scripts\\bot.py logs\\chief-tasks\\goodpicks-2026-12-19-1102.json
+        a one-off bot file anywhere (Chief's delegated tasks, scripts\\chief.py)
 
 Each bot is a JSON file in bots\\: a name and room for its desk, the folder Claude Code works in,
 the prompt, the tools it may use without asking, and where to save its full report. The runner:
@@ -18,6 +21,11 @@ the prompt, the tools it may use without asking, and where to save its full repo
 4. saves the whole answer to the bot's report folder,
 5. reads the answer's last "HQ-REPORT: review|done|error | summary" line and sets the desk:
    review -> yellow (needs your approval), done -> teal, error -> red.
+
+A bot file may also have "run_if": a command (a list, run in the bot's folder; "python" means this Python)
+that decides whether there's anything to do. Exit 0 runs the bot; anything else skips it quietly, without
+touching its desk. Chief's question-answering bot (bots\\chief-ask.json) uses it so its 15-minute check
+starts Claude Code only when a question is waiting.
 
 Nothing here applies, posts, buys or sends anything; a bot's prompt says what it may do.
 """
@@ -45,7 +53,7 @@ STATUS = {"review": "needs_approval", "done": "answered", "error": "error"}
 
 
 def load(name: str) -> dict:
-    path = BOTS / f"{name}.json"
+    path = Path(name) if name.lower().endswith(".json") else BOTS / f"{name}.json"
     if not path.exists():
         have = ", ".join(sorted(p.stem for p in BOTS.glob("*.json"))) or "none"
         raise SystemExit(f"No bot file {path}. Bots: {have}")
@@ -61,39 +69,47 @@ DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun
 
 
 class Schedule:
-    """The times a scheduled bot runs: one clock time on some days of the week (local time)."""
+    """The times a scheduled bot runs: one or more clock times (08:40,21:10) on some days of the week (local time)."""
 
     def __init__(self, at: str, days: str):
-        m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", at or "")
-        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
-            raise SystemExit(f"--at must look like 08:12, not {at!r}")
-        self.hour, self.minute = int(m.group(1)), int(m.group(2))
+        self.times = []
+        for part in (at or "").split(","):
+            m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", part)
+            if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+                raise SystemExit(f"--at must look like 08:12 (or 08:12,21:10), not {at!r}")
+            self.times.append((int(m.group(1)), int(m.group(2))))
+        self.times = sorted(set(self.times))
+        self.hour, self.minute = self.times[0]
         names = [d.strip().lower() for d in re.split(r"[,\s]+", days or "") if d.strip()]
         self.days = sorted({DAYS.index(n) for n in names if n in DAYS})
         if not self.days or len(self.days) != len(set(names)):
             raise SystemExit(f"--days must be day names like Monday,Wednesday, not {days!r}")
 
-    def slot(self, day: datetime) -> datetime:
-        return day.replace(hour=self.hour, minute=self.minute, second=0, microsecond=0)
+    def slot(self, day: datetime, hm: tuple | None = None) -> datetime:
+        h, m = hm or (self.hour, self.minute)
+        return day.replace(hour=h, minute=m, second=0, microsecond=0)
 
     def last(self, now: datetime) -> datetime:
         """The latest scheduled time at or before now."""
         for back in range(8):
-            t = self.slot(now - timedelta(days=back))
-            if t.weekday() in self.days and t <= now:
-                return t
+            for hm in reversed(self.times):
+                t = self.slot(now - timedelta(days=back), hm)
+                if t.weekday() in self.days and t <= now:
+                    return t
         raise AssertionError("no scheduled day in a week")
 
     def next(self, now: datetime) -> datetime:
         """The first scheduled time after now."""
         for ahead in range(8):
-            t = self.slot(now + timedelta(days=ahead))
-            if t.weekday() in self.days and t > now:
-                return t
+            for hm in self.times:
+                t = self.slot(now + timedelta(days=ahead), hm)
+                if t.weekday() in self.days and t > now:
+                    return t
         raise AssertionError("no scheduled day in a week")
 
     def text(self) -> str:
-        clock = datetime(2000, 1, 1, self.hour, self.minute).strftime("%I:%M %p").lstrip("0")
+        clocks = [datetime(2000, 1, 1, h, m).strftime("%I:%M %p").lstrip("0") for h, m in self.times]
+        clock = clocks[0] if len(clocks) == 1 else f"{', '.join(clocks[:-1])} and {clocks[-1]}"
         if self.days == [0, 1, 2, 3, 4]:
             when = "Weekdays"
         elif self.days == list(range(7)):
@@ -276,11 +292,25 @@ def lock(bot: dict) -> Path | None:
     return path
 
 
+def has_work(bot: dict, runner=subprocess.run) -> bool:
+    """The bot's run_if check: True when it has none, or when it exits 0 (anything else, or a crash: skip)."""
+    cond = bot.get("run_if")
+    if not cond:
+        return True
+    cmd = [str(x) for x in cond]
+    if cmd and cmd[0] == "python":
+        cmd[0] = sys.executable
+    try:
+        return runner(cmd, cwd=str(bot["folder"]), capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Schedule | None = None, key: str = "") -> int:
     name, room = bot["name"], bot["room"]
     folder: Path = bot["folder"]
     if dry:  # show what would run; touch nothing, report nothing
-        settings = {"disableAllHooks": True, "permissions": {"allow": list(bot.get("allow", []))}}
+        settings = {"disableAllHooks": True, "permissions": {"allow": list(bot.get("allow", [])), "deny": list(bot.get("deny", []))}}
         print(f"Would run in {folder} ({'found' if folder.is_dir() else 'NOT FOUND'}):\n  claude -p --output-format stream-json --verbose --settings <temp file>"
               f"\nAllowed tools: {', '.join(settings['permissions']['allow'])}\nPrompt:\n{bot['prompt']}")
         return 0
@@ -288,8 +318,11 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
         checkin(name, "error", group=room, system="Claude Code", message=f"Folder not found: {folder}")
         print(f"Folder not found: {folder}", file=sys.stderr)
         return 1
+    if not has_work(bot):
+        print(f"{name}: nothing to do ({' '.join(map(str, bot['run_if']))} said no); skipped.")
+        return 0
     claude = claude or find_claude()
-    settings = {"disableAllHooks": True, "permissions": {"allow": list(bot.get("allow", []))}}
+    settings = {"disableAllHooks": True, "permissions": {"allow": list(bot.get("allow", [])), "deny": list(bot.get("deny", []))}}
     cmd = [claude, "-p", "--output-format", "stream-json", "--verbose"]
 
     held = lock(bot)
@@ -338,11 +371,15 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
         status, summary = "error", f"Claude Code stopped (exit {code}): {last_line(err) or last_line(out) or 'no output'}"
     if not status:
         status, summary = "answered", last_line(out) or "Finished with no summary"
-    rel = report_path.relative_to(folder)
-    term.add({"k": "note", "t": f"Report saved: {folder.name}\\{rel}"})
+    try:
+        rel = report_path.relative_to(folder)
+    except ValueError:  # a report folder outside the work folder (Chief's delegated tasks keep theirs in agent-hq\\logs)
+        rel = report_path
+    shown = str(rel) if rel.is_absolute() else f"{folder.name}\\{rel}"
+    term.add({"k": "note", "t": f"Report saved: {shown}"})
     term.close()
     checkin(name, status, group=room, system="Claude Code", message=summary[:140],
-            detail=f"{summary}\nFull report: {folder.name}\\{rel} ({minutes:.0f} min)",
+            detail=f"{summary}\nFull report: {shown} ({minutes:.0f} min)",
             next_run=sched.next(datetime.now()).timestamp() if sched else None,
             schedule=sched.text() if sched else "")
     post_report(name, f"{name}, {stamp}", report_text)  # after the check-in, so the card's Report button points at it
@@ -352,12 +389,14 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Run a Claude Code bot unattended and report it to Agent HQ")
-    p.add_argument("bot", help="bot file name in bots\\ (without .json)")
+    p.add_argument("bot", help="bot file name in bots\\ (without .json), or the path of a bot .json file")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--at", help="scheduled time, like 08:12 (with --days): skip if that run already happened")
     p.add_argument("--days", default="Monday,Tuesday,Wednesday,Thursday,Friday", help="scheduled days, like Monday,Friday")
     args = p.parse_args()
     bot = load(args.bot)
+    if args.bot.lower().endswith(".json"):
+        args.bot = Path(args.bot).stem  # the key its last run is remembered under
     if not args.at:
         return run(bot, dry=args.dry_run, key=args.bot)  # a manual run counts too: a log-on won't repeat it
     sched = Schedule(args.at, args.days)

@@ -40,11 +40,19 @@ self.addEventListener("notificationclick", (event) => {
   if (url.origin !== self.location.origin) return;
   event.waitUntil((async () => {
     const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const page = url.pathname === "/approve.html"; // the phone's approval page: load it rather than open a card
     for (const c of open) {
-      if (new URL(c.url).origin === url.origin && "focus" in c) {
-        c.postMessage({ type: "open-agent", url: url.pathname + url.search });
-        return c.focus();
+      if (new URL(c.url).origin !== url.origin || !("focus" in c)) continue;
+      if (page && "navigate" in c) {
+        try {
+          const moved = await c.navigate(url.href);
+          return (moved || c).focus();
+        } catch {
+          // not controlled by this worker yet: tell the page instead
+        }
       }
+      c.postMessage({ type: "open-agent", url: url.pathname + url.search });
+      return c.focus();
     }
     return self.clients.openWindow(url.href);
   })());

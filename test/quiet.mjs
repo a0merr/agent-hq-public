@@ -60,7 +60,7 @@ r = await setQuiet({ on: true, from: hourNow, to: (hourNow + 2) % 24 });
 assert.equal(r.status, 200);
 assert.equal((await r.json()).now, true);
 
-await checkin({ name: "Applications", status: "needs_approval", message: "Acme Bio closes Dec 21", hold: true });
+await checkin({ name: "Applications", status: "needs_approval", message: "Insmed closes Dec 21", hold: true });
 await checkin({ name: "Grader", status: "error", message: "ESPN didn't answer" });
 await checkin({ name: "Inbox", status: "needs_approval", message: "2 important emails" });
 await settle();

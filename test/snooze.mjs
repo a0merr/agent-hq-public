@@ -49,17 +49,17 @@ const snooze = (id, choice, headers = viewer) => call(`/api/agents/${id}/snooze`
 const ask = { do: "Watch it, then upload it privately.", items: [{ t: "The video" }, { t: "Thumbnail" }] };
 const msg = "Ep 0 is ready for you to watch";
 
-await checkin({ name: "Video pipeline", status: "needs_approval", message: msg, hold: true, ask });
-r = await snooze("video-pipeline", "hour", auth);
+await checkin({ name: "My Channel", status: "needs_approval", message: msg, hold: true, ask });
+r = await snooze("my-channel", "hour", auth);
 assert.equal(r.status, 401, "a bot can't snooze its own request");
-r = await snooze("video-pipeline", "hour", { ...viewer, Origin: "https://evil.example" });
+r = await snooze("my-channel", "hour", { ...viewer, Origin: "https://evil.example" });
 assert.equal(r.status, 403);
-r = await snooze("video-pipeline", "whenever");
+r = await snooze("my-channel", "whenever");
 assert.equal(r.status, 400);
 const before = Date.now();
-r = await snooze("video-pipeline", "hour");
+r = await snooze("my-channel", "hour");
 assert.equal(r.status, 200);
-let a = row("video-pipeline");
+let a = row("my-channel");
 assert.equal(a.status, "idle");
 assert.match(a.message, /^Snoozed until .+: Ep 0 is ready for you to watch$/);
 assert.ok(a.d.snooze.until >= before + 3600_000 && a.d.snooze.until <= Date.now() + 3600_000);
@@ -70,8 +70,8 @@ assert.equal(a.d.snooze.hold, true);
 const until = a.d.snooze.until;
 
 // the bot repeating itself stays snoozed, and its latest list is kept for later
-await checkin({ name: "Video pipeline", status: "needs_approval", message: msg, hold: true, ask: { ...ask, items: [...ask.items, { t: "Contact sheet" }] } });
-a = row("video-pipeline");
+await checkin({ name: "My Channel", status: "needs_approval", message: msg, hold: true, ask: { ...ask, items: [...ask.items, { t: "Contact sheet" }] } });
+a = row("my-channel");
 assert.equal(a.status, "idle");
 assert.equal(a.d.snooze.until, until);
 assert.equal(a.d.snooze.ask.items.length, 3);
@@ -79,50 +79,50 @@ assert.equal(a.d.alert, undefined, "the repeat sends no alert");
 
 // not yet
 assert.equal(await wakeSnoozed(env, until - 60_000), 0);
-assert.equal(row("video-pipeline").status, "idle");
+assert.equal(row("my-channel").status, "idle");
 // the cron after it ends brings it back, held, with its list and an alert
-db.prepare("UPDATE agents SET detail = json_remove(detail, '$.alert') WHERE id = 'video-pipeline'").run();
+db.prepare("UPDATE agents SET detail = json_remove(detail, '$.alert') WHERE id = 'my-channel'").run();
 assert.equal(await wakeSnoozed(env, until + 1000), 1);
-a = row("video-pipeline");
+a = row("my-channel");
 assert.equal(a.status, "needs_approval");
 assert.equal(a.message, msg);
 assert.equal(a.d.hold, true);
 assert.equal(a.d.ask.items.length, 3);
 assert.equal(a.d.snooze, undefined);
 assert.equal(a.d.alert.s, "needs_approval", "back with a phone alert");
-assert.ok(db.prepare("SELECT 1 FROM log WHERE agent_id = 'video-pipeline' AND text LIKE 'Back from snooze%'").get(), "terminal line");
+assert.ok(db.prepare("SELECT 1 FROM log WHERE agent_id = 'my-channel' AND text LIKE 'Back from snooze%'").get(), "terminal line");
 assert.equal(await wakeSnoozed(env, until + 60_000), 0, "only once");
 
 // "Bring it back now": no alert
-await snooze("video-pipeline", "morning");
-assert.equal(row("video-pipeline").d.snooze.quiet, true);
-db.prepare("UPDATE agents SET detail = json_remove(detail, '$.alert') WHERE id = 'video-pipeline'").run();
-r = await snooze("video-pipeline", "now");
+await snooze("my-channel", "morning");
+assert.equal(row("my-channel").d.snooze.quiet, true);
+db.prepare("UPDATE agents SET detail = json_remove(detail, '$.alert') WHERE id = 'my-channel'").run();
+r = await snooze("my-channel", "now");
 assert.equal(r.status, 200);
-a = row("video-pipeline");
+a = row("my-channel");
 assert.equal(a.status, "needs_approval");
 assert.equal(a.d.alert, undefined);
-assert.ok(db.prepare("SELECT 1 FROM log WHERE agent_id = 'video-pipeline' AND text LIKE 'You brought it back%'").get());
+assert.ok(db.prepare("SELECT 1 FROM log WHERE agent_id = 'my-channel' AND text LIKE 'You brought it back%'").get());
 
 // a quiet (morning) snooze comes back without its own alert: the morning summary lists it
-await snooze("video-pipeline", "morning");
-const m = row("video-pipeline").d.snooze.until;
+await snooze("my-channel", "morning");
+const m = row("my-channel").d.snooze.until;
 assert.equal(await wakeSnoozed(env, m), 1);
-assert.equal(row("video-pipeline").d.alert, undefined);
+assert.equal(row("my-channel").d.alert, undefined);
 
 // something new while snoozed shows right away; the snooze is gone
-await snooze("video-pipeline", "hour");
-await checkin({ name: "Video pipeline", status: "needs_approval", message: "Ep 1 is ready for you to watch", hold: true });
-a = row("video-pipeline");
+await snooze("my-channel", "hour");
+await checkin({ name: "My Channel", status: "needs_approval", message: "Ep 1 is ready for you to watch", hold: true });
+a = row("my-channel");
 assert.equal(a.status, "needs_approval");
 assert.equal(a.d.snooze, undefined);
 // the bot moving on clears it too, and the cron leaves it alone
-await snooze("video-pipeline", "hour");
-await checkin({ name: "Video pipeline", status: "working", message: "Ep 2: narration" });
-assert.equal(row("video-pipeline").d.snooze, undefined);
+await snooze("my-channel", "hour");
+await checkin({ name: "My Channel", status: "working", message: "Ep 2: narration" });
+assert.equal(row("my-channel").d.snooze, undefined);
 assert.equal(await wakeSnoozed(env, Date.now() + 7200_000), 0);
 // only a desk that's waiting on you can be snoozed
-r = await snooze("video-pipeline", "hour");
+r = await snooze("my-channel", "hour");
 assert.equal(r.status, 409);
 
 // the morning summary still goes once, at half past (the cron now runs every 15 minutes)

@@ -3,6 +3,8 @@
 	"$schema": "./node_modules/wrangler/config-schema.json",
 	"name": "agent-hq",
 	"main": "src/index.js",
+	// security review, Dec 19 2026: no per-version preview URLs, so workers.dev (behind Cloudflare Access) is the only way in
+	"preview_urls": false,
 	"compatibility_date": "2025-10-01",
 	// The 3D office page. Files here are served before the Worker runs.
 	"assets": {

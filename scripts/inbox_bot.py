@@ -987,7 +987,7 @@ def calendar_report(now: datetime | None = None) -> int:
                 why = "skips it: not ticked in Google Calendar"
             print(f"  {cal_label(c)[:40]:<40} {count:<22} {why}")
     print("\nTo read a calendar it skips, tick it in Google Calendar (left side, signed in as that account), or set")
-    print('INBOX_CALENDARS to the names you want, for example: setx INBOX_CALENDARS "Personal,Production"')
+    print('INBOX_CALENDARS to the names you want, for example: setx INBOX_CALENDARS "the owner,Production"')
     print("A calendar from another Google account shows up here once it's shared with this account and added in Google Calendar.")
     return 0 if ok else 1
 

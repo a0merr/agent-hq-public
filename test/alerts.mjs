@@ -4,15 +4,15 @@ import assert from "node:assert/strict";
 import { alertMessage, clip, summaryPush } from "../src/index.js";
 
 // a bot waiting on you with a list: the title is what happened, the body is who and what to do
-const apps = alertMessage({ name: "Applications", status: "needs_approval", message: "Acme Bio application closes Dec 21 (in 5 days), not submitted yet",
+const apps = alertMessage({ name: "Applications", status: "needs_approval", message: "Insmed application closes Dec 21 (in 5 days), not submitted yet",
   ask: { do: "Submit these yourself, then set their status to applied in the job tracker (job_search_tracker.csv).", items: [{ t: "a" }, { t: "b" }], more: 7 } });
-assert.equal(apps.title, "Acme Bio application closes Dec 21 (in 5 days), not submitted yet");
+assert.equal(apps.title, "Insmed application closes Dec 21 (in 5 days), not submitted yet");
 assert.equal(apps.body, "Applications: Submit these yourself, then set their status to applied in the job tracker (job_search_tracker.csv). Tap to see all 9.");
 
 // only the first sentence of a long "what to do", so the count still fits
-const picks = alertMessage({ name: "Pick engine", status: "needs_approval", message: "10 picks waiting for your review (Dec 16)",
-  ask: { do: "Approve or reject each pick in the review queue. Nothing is published until you do. If the page doesn't open, start the dashboard with launch_dashboard.bat.", items: Array.from({ length: 10 }, () => ({ t: "x" })) } });
-assert.equal(picks.body, "Pick engine: Approve or reject each pick in the review queue. Tap to see all 10.");
+const picks = alertMessage({ name: "GoodPicks scheduler", status: "needs_approval", message: "10 picks waiting for your review (Dec 16)",
+  ask: { do: "Approve or reject each pick in the GoodPicks review queue. Nothing is published until you do. If the page doesn't open, start the dashboard with launch_dashboard.bat.", items: Array.from({ length: 10 }, () => ({ t: "x" })) } });
+assert.equal(picks.body, "GoodPicks scheduler: Approve or reject each pick in the GoodPicks review queue. Tap to see all 10.");
 const one = alertMessage({ name: "Inbox", status: "needs_approval", message: "Important email from Ann: Contract", ask: { do: "Read them in Gmail", items: [{ t: "x" }] } });
 assert.equal(one.body, "Inbox: Read them in Gmail. Tap to see it.");
 
@@ -37,10 +37,10 @@ assert.equal(clip("one two three four", 12), "one two\u2026");
 assert.equal(clip("short", 12), "short");
 
 // the morning summary names who needs you
-const base = { counts: { ran: 2, reports: 1 }, names: { waiting: ["Applications", "Video pipeline", "Pick engine", "Inbox"], errors: [], missed: ["Job Hunter"] } };
+const base = { counts: { ran: 2, reports: 1 }, names: { waiting: ["Applications", "My Channel", "GoodPicks scheduler", "Inbox"], errors: [], missed: ["Job Hunter"] } };
 assert.deepEqual(summaryPush(base), {
   title: "Morning summary: 5 things need you",
-  body: "Waiting on you: Applications, Video pipeline, Pick engine and 1 more. Missed a run: Job Hunter. Overnight: 2 bots ran, 1 new report.",
+  body: "Waiting on you: Applications, My Channel, GoodPicks scheduler and 1 more. Missed a run: Job Hunter. Overnight: 2 bots ran, 1 new report.",
   url: "/?summary=1",
 });
 assert.deepEqual(summaryPush({ counts: { ran: 0, reports: 0 }, names: { waiting: [], errors: [], missed: [] } }),

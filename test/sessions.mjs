@@ -26,7 +26,7 @@ const auth = { Authorization: "Bearer agent-secret", "Content-Type": "applicatio
 const db = env.DB.db;
 const hook = (event, extra = {}, app = "") => call("/api/checkin", {
   method: "POST", headers: { ...auth, "X-HQ-App": app },
-  body: JSON.stringify({ session_id: "vs1", cwd: "C:\\Users\\drew\\my-app", hook_event_name: event, ...extra }),
+  body: JSON.stringify({ session_id: "vs1", cwd: "C:\\Users\\you\\my-app", hook_event_name: event, ...extra }),
 });
 const office = async () => (await (await call("/api/status", { headers: auth })).json()).agents;
 const desk = async (id) => (await office()).find((a) => a.id === id);

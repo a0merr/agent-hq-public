@@ -100,12 +100,12 @@ assert desk[-1][1] == "error" and "No ledger at" in desk[-1][2]["message"]
 # Log a Kalshi bet from the Money tab: system kalshi, the ticker in the market so it settles itself, once per id
 bets_db = tmp / "bets.db"
 r = money.log_bet({"ticker": "https://kalshi.com/markets/kxhighny/high-temp-nyc/kxhighny-26dec18-b45.5", "side": "no", "price": 96,
-                   "contracts": 20, "fee": 14, "label": "NYC high Dec 18: NO 45 to 46", "note": "Sam 10 + Alex 10", "rid": "a1b2c3d4"}, bets_db)
+                   "contracts": 20, "fee": 14, "label": "NYC high Dec 18: NO 45 to 46", "note": "the owner 10 + Dad 10", "rid": "a1b2c3d4"}, bets_db)
 assert r["ok"] and r["note"].startswith("Logged bet #1: $19.20 on NO at 96\u00a2 (20 contracts).") and "KXHIGHNY-26DEC18-B45.5" in r["note"], r
 with Ledger(bets_db) as led:
     b = led.get_bet(system="kalshi", ref="hq-a1b2c3d4")
     assert b["market"] == "NYC high Dec 18: NO 45 to 46 (KXHIGHNY-26DEC18-B45.5)" and b["side"] == "no" and b["stake_cents"] == 1920
-    assert abs(b["price"] - 0.96) < 1e-9 and b["fee_cents"] == 14 and b["note"] == "Sam 10 + Alex 10"
+    assert abs(b["price"] - 0.96) < 1e-9 and b["fee_cents"] == 14 and b["note"] == "the owner 10 + Dad 10"
     assert money.ticker_of(b) == "KXHIGHNY-26DEC18-B45.5", "settles by itself"
 again = money.log_bet({"ticker": "KXHIGHNY-26DEC18-B45.5", "side": "no", "price": 96, "contracts": 20, "fee": 14,
                        "label": "NYC high Dec 18: NO 45 to 46", "rid": "a1b2c3d4"}, bets_db)

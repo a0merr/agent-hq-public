@@ -36,7 +36,7 @@ const viewer = { Cookie: r.headers.get("Set-Cookie").split(";")[0] };
 
 // a Claude Code session: its prompt maps session -> desk
 const hook = (event, extra = {}) => call("/api/checkin", { method: "POST", headers: auth,
-  body: JSON.stringify({ session_id: "sess-1", cwd: "C:\\Users\\drew\\agent-hq", hook_event_name: event, ...extra }) });
+  body: JSON.stringify({ session_id: "sess-1", cwd: "C:\\Users\\you\\agent-hq", hook_event_name: event, ...extra }) });
 assert.equal((await hook("UserPromptSubmit")).status, 204);
 await hook("Stop");
 await hook("UserPromptSubmit");
@@ -111,7 +111,7 @@ assert.equal((await botReview(env)).bots.find((b) => b.id === "old-bot").label, 
 assert.ok(rv.trackingSince <= rv.today);
 
 // Friday's morning summary carries the review
-const friday = new Date("2026-12-18T14:00:00Z").getTime(); // 9 AM Friday in Indiana
+const friday = new Date("2026-12-18T14:00:00Z").getTime(); // 9 AM Friday, Eastern time
 const fri = await buildSummary(env, friday);
 const sec = fri.sections.find((x) => x.heading === "Weekly bot review");
 assert.ok(sec && /quiet/.test(sec.lines.join("\n")) && sec.lines.some((l) => l.includes("**Ghost**")));

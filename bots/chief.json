@@ -1,0 +1,23 @@
+{
+  "name": "Chief",
+  "room": "Office",
+  "folder": "~/Documents/agent-hq/chief",
+  "save_to": "briefs",
+  "timeout_minutes": 20,
+  "working_message": "Writing your brief",
+  "allow": [
+    "Bash(python ../scripts/chief.py:*)",
+    "Read",
+    "Glob",
+    "Grep",
+    "Skill(brief)"
+  ],
+  "deny": [
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Read(**/*credentials*)",
+    "Read(**/*token*.json)",
+    "Read(**/.ssh/**)"
+  ],
+  "prompt": "/brief\n\nThis run is unattended: nobody is there to answer questions, so never ask any, and end with the HQ-REPORT line as the brief says."
+}

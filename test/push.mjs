@@ -202,7 +202,7 @@ await settle();
 assert.equal(sent.length, 1);
 msg = await checkPush(sent.pop(), "Job Hunter is waiting on you");
 assert.equal(msg.body, "20 new matches. Tap to see what it needs.");
-assert.equal(msg.url, "/?agent=job-hunter");
+assert.equal(msg.url, "/approve.html?agent=job-hunter"); // the phone approval page
 
 // the service worker's fallback asks for the newest alert
 r = await call("/api/push/latest", { headers: viewer });
@@ -262,6 +262,14 @@ assert.equal(r.status, 401);
 env.REVIEW_DAY = "No day";
 let sum = await (await call("/api/summary", { headers: viewer })).json();
 assert.deepEqual(sum.sections.map((x) => x.heading.replace(/Since .*/, "Since")), ["Needs you", "Missed runs", "Since", "New reports"]);
+env.REVIEW_DAY = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "America/New_York" }).format(new Date());
+const weekly = await (await call("/api/summary", { headers: viewer })).json();
+assert.equal(weekly.sections.at(-1).heading, "Weekly bot review");
+const thisWeek = weekly.sections.find((x) => x.heading === "This week");
+assert.ok(thisWeek, "Fridays also count the week's Done page");
+assert.match(thisWeek.lines[0], /runs? finished.* in the last 7 days/);
+assert.match(weekly.sections.at(-1).lines[0], /^- Last 14 days: \d+ active/);
+delete env.REVIEW_DAY;
 assert.match(sum.sections[0].lines.join("\n"), /\*\*Grader\*\* stopped with an error: ESPN didn't answer/);
 assert.match(sum.sections[1].lines[0], /\*\*Sched Bot\*\* missed its .* run/);
 assert.match(sum.sections[2].lines.join("\n"), /\*\*Writer\*\*: finished once\. Latest: Draft ready/);
@@ -269,10 +277,6 @@ assert.ok(!sum.markdown.includes("Helper"), "subagents stay out of the summary")
 assert.equal(sum.reports[0].title, "Tuesday draft");
 assert.equal(sum.headline, "1 needs you, 1 missed run");
 assert.match(sum.markdown, /^# Morning summary, /);
-env.REVIEW_DAY = new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "America/New_York" }).format(new Date());
-const weekly = await (await call("/api/summary", { headers: viewer })).json();
-assert.equal(weekly.sections.at(-1).heading, "Weekly bot review");
-env.REVIEW_DAY = "No day"; // keeps the rest of the test the same on any day
 
 // the cron sends it once, in the 8 o'clock hour of HQ_TZ
 r = await call("/api/push/subscribe", { method: "POST", headers: page, body: JSON.stringify(sub) });

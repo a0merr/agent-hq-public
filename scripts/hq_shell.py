@@ -402,6 +402,41 @@ LIST_TASKS = (
     "next = $(if ($i.NextRunTime) { $i.NextRunTime.ToString('o') } else { '' }) } } | ConvertTo-Json -Compress"
 )
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# Approve / Decline on a GoodPicks draft pick, from the HQ (the owner's phone). The request has passed
+# Cloudflare Access and the viewer login; GoodPicks records the decision itself (scripts/review_pick.py:
+# approved or rejected, stamped "agent_hq", never over a pick that is no longer a draft). Approve never
+# publishes.
+GOODPICKS_DIR = Path(os.environ.get("GOODPICKS_DIR") or (Path.home() / "goodpicks"))
+PICK_KEY = re.compile(r"^[a-f0-9]{16}$")
+
+
+def review_pick(key: str, decision: str, email: str, run=subprocess.run, gb_dir: Path | None = None) -> dict:
+    gb_dir = gb_dir or GOODPICKS_DIR
+    if not PICK_KEY.match(key or "") or decision not in ("approve", "decline"):
+        return {"ok": False, "error": "Send a pick key and approve or decline."}
+    script = gb_dir / "scripts" / "review_pick.py"
+    if not script.is_file():
+        return {"ok": False, "error": f"GoodPicks isn't at {gb_dir} (set GOODPICKS_DIR)."}
+    try:
+        # python.exe beside pythonw.exe (autostart runs this helper windowless), with no console window
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").is_file():
+            exe = exe.parent / "python.exe"
+        out = run([str(exe), str(script), "--key", key, "--decision", decision, "--actor", email[:120]],
+                  cwd=str(gb_dir), capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "GoodPicks took too long to answer. Try again in a minute."}
+    lines = [ln for ln in (out.stdout or "").splitlines() if ln.strip().startswith("{")]
+    try:
+        answer = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        answer = {}
+    if not isinstance(answer, dict) or "ok" not in answer:
+        return {"ok": False, "error": "GoodPicks didn't say whether it worked. Check the review queue."}
+    return {"ok": bool(answer.get("ok")), **({"note": str(answer.get("note", ""))[:300]} if answer.get("ok")
+                                             else {"error": str(answer.get("error", ""))[:300]})}
+
+
 LOG_LINES = 80  # Read log: the last this-many lines
 # Read log hides anything that looks like a key, token or password
 SECRET_PATTERNS = [
@@ -682,6 +717,11 @@ class Helper:
             elif action == "applied":
                 name = str(msg.get("key", ""))
                 answer = self.applied(name)
+            elif action == "pick":
+                name = str(msg.get("key", ""))
+                # no scheduler restart here: it could cut off a running job. The Worker takes the pick
+                # off the desk's list itself, and GoodPicks's next check-in reads the tracker fresh.
+                answer = review_pick(name, str(msg.get("decision", "")), str(msg.get("email", "")))
             elif action == "bet":
                 bet = msg.get("bet") if isinstance(msg.get("bet"), dict) else {}
                 name = str(bet.get("ticker", ""))[:60]
@@ -690,7 +730,7 @@ class Helper:
                 answer = self.tasks.act(action, name)
         except Exception as exc:  # Task Scheduler not available, timeout, ...
             answer = {"ok": False, "error": f"Couldn't reach Task Scheduler: {exc}"}
-        if action in ("run", "restart", "stop", "open", "reveal", "applied", "bet"):
+        if action in ("run", "restart", "stop", "open", "reveal", "applied", "bet", "pick"):
             log(f"{action} {name} for {msg.get('email') or 'the HQ'}: {answer.get('note') or answer.get('error')}")
         self.send({"t": "task", "id": str(msg.get("id", ""))[:32], **answer})
 

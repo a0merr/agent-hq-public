@@ -1,0 +1,60 @@
+{
+ "_note": "Who Chief directs (scripts/chief.py reads this). projects: the agents Chief hands tasks to, each a one-off Claude Code run in that folder with only the 'allow' tools. bots: the scheduled tasks Chief may run or restart. Add one here and it's in Chief's reach; nothing else is.",
+ "deny": ["Read(**/.env)", "Read(**/.env.*)", "Read(**/*credentials*)", "Read(**/*token*.json)", "Read(**/.ssh/**)"],
+ "projects": {
+  "goodpicks": {
+   "desk": "GoodPicks agent", "room": "GoodPicks", "folder": "~/goodpicks", "ship": "goodpicks",
+   "about": "sports betting pick engine: models, odds pulls, grading, paper desks, model record",
+   "tests": "python -m pytest -q", "timeout_minutes": 40, "runtime": ["data/"],
+   "allow": ["Read", "Glob", "Grep", "Edit(src/**)", "Edit(scripts/**)", "Edit(tests/**)", "Write(src/**)",
+             "Write(scripts/**)", "Write(tests/**)", "Bash(python -m pytest:*)", "Bash(git status:*)",
+             "Bash(git diff:*)", "Bash(git log:*)"],
+   "never": "approve, decline or publish picks; place or log bets; run anything that pulls odds or spends API credits (snapshot_runner.py, scheduler.py and its jobs, the paper_* pick and close actions, model_record.py); edit anything in data/ or a .env file"
+  },
+  "scanner": {
+   "desk": "Scanner agent", "room": "GoodPicks", "folder": "~/my-scanner",
+   "ship": "scanner", "about": "Kalshi / prediction-market value scanner",
+   "tests": "python -m unittest discover tests", "timeout_minutes": 30,
+   "allow": ["Read", "Glob", "Grep", "Edit(src/**)", "Edit(tests/**)", "Write(src/**)", "Write(tests/**)",
+             "Bash(python -m unittest:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"],
+   "never": "place, log or change a bet or a Kalshi or Coinbase order; edit the P&L ledger; spend API credits"
+  },
+  "acme": {
+   "desk": "Acme agent", "room": "Acme Media", "folder": "~/Documents/agent-hq",
+   "about": "the Inbox and Calendar desks' bot (scripts/inbox_bot.py, read-only Gmail and Calendar)",
+   "tests": "python test/inbox_bot.py", "timeout_minutes": 25,
+   "allow": ["Read", "Glob", "Grep", "Edit(scripts/inbox_bot.py)", "Edit(test/inbox_bot.py)",
+             "Bash(python test/inbox_bot.py)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"],
+   "never": "send, reply to, forward, delete, archive or label an email; create, change or delete a calendar event; touch Google sign-in files or tokens; deploy Agent HQ"
+  },
+  "career": {
+   "desk": "Career agent", "room": "Career", "folder": "~/Documents/ai-job-search",
+   "about": "internship search: Job Hunter's scraper, cover letters, CV, company research, application tracker",
+   "tests": "python -m pytest -q tests", "timeout_minutes": 40,
+   "allow": ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "Edit(job_scraper/**)", "Write(job_scraper/**)",
+             "Edit(cover_letters/**)", "Write(cover_letters/**)", "Edit(company_research/**)", "Write(company_research/**)",
+             "Skill(job-application-assistant)", "Bash(python -m pytest:*)", "Bash(git status:*)", "Bash(git diff:*)",
+             "Bash(git log:*)"],
+   "never": "apply anywhere, submit a form, email or message anyone, mark an application as applied, or change portal settings"
+  },
+  "plot": {
+   "desk": "Plot agent", "room": "Acme Media", "folder": "~/Documents/my-channel", "ship": "plot",
+   "about": "The My Channel, the longform history YouTube channel: episode scripts, prompts, the video pipeline",
+   "tests": "python -m pytest -q", "timeout_minutes": 40,
+   "allow": ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "Edit(plot/**)", "Edit(tests/**)", "Edit(prompts/**)",
+             "Write(prompts/**)", "Edit(episodes/**)", "Write(episodes/**)", "Bash(python -m pytest:*)",
+             "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"],
+   "never": "upload or publish anything (YouTube or anywhere else); run anything that spends money or credits (ElevenLabs voices, image or video generation, paid APIs); delete footage, audio or renders"
+  }
+ },
+ "bots": {
+  "GoodPicks scheduler": {"task": "AgentHQ - GoodPicks scheduler", "project": "goodpicks",
+                          "log": "~/goodpicks/data/logs/scheduler.log", "single": "scheduler.py"},
+  "Price scanner": {"task": "AgentHQ - Price scanner", "project": "scanner", "log": "logs/scanner.log"},
+  "Money": {"task": "AgentHQ - Money", "project": "scanner", "log": "logs/money.log"},
+  "Inbox": {"task": "AgentHQ - Inbox", "project": "acme", "log": "logs/inbox-bot.log"},
+  "Calendar": {"task": "AgentHQ - Inbox", "project": "acme", "log": "logs/inbox-bot.log"},
+  "Applications": {"task": "AgentHQ - Job deadlines", "project": "career", "log": "logs/job-deadlines.log"},
+  "Job Hunter": {"task": "AgentHQ - Job Hunter", "project": "career", "log": "logs/bot-job-hunter.log"}
+ }
+}

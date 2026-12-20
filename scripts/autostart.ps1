@@ -18,10 +18,12 @@ $logs = Join-Path $hq "logs"
 $runner = Join-Path $PSScriptRoot "run_hidden.py"
 
 $bots = @(
-    # an example: a Python bot that keeps running (point Script at your own; Port = the port it serves, if any)
-    @{ Name = "AgentHQ - Example bot"
-       Script = "$HOME\my-bot\main.py"
-       Log = "example-bot.log"; Port = 0 },
+    @{ Name = "AgentHQ - Price scanner"
+       Script = "$HOME\my-scanner\src\server.py"
+       Log = "scanner.log"; Port = 8765 },
+    @{ Name = "AgentHQ - GoodPicks scheduler"
+       Script = "$HOME\goodpicks\scheduler.py"
+       Log = "goodpicks-scheduler.log"; Port = 0 },
     # the Applications desk in the Career room: drafted applications and their deadlines
     @{ Name = "AgentHQ - Job deadlines"
        Script = "$hq\scripts\job_deadlines.py"
