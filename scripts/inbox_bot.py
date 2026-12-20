@@ -60,7 +60,7 @@ from email.utils import getaddresses, parseaddr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_hq import checkin, post_report  # noqa: E402
+from agent_hq import checkin, post_board, post_report  # noqa: E402
 
 GROUP = "Acme Media"
 INBOX, CALENDAR = "Inbox", "Calendar"
@@ -727,6 +727,46 @@ def plan_calendar(events: list[dict], now: datetime, alert_min: int = 30) -> dic
     return {"status": status, "message": message[:140], "detail": "\n".join(lines), "ask": ask}
 
 
+BOARD_KEY = "acme-inbox"
+BOARD_RESEND_S = 2 * 3600  # an unchanged board still goes out this often, so its "updated" time stays true
+
+
+def inbox_board(important: list[dict], unread: int, events: list[dict], now: datetime, many: bool = False,
+                sorted_n: int | None = None) -> dict:
+    """The Acme Media room's inbox screen: unread and important counts and what's next on the calendar.
+    Like the desks, only senders, subjects and event titles, never an email itself."""
+    upcoming = sorted((e for e in events if not e["all_day"] and e["start"] > now), key=lambda e: e["start"])
+    nxt = upcoming[0] if upcoming else None
+    who = lambda m: f"{m['name']} ({m['account']})" if many else m["name"]  # noqa: E731
+    tiles = [
+        {"label": "Unread", "value": str(unread), "tone": "plain"},
+        {"label": "Important", "value": str(len(important)), "tone": "warn" if important else "good"},
+        {"label": "Next event", "value": f"{day_word(nxt['start'], now)} {clock(nxt['start'])}"[:28] if nxt else "nothing",
+         "tone": "plain"},
+        {"label": "Sorted today", "value": str(sorted_n) if sorted_n is not None else "off", "tone": "plain"},
+    ]
+    headline = f"{len(important)} important unread email" if important else "No important unread email"
+    if nxt:
+        headline += f"; next: {nxt['title']}, {day_word(nxt['start'], now)} {clock(nxt['start'])}"
+    lines = [{"t": f"{who(m)}: {m['subject']}", "tone": "warn"} for m in sorted(important, key=lambda m: -m["ts"])[:5]]
+    lines += [{"t": f"{day_word(e['start'], now)} {clock(e['start'])}: {e['title']} ({e['cal']})", "tone": "plain"}
+              for e in upcoming[:4]]
+    return {"title": "Inbox and calendar", "room": GROUP, "desk": INBOX, "headline": headline, "tiles": tiles, "lines": lines}
+
+
+def send_board(board: dict, state: dict, now_s: float | None = None) -> bool:
+    """Send the inbox board when it changed, or BOARD_RESEND_S after it last went out."""
+    now_s = now_s or time.time()
+    digest_ = hashlib.sha1(json.dumps(board, sort_keys=True).encode("utf-8")).hexdigest()
+    last = state.get("board") or {}
+    if last.get("hash") == digest_ and now_s - float(last.get("at") or 0) < BOARD_RESEND_S:
+        return False
+    if post_board(BOARD_KEY, {**board, "updated": int(now_s * 1000)}):
+        state["board"] = {"hash": digest_, "at": now_s}
+        return True
+    return False
+
+
 def md(text: str) -> str:
     return str(text).replace("|", "/").replace("\n", " ")
 
@@ -922,6 +962,9 @@ def run_once(now: datetime | None = None, *, quiet: bool = False, force_digest: 
     for name, plan in plans.items():
         if plan:
             _report(name, plan, state)
+    if not mail_err and not cal_err:
+        st = state.get("sorted_today") or {}
+        send_board(inbox_board(important, unread, events, now, many, st.get("n") if st.get("day") == today else None), state)
 
     due = now.hour >= _int("DIGEST_HOUR", 7) and state.get("digest_day") != today
     text = ""

@@ -201,7 +201,10 @@ function clamp(v, lo, hi, fallback) {
 let certs = { iss: "", at: 0, keys: [] };
 export const _resetShellForTests = () => { certs = { iss: "", at: 0, keys: [] }; };
 
-export async function accessLogin(request, env, now = Date.now()) {
+// opts: who may use this login (emails, default SHELL_EMAILS), named in the "isn't allowed" message as `what` and
+// `setting`. Signing in to the office (POST /api/login/access) passes its own list.
+export async function accessLogin(request, env, now = Date.now(), opts = {}) {
+  const { emails = env.SHELL_EMAILS, what = "open PowerShell", setting = "SHELL_EMAILS" } = opts;
   const team = String(env.ACCESS_TEAM || "").trim().toLowerCase();
   if (!/^[a-z0-9-]{1,63}$/.test(team)) return { why: "Set ACCESS_TEAM in wrangler.jsonc to your Cloudflare Access team name." };
   const token = request.headers.get("Cf-Access-Jwt-Assertion") || "";
@@ -227,8 +230,8 @@ export async function accessLogin(request, env, now = Date.now()) {
   if (!ok) return { why: "Your Cloudflare Access login didn't check out." };
   const email = String(body.email || "").trim().toLowerCase();
   if (!email) return { why: "Your Cloudflare Access login has no email address." };
-  const allowed = String(env.SHELL_EMAILS || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
-  if (allowed.length && !allowed.includes(email)) return { why: `${email} isn't allowed to open PowerShell (SHELL_EMAILS).` };
+  const allowed = String(emails || "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+  if (allowed.length && !allowed.includes(email)) return { why: `${email} isn't allowed to ${what} (${setting}).` };
   const aud = String((Array.isArray(body.aud) ? body.aud[0] : body.aud) || "");
   return { email, aud };
 }

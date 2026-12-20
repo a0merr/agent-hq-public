@@ -33,6 +33,8 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - A Done page: what every bot finished, by day.
 - Security-reviewed: no third-party script runs on the page (three.js and xterm.js are pinned copies whose SHA-384s the tests check), a strict CSP, login limits per address, preview URLs off, and PowerShell warns until it's pinned to your Cloudflare Access email and application.
 - A public demo mode (`wrangler.demo.jsonc`): the same page as a second Worker that runs simulated work only, with no login, database or secrets, for a link anyone can open.
+- Signing in with your Cloudflare Access login (its signed token checked by the Worker) instead of the viewer password, with the password kept as the backup.
+- A board on every room's wall: each project's own numbers (applications, a scanner's track record, a video pipeline, the inbox), taking turns when a room has two.
 
 ## Set up (about 15 minutes)
 
@@ -138,12 +140,20 @@ your PC is opened to the internet. The Worker's relay (`src\shell.js`, a Durable
 keystrokes and output between the page and your PC.
 
 Who can open a shell: someone who has **both** your Cloudflare Access login (the Worker checks
-Access's signed token itself) **and** the viewer password. The agent token (`HQ_TOKEN`) can't open
+Access's signed token itself) **and** a viewer login (the password, or the Access sign-in once it's pinned: see
+Security). The agent token (`HQ_TOKEN`) can't open
 one. Your PC connects with its own key, `SHELL_TOKEN`. A shell nobody types in for 30 minutes
 closes, at most 3 run at once, and `logs\shell.log` records each one opened and closed (not what
 you type). Stop `hq_shell.py` and the HQ can't reach your PC at all. To switch it off in the
 Worker, set `"SHELL": "off"` in `wrangler.jsonc` and deploy. To allow only certain Access logins,
 list them in `SHELL_EMAILS`.
+
+**PC offline** in the top bar means the helper's connection has gone quiet for 3 minutes. When the PC's Python bots
+are still checking in, it says **PowerShell helper offline** instead (and the 3-hour phone alert says to restart
+the helper, not to wake the PC): restart it with
+`Stop-ScheduledTask -TaskName "AgentHQ - PowerShell helper"; Start-ScheduledTask -TaskName "AgentHQ - PowerShell helper"`.
+The helper times its heartbeat with a monotonic clock, so Windows resyncing its clock (which once jumped back 4
+hours and left the HQ saying "offline" all evening) can't silence it.
 
 Set up once (PowerShell, in the agent-hq folder):
 
@@ -347,12 +357,22 @@ Desk messages, reports, logs, email subjects and job postings are data written b
 ## Project boards
 
 A project can put its own numbers on a screen in its room: `POST /api/checkin?type=board` with the agent token and
-`{key, data: {title, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}}`
-(tone: good, bad, warn or plain; only short text and numbers are kept). It comes with each status refresh and is
-drawn on the room's back wall, with `lines` as a ticker. **GoodPicks** sends one (`scripts\hq_board.py` in
-goodpicks, after each model record run): the model record's headline, the paper engine's go-live progress,
-its CLV, the consensus paper record, Odds API credits, and a ticker of today's paper picks, tonight's NBA absences and
-the latest tuning verdicts. Click it to open the GoodPicks model desk.
+`{key, data: {title, room, desk, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}}`
+(tone: good, bad, warn or plain; only short text and numbers are kept; Python: `agent_hq.post_board(key, data)`). It
+comes with each status refresh and is drawn on the back wall of `room` (or the room named like `key`), with `lines`
+as a ticker. A room with two boards shows them in turn, 12 seconds each. Clicking a board opens `desk`.
+
+| Room | Board | Sent by |
+|---|---|---|
+| GoodPicks | the model record, the paper engine's go-live progress, CLV, the consensus paper record, Odds API credits; ticker: today's paper picks, tonight's NBA absences, tuning verdicts | `scripts\hq_board.py` in goodpicks, after each model record run |
+| Career | applications drafted and waiting for you, applied, the next deadline, Job Hunter's last run; ticker: each one to submit | `scripts\boards.py` (the job tracker and Job Hunter's log) |
+| Trading | the Kalshi scanner's forecast check: today's buy-NO ranges and how that verdict has done since November, per contract after Kalshi's fee | `scripts\boards.py` (price-scanner's `data\check_history.json` and `data\morning\`) |
+| Acme Media | My Channel's episodes and where each stands (script, narration, pictures, video, uploaded); and, in turn, unread and important email and what's next on the calendar | `scripts\boards.py` (the channel's `episodes\`); `scripts\inbox_bot.py` |
+
+`scripts\boards.py` only reads those projects' folders (from `chief\roster.json`) and sends a board when it changes,
+and at least every 2 hours. `python scripts\boards.py --print` shows what it would send. It runs every 30 minutes as
+**AgentHQ - Boards** (`autostart.ps1 -Only Boards` sets that up). Chief's snapshot lists every board, and flags one
+that hasn't been sent for 6 hours.
 
 ## Connect other bots (Grok, cron jobs, scripts)
 
@@ -689,7 +709,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Remove   # und
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "PowerShell helper"   # just one, the others keep running
 ```
 
-It covers the price scanner, the GoodPicks scheduler, the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks and the Money desk. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
+It covers the price scanner, the GoodPicks scheduler, the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks, the Money desk and the room boards. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
 
 ## Statuses
 
@@ -771,7 +791,8 @@ npm run dev                        # http://localhost:8787
 ## Security
 
 - Check-ins need `HQ_TOKEN`. The page needs `VIEW_PASSWORD`, which sets an HttpOnly cookie for that one device, good for 30 days (only a hash of its secret is stored). Log out any device under **Approvals > Logged-in devices**. Changing the password logs every device out.
-- Wrong passwords are slowed down, and after 10 wrong passwords from one address in 15 minutes that address waits 15 minutes. For real sign-in (Google, email codes, MFA), put the Worker behind Cloudflare Access in the Zero Trust dashboard.
+- Wrong passwords are slowed down, and after 10 wrong passwords from one address in 15 minutes that address waits 15 minutes (to clear it early: `npx wrangler d1 execute agent-hq --remote --command "DELETE FROM login_fails"`). For real sign-in (Google, email codes, MFA), put the Worker behind Cloudflare Access in the Zero Trust dashboard.
+- **Signing in with Cloudflare Access:** once `ACCESS_AUD` and `SHELL_EMAILS` are in `wrangler.jsonc`, the page signs you in with your Access login, no viewer password: it asks `POST /api/login/access`, which checks Access's signed token (your team, this application's AUD tag, an email on the list) and gives that device the same 30-day session. `VIEW_EMAILS`, if set, is the list for the office instead (`SHELL_EMAILS` still guards PowerShell). The password keeps working as the backup, Log out still logs you out, and `"ACCESS_VIEW": "off"` turns it off. With it on, your Access login alone opens both the office and PowerShell, so keep Access's own sign-in strong (a one-time code to your email, or Google with 2-step).
 - `public/_headers` sets a strict Content Security Policy: scripts from the HQ itself only, plus the import map's hash. three.js and xterm.js are copied into `public/vendor` by `python scripts\vendor_libs.py` (pinned versions, each file's SHA-384 in `public/vendor/manifest.json`), so the page that can open PowerShell runs no other site's code. `test/vendor.mjs` fails the ship if a copy is missing or changed, or if the import map's hash is out of date.
 - PowerShell, Run now, Restart, Open, Approve and I applied need both the viewer login and a verified Cloudflare Access login. Pin them to you with `SHELL_EMAILS` (your Access email) and `ACCESS_AUD` (the Access application's AUD tag) in `wrangler.jsonc`; until both are set, the PowerShell window says so and shows the values to use.
 - `"preview_urls": false` in `wrangler.jsonc`: no per-version preview addresses, so workers.dev behind Cloudflare Access is the only way in.

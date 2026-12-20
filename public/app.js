@@ -566,7 +566,7 @@ function buildDepartment(parent, x, z, d, name, color, members) {
   const back = new THREE.MeshStandardMaterial({ color: 0x0b1424, roughness: 0.8 });
   block(parent, back, x + 0.45, z + 0.43, DW - 0.9, 0.12, 0, 1.0); // glass partition at the back
   if (/^money$/i.test(name)) buildMoneyScreen(parent, x, z);
-  if (/^goodpicks$/i.test(name)) buildBoardScreen(parent, x, z, "goodpicks");
+  else if (/^goodpicks$/i.test(name) || boardsIn(roomKey(name)).length) buildBoardScreen(parent, x, z, roomKey(name));
   // every slot gets a desk, so a room with one robot still looks like a working office
   const slots = Math.max(members.length, deskRows(d) * 3);
   const spare = new THREE.Color(color).multiplyScalar(0.55); // empty desks' chairs, a shade darker
@@ -777,23 +777,47 @@ function drawMoneyScreen() {
 }
 
 // ---------- project boards: a project's own numbers on a screen in its room ----------
-// GoodPicks's scripts/hq_board.py sends its model board (POST /api/checkin?type=board); it comes with each
-// status refresh as app.boards. Clicking the board opens the GoodPicks model desk.
+// Projects send boards (POST /api/checkin?type=board: GoodPicks's hq_board.py, scripts/boards.py, inbox_bot.py);
+// they come with each status refresh as app.boards. A board goes in the room it names (board.room), or the room
+// named like its key; a room with two boards shows them in turn, BOARD_TURN_MS each. Clicking a board opens the
+// desk it names (board.desk).
 let boardScreens = {};
 const BOARD_TONE = { good: "#4ade80", bad: "#f87171", warn: "#fbbf24", plain: "#e2e8f0" };
-function buildBoardScreen(parent, x, z, key) {
+const BOARD_TURN_MS = 12_000;
+const roomKey = (name) => String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+function boardsIn(room) {
+  return Object.entries(app.boards || {}).filter(([key, b]) => b && (b.room ? roomKey(b.room) : key) === room)
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+const boardRooms = () => [...new Set(Object.keys(app.boards || {}).map((k) => (app.boards[k]?.room ? roomKey(app.boards[k].room) : k)))].sort().join(",");
+// the board a room's screen shows right now: [key, board, index, count], or null
+function boardShown(room, now = Date.now()) {
+  const list = boardsIn(room);
+  if (!list.length) return null;
+  const i = Math.floor(now / BOARD_TURN_MS) % list.length;
+  return [list[i][0], list[i][1], i, list.length];
+}
+// the desk a click on a room's board opens: the one it names, else GoodPicks's model desk for its board
+function boardDesk(room) {
+  const shown = boardShown(room);
+  const want = String(shown?.[1]?.desk || (shown?.[0] === "goodpicks" || room === "goodpicks" ? "goodpicks-model" : "")).toLowerCase();
+  return want ? app.agents.find((a) => a.id === want || String(a.name).toLowerCase() === want)?.id || null : null;
+}
+function buildBoardScreen(parent, x, z, room) {
   block(parent, M.dark, x + 1.9, z + 0.43, 6.2, 0.1, 1.0, 1.75);
   const s = {
     head: canvasScreen(parent, x + 5, 1.98, z + 0.54, 6.0, 1.36, 1024, 232),
     tick: canvasScreen(parent, x + 5, 1.17, z + 0.54, 6.0, 0.28, 4096, 48),
     key: "",
   };
-  boardScreens[key] = s;
-  for (const part of [s.head, s.tick]) clickScreens.push({ mesh: part.plane, agent: "goodpicks-model", tab: "tab-team" });
+  boardScreens[room] = s;
+  for (const part of [s.head, s.tick]) clickScreens.push({ mesh: part.plane, board: room, tab: "tab-team" });
   s.tick.tex.wrapS = THREE.RepeatWrapping;
   s.tick.tex.repeat.x = (48 * (6.0 / 0.28)) / 4096;
   drawBoardScreens();
 }
+setInterval(() => { if (Object.keys(boardScreens).length) drawBoardScreens(); }, 3000); // a room's boards take turns
+
 function clipText(g, text, w) {
   let t = String(text || "");
   if (g.measureText(t).width <= w) return t;
@@ -801,9 +825,10 @@ function clipText(g, text, w) {
   return `${t}\u2026`;
 }
 function drawBoardScreens() {
-  for (const [key, s] of Object.entries(boardScreens)) {
-    const b = app.boards?.[key];
-    const k = JSON.stringify(b || null);
+  for (const [room, s] of Object.entries(boardScreens)) {
+    const shown = boardShown(room);
+    const [key, b, idx, count] = shown || [room, null, 0, 0];
+    const k = JSON.stringify([key, b || null]);
     if (k === s.key) continue;
     s.key = k;
     const { g, canvas: c, tex } = s.head;
@@ -813,11 +838,11 @@ function drawBoardScreens() {
     if (!b) {
       g.font = font(700, 40);
       g.fillStyle = "#94a3b8";
-      g.fillText("Waiting for GoodPicks's model board", 40, 132);
+      g.fillText(room === "goodpicks" ? "Waiting for GoodPicks's model board" : "Waiting for this room's board", 40, 132);
     } else {
       g.font = font(700, 22);
       g.fillStyle = "#fbbf24";
-      g.fillText(String(b.title || key).toUpperCase(), 40, 40);
+      g.fillText(String(b.title || key).toUpperCase() + (count > 1 ? `   ${idx + 1} of ${count}` : ""), 40, 40);
       g.textAlign = "right";
       g.fillStyle = "#94a3b8";
       g.fillText(`updated ${ago(b.updated)} ago`, c.width - 40, 40);
@@ -1679,6 +1704,7 @@ labels.domElement.addEventListener("pointerup", (e) => {
   const screen = id ? null : pickScreen();
   if (id) select(id, true, true);
   else if (screen?.agent && app.agents.some((a) => a.id === screen.agent)) select(screen.agent, true, true);
+  else if (screen?.board && boardDesk(screen.board)) select(boardDesk(screen.board), true, true);
   else if (screen) openTab(screen.tab);
   else if (app.selected) select(null);
 });
@@ -3869,7 +3895,7 @@ function scheduleText(a, d) {
 // Is your PC there? (GET /api/pc) Its PowerShell helper says "ping" to the HQ every minute; three missed
 // and the PC counts as offline: asleep, off or without internet. Bots on it don't run until it's back.
 
-const pcState = { at: 0, on: false, online: true, seen: null };
+const pcState = { at: 0, on: false, online: true, seen: null, bots: null };
 
 async function loadPc() {
   if (app.demo) return;
@@ -3878,7 +3904,7 @@ async function loadPc() {
     const res = await fetch("/api/pc", { credentials: "same-origin", cache: "no-store" });
     if (!res.ok) return;
     const p = await res.json();
-    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null });
+    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null });
   } catch {
     return; // the HQ itself is unreachable: the connection label already says so
   }
@@ -3889,10 +3915,14 @@ async function loadPc() {
 // never connected (PowerShell not set up) doesn't count as offline
 const pcOffline = () => !app.demo && pcState.on && !pcState.online && !!pcState.seen;
 
+// the PC's Python bots still checking in after the helper went quiet: the PC is on, only the helper is gone
+const helperOnly = () => !!pcState.bots && Date.now() - pcState.bots < 30 * 60_000 && pcState.bots > pcState.seen;
+
 function pcText() {
   const since = new Date(pcState.seen);
   const today = since.toDateString() === new Date().toDateString();
   const when = since.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+  if (helperOnly()) return `Your PC is on and its bots are checking in, but the HQ hasn't reached it since ${when}, so Run now and PowerShell won't work. Restart "AgentHQ - PowerShell helper" in Task Scheduler.`;
   return `Not connected since ${when}, so the bots on it aren't running. It may be asleep, off or without internet, or its PowerShell helper stopped.`;
 }
 
@@ -3901,7 +3931,7 @@ function renderPc() {
   const off = pcOffline();
   b.hidden = !off;
   if (!off) return;
-  b.textContent = `PC offline ${ago(pcState.seen)}`;
+  b.textContent = helperOnly() ? `PowerShell helper offline ${ago(pcState.seen)}` : `PC offline ${ago(pcState.seen)}`;
   b.title = `${pcText()} Click for Check-up.`;
 }
 $("pc-off").addEventListener("click", () => $("tab-checkup").click());
@@ -3914,7 +3944,7 @@ function renderCheckup() {
   renderReview();
   const now = Date.now();
   const items = [];
-  if (pcOffline()) items.push([{ id: "pc" }, "error", "Your PC is offline", pcText()]);
+  if (pcOffline()) items.push([{ id: "pc" }, "error", helperOnly() ? "The PowerShell helper isn't connected" : "Your PC is offline", pcText()]);
   for (const a of app.agents) {
     const st = stateOf(a);
     const age = now - a.updatedAt;
@@ -4166,7 +4196,8 @@ function render() {
   $("demo-btn").hidden = PREVIEW || demoSite;
   $("logout-btn").hidden = app.demo;
 
-  const key = groupsOf(app.agents.filter((a) => !isSub(a))).map(([g, m]) => g + ":" + m.map((a) => a.id + "/" + a.system).join(",")).join("|");
+  const key = groupsOf(app.agents.filter((a) => !isSub(a))).map(([g, m]) => g + ":" + m.map((a) => a.id + "/" + a.system).join(",")).join("|")
+    + "#" + boardRooms(); // a room's first board puts a screen on its wall
   if (key !== layoutKey) {
     layoutKey = key;
     rebuildOffice();
@@ -4221,7 +4252,26 @@ async function refresh() {
   }
 }
 
-function showLogin() { $("login").hidden = false; $("password").focus(); }
+// Signing in with Cloudflare Access: when the HQ sits behind Access and your email is on its list, the page asks for
+// a device session with that login (POST /api/login/access) before it shows the password form. Once per page load,
+// and not after Log out, so logging out still logs you out.
+let accessTried = false;
+async function tryAccess() {
+  if (accessTried || app.demo) return false;
+  accessTried = true;
+  const res = await fetch("/api/login/access", { method: "POST", credentials: "same-origin" }).catch(() => null);
+  if (res?.ok) return true;
+  if (res?.status === 401) $("login-error").textContent = (await res.json().catch(() => ({}))).error || "";
+  return false;
+}
+async function showLogin() {
+  if (await tryAccess()) {
+    refresh();
+    return;
+  }
+  $("login").hidden = false;
+  $("password").focus();
+}
 function hideLogin() { $("login").hidden = true; }
 
 $("login-form").addEventListener("submit", async (e) => {
@@ -4240,6 +4290,7 @@ $("login-form").addEventListener("submit", async (e) => {
 });
 
 $("logout-btn").addEventListener("click", async () => {
+  accessTried = true; // show the password form, not an instant Access sign-in
   await fetch("/api/logout", { method: "POST" }).catch(() => null);
   closeTerminal();
   Object.assign(app, { agents: [], events: [], lastOk: 0 });
@@ -4287,6 +4338,31 @@ function demoBoard() {
     lines: [{ t: "Tonight: a starting guard (Out): 33 min moved to 4 teammates", tone: "plain" },
       { t: "Paper: Skater A Over 2.5 shots +115", tone: "warn" }, { t: "Paper: Forward B Under 3.5 assists -105", tone: "warn" },
       { t: "Tuning NHL: not enough yet: 212 of 300 graded props", tone: "plain" }],
+  };
+}
+// more boards for Simulate work: two rooms' worth, so a visitor sees boards take turns (made-up numbers)
+function demoBoards() {
+  const now = Date.now();
+  return {
+    trading: { title: "Kalshi scanner", room: "Trading", desk: "Kalshi scanner", updated: now - 12 * 60_000,
+      headline: "Buy-NO ranges won 41 of 52 (79%), +2.6\u00a2 a contract after fees",
+      tiles: [{ label: "Buy NO today", value: "3", tone: "good" }, { label: "Record", value: "41-11", tone: "plain" },
+        { label: "Per contract", value: "+2.6\u00a2", tone: "good" }, { label: "Days tracked", value: "9", tone: "plain" }],
+      lines: [{ t: "Today: NO on City A 64-65\u00b0 at 66\u00a2 (forecast 31%, priced 34%)", tone: "good" },
+        { t: "Today: NO on City B 41-42\u00b0 at 71\u00a2 (forecast 22%, priced 28%)", tone: "good" },
+        { t: "Read at 10:10 AM; the scanner never trades", tone: "plain" }] },
+    "history-channel": { title: "History channel", room: "Acme Media", desk: "History writer", updated: now - 3 * 3600_000,
+      headline: "Ep 3 The Bronze Age Collapse: pictures (3 of 5)",
+      tiles: [{ label: "Episodes", value: "4", tone: "plain" }, { label: "Made", value: "2", tone: "plain" },
+        { label: "Uploaded", value: "1", tone: "good" }, { label: "Waiting on you", value: "Ep 2", tone: "warn" }],
+      progress: { label: "Ep 3", done: 3, of: 5 },
+      lines: [{ t: "Ep 2 Sumer's first cities: made, watch it before upload", tone: "warn" },
+        { t: "Ep 3 The Bronze Age Collapse: pictures", tone: "plain" }, { t: "Ep 1: uploaded privately", tone: "good" }] },
+    "acme-inbox": { title: "Inbox", room: "Acme Media", desk: "Thumbnail bot", updated: now - 4 * 60_000,
+      headline: "2 important unread; next: Team sync, today 3:00 PM",
+      tiles: [{ label: "Unread", value: "37", tone: "plain" }, { label: "Important", value: "2", tone: "warn" },
+        { label: "Next event", value: "3:00 PM", tone: "plain" }, { label: "Sorted today", value: "14", tone: "plain" }],
+      lines: [{ t: "Sponsor: Rate card for January", tone: "warn" }, { t: "Editor: Cut 2 is up", tone: "warn" }] },
   };
 }
 function demoChief() {
@@ -4364,7 +4440,7 @@ function startDemo() {
   demoSubs = 0;
   addDemoSub(app.agents[0], "Explore", "Find where hooks are parsed");
   addDemoSub(app.agents[0], "Plan", "Plan the subagent robots");
-  app.boards = { goodpicks: demoBoard() };
+  app.boards = { goodpicks: demoBoard(), ...demoBoards() };
   chiefView.data = demoChief();
   chiefView.key = "";
   renderChief();

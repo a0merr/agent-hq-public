@@ -149,6 +149,7 @@ export default {
       if (pathname === "/api/checkin" && method === "POST") return await checkin(request, env, url, ctx);
       if (pathname === "/api/status" && method === "GET") return await status(request, env);
       if (pathname === "/api/login" && method === "POST") return await login(request, env);
+      if (pathname === "/api/login/access" && method === "POST") return await loginAccess(request, env, url);
       if (pathname === "/api/logout" && method === "POST") return await logout(request, env);
       if (pathname === "/api/devices" && method === "GET") return await devicesRoute(request, env);
       if (pathname === "/api/devices/revoke" && method === "POST") return await revokeDevice(request, env, url);
@@ -725,6 +726,35 @@ async function login(request, env) {
   });
 }
 
+// ---------- signing in with Cloudflare Access ----------
+// POST /api/login/access: when Cloudflare Access has already checked who you are (its signed token comes with the
+// request: your team, this application's AUD tag, an email on the list), you get the same 30-day device session the
+// viewer password gives, without typing it. The page tries this before it shows the password form. It's on once
+// ACCESS_TEAM, ACCESS_AUD and an email list (VIEW_EMAILS, or SHELL_EMAILS when that's unset) are in wrangler.jsonc;
+// "ACCESS_VIEW": "off" turns it off. The password keeps working as the backup.
+export function accessViewSetup(env) {
+  if (String(env.ACCESS_VIEW || "").toLowerCase() === "off") return { on: false, why: "Signing in with Cloudflare Access is turned off (ACCESS_VIEW)." };
+  const emails = String(env.VIEW_EMAILS || env.SHELL_EMAILS || "").trim();
+  if (!env.ACCESS_TEAM || !env.ACCESS_AUD || !emails) {
+    return { on: false, why: "Signing in with Cloudflare Access needs ACCESS_TEAM, ACCESS_AUD and SHELL_EMAILS (or VIEW_EMAILS) in wrangler.jsonc." };
+  }
+  return { on: true, emails, setting: env.VIEW_EMAILS ? "VIEW_EMAILS" : "SHELL_EMAILS" };
+}
+
+async function loginAccess(request, env, url) {
+  if (!env.VIEW_PASSWORD) return json({ error: "Set the VIEW_PASSWORD secret first." }, 500);
+  if (request.headers.get("Origin") !== url.origin) return json({ error: "That page isn't the HQ." }, 403);
+  const setup = accessViewSetup(env);
+  if (!setup.on) return json({ error: setup.why, off: true }, 404);
+  if (!request.headers.get("Cf-Access-Jwt-Assertion")) return json({ error: "This page didn't come through Cloudflare Access.", off: true }, 404);
+  const who = await accessLogin(request, env, Date.now(), { emails: setup.emails, what: "open the office", setting: setup.setting });
+  if (!who.email) return json({ error: who.why }, 401);
+  const token = await newDevice(env, request, "Cloudflare Access");
+  return json({ ok: true, email: who.email }, 200, {
+    "Set-Cookie": `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${DEVICE_DAYS * 86400}`,
+  });
+}
+
 async function logout(request, env) {
   const d = parseDeviceCookie(readCookie(request, COOKIE));
   if (d && env.DB) {
@@ -763,7 +793,7 @@ function deviceLabel(ua) {
   return app ? `${kind}, ${app}` : kind;
 }
 
-async function newDevice(env, request) {
+async function newDevice(env, request, via = "") {
   await ensureSchema(env.DB);
   const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
   const id = [...rand(8)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -773,7 +803,8 @@ async function newDevice(env, request) {
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare("INSERT INTO devices (id, hash, label, created, expires, seen) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(id, await deviceHash(env, secret), deviceLabel(request.headers.get("User-Agent")), now, now + DEVICE_DAYS * 86400_000, now),
+      .bind(id, await deviceHash(env, secret), deviceLabel(request.headers.get("User-Agent")) + (via ? ` (${via})` : ""), now,
+        now + DEVICE_DAYS * 86400_000, now),
     env.DB.prepare("DELETE FROM devices WHERE expires < ?").bind(now),
   ]);
   return `v2.${id}.${secret}`;
@@ -1308,8 +1339,10 @@ async function chiefBot(request, env, url, ctx) {
 }
 
 // ---------- boards: a project's numbers on a screen in its room ----------
-// POST /api/checkin?type=board {key, data}: GoodPicks's scripts/hq_board.py sends its model board; it's kept in
-// meta as board:<key>, sent with /api/status, and drawn on the screen in that room. Only short text and numbers.
+// POST /api/checkin?type=board {key, data}: a project's board (GoodPicks's scripts/hq_board.py, and this repo's
+// scripts/boards.py and inbox_bot.py); it's kept in meta as board:<key>, sent with /api/status, and drawn on the
+// screen in its room: data.room (a room's name), or the room whose name matches the key. A room with two boards
+// shows them in turn. data.desk names the desk a click on the board opens. Only short text and numbers.
 const BOARD_TONES = new Set(["good", "bad", "warn", "plain"]);
 export function cleanBoard(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -1317,6 +1350,8 @@ export function cleanBoard(raw) {
   const int = (v, lo, hi) => (Number.isInteger(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : null);
   const out = {
     title: clean(raw.title, 40) || "Board",
+    room: clean(raw.room, 40),
+    desk: clean(raw.desk, 64),
     updated: Number.isFinite(Number(raw.updated)) ? Number(raw.updated) : Date.now(),
     headline: redact(raw.headline, 160),
     tiles: firstN(raw.tiles, 4).map((t) => ({ label: clean(t?.label, 32), value: clean(t?.value, 28), tone: tone(t?.tone) }))
@@ -1546,14 +1581,24 @@ async function pcPresence(env) {
   return { online: !!p.pc, seen: Number(p.seen) || null };
 }
 
+// The PC's Python bots (scheduled tasks on it) checking in means the PC itself is on, even when the helper's
+// connection is gone: then it's the helper to restart, not the PC to wake. {bots}: their latest check-in.
+export const PC_BOTS_FRESH_MS = 30 * 60_000;
+async function pcBots(env) {
+  if (!env.DB) return null;
+  await ensureSchema(env.DB);
+  const row = await env.DB.prepare("SELECT MAX(updated_at) AS t FROM agents WHERE system = 'Python'").first();
+  return Number(row?.t) || null;
+}
+
 // GET /api/pc: {on, online, seen} for the page's "PC offline" warning
 async function pcRoute(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   if (!shellOn(env)) return json({ on: false });
   try {
-    return json({ on: true, ...(await pcPresence(env)) });
+    return json({ on: true, ...(await pcPresence(env)), bots: await pcBots(env) });
   } catch {
-    return json({ on: true, online: false, seen: null, error: "The relay isn't reachable right now." });
+    return json({ on: true, online: false, seen: null, bots: null, error: "The relay isn't reachable right now." });
   }
 }
 
@@ -1583,12 +1628,17 @@ export async function pcWatch(env, now = Date.now()) {
   const since = localTime(p.seen, tz, day(p.seen) === day(now)
     ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
   const gone = Math.floor((now - p.seen) / 3600_000);
-  const sent = await pushMessage(env, {
+  const bots = await pcBots(env);
+  const helperOnly = bots && now - bots < PC_BOTS_FRESH_MS && bots > p.seen; // the PC is on; its helper isn't
+  const msg = helperOnly ? {
+    title: "The PowerShell helper isn't connected",
+    body: `Your PC is on and its bots are checking in, but the HQ hasn't reached the PC since ${since}, so Run now and `
+      + "PowerShell won't work. Restart \"AgentHQ - PowerShell helper\" in Task Scheduler.",
+  } : {
     title: gone >= 1 ? `Your PC has been offline for ${plural(gone, "hour")}` : "Your PC is offline",
     body: `Not connected since ${since}, so the bots on it aren't running. It may be asleep, off or without internet.`,
-    url: "/?tab=checkup",
-    tag: "pc",
-  }, env.HQ_URL || "https://agent-hq.example");
+  };
+  const sent = await pushMessage(env, { ...msg, url: "/?tab=checkup", tag: "pc" }, env.HQ_URL || "https://agent-hq.example");
   await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('pc_alerted', ?)").bind(String(p.seen)).run();
   return `sent to ${sent}`;
 }
@@ -2601,7 +2651,8 @@ export function shellWarning(env, gate) {
   if (!String(env.ACCESS_AUD || "").trim() && /^[A-Za-z0-9]{16,128}$/.test(gate.aud || "")) add.push(`"ACCESS_AUD": "${gate.aud}"`);
   if (!add.length) return "";
   return `Lock PowerShell to you: add ${add.join(" and ")} to "vars" in wrangler.jsonc, then npm run ship. Until then, `
-    + "anyone your Cloudflare Access lets in, for any app on your Access team, can open it.";
+    + "anyone your Cloudflare Access lets in, for any app on your Access team, can open it. The same two lines let you "
+    + "open the office with your Cloudflare Access login, without the viewer password.";
 }
 
 async function shellStatus(request, env, url) {

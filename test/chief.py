@@ -174,3 +174,18 @@ empty.mkdir()
 assert chief.goodpicks_model({"projects": {"goodpicks": {"folder": str(empty)}}}) == "No go-live check or prop tuning yet."
 
 print("chief: ok")
+
+# ---- project boards in the snapshot (Dec 19 2026) ----
+now_ms = 1_800_000_000_000
+bt = chief.format_boards({"boards": {
+    "career": {"title": "Career", "room": "Career", "updated": now_ms - 600_000, "headline": "7 drafted, waiting for you to submit",
+               "tiles": [{"label": "To submit", "value": "7"}, {"label": "Applied", "value": "2"}],
+               "lines": [{"t": "Submit: Acme, Security Intern"}]},
+    "trading": {"title": "Kalshi scanner", "room": "Trading", "updated": now_ms - 8 * 3600_000, "headline": "won 43 of 77",
+                "tiles": [], "progress": {"label": "x", "done": 1, "of": 4}, "lines": []},
+}}, now_ms=now_ms)
+assert bt.splitlines()[:4] == ["## Career [Career]", "- 7 drafted, waiting for you to submit", "- To submit: 7, Applied: 2",
+                               "- Submit: Acme, Security Intern"], bt
+assert "## Kalshi scanner [Trading]  (STALE: last sent" in bt and "- x: 1 of 4" in bt
+assert chief.format_boards({}) == "No project boards yet."
+print("chief boards: ok")

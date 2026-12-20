@@ -36,6 +36,10 @@ $bots = @(
     @{ Name = "AgentHQ - Money"
        Script = "$hq\scripts\money.py"
        Log = "money.log"; Port = 0 },
+    # the boards on the Career, Trading and Acme Media walls (reads those projects' files; see scripts\boards.py)
+    @{ Name = "AgentHQ - Boards"
+       Script = "$hq\scripts\boards.py"
+       Log = "boards.log"; Port = 0 },
     # lets the HQ's PowerShell panel reach this PC (needs SHELL_TOKEN and pywinpty)
     @{ Name = "AgentHQ - PowerShell helper"
        Script = "$hq\scripts\hq_shell.py"

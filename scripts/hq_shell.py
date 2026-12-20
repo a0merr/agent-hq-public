@@ -197,18 +197,20 @@ class WebSocket:
         self.buf = b[start + n:]
         return b[0] & 0x80, b[0] & 0x0F, payload
 
-    # the I/O thread
+    # the I/O thread. Every timer here uses time.monotonic(), never the wall clock: when Windows resyncs its clock
+    # and jumps back hours, a wall-clock timer would stop the heartbeat until the clock caught up, and the HQ would
+    # say "PC offline" the whole time (Dec 19 2026, a 4.4-hour jump).
     def run(self, on_message, ping_every: float = 25, dead_after: float = 75, beat_every: float = 60) -> None:
-        last_in = last_ping = last_beat = time.time()
+        last_in = last_ping = last_beat = time.monotonic()
         while True:
             self._flush()
             # a text "ping" the relay answers without waking up, noting the time: the HQ's "PC offline" check
-            if time.time() - last_beat > beat_every:
+            if time.monotonic() - last_beat > beat_every:
                 self.sock.sendall(self._frame_bytes(0x1, b"ping"))
-                last_beat = time.time()
+                last_beat = time.monotonic()
             frame = self._next_frame()
             if frame:
-                last_in = time.time()
+                last_in = time.monotonic()
                 fin, op, payload = frame
                 if op == 0x8:
                     raise Closed("the HQ closed the connection")
@@ -235,7 +237,7 @@ class WebSocket:
                     except OSError:
                         pass
                 if self.sock not in ready:
-                    now = time.time()
+                    now = time.monotonic()
                     if now - last_in > dead_after:
                         raise Closed("no reply from the HQ")
                     if now - last_ping > ping_every:
@@ -362,7 +364,7 @@ def open_console(cwd: Path, rows: int, cols: int):
 class Shell:
     def __init__(self, helper: "Helper", sid: str, cwd: Path, rows: int, cols: int):
         self.helper, self.sid = helper, sid
-        self.last_typed = time.time()
+        self.last_typed = time.monotonic()
         self.console = open_console(cwd, rows, cols)
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -695,7 +697,7 @@ class Helper:
         if kind == "open" and not shell:
             self.open(sid, msg)
         elif kind == "in" and shell:
-            shell.last_typed = time.time()
+            shell.last_typed = time.monotonic()
             try:
                 shell.console.write(str(msg.get("d", "")))
             except OSError:
@@ -796,7 +798,7 @@ class Helper:
     def _reaper(self) -> None:
         while True:
             time.sleep(30)
-            now = time.time()
+            now = time.monotonic()
             with self.lock:
                 idle = [s for s in self.shells.values() if now - s.last_typed > IDLE_LIMIT]
             for s in idle:

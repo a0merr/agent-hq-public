@@ -126,6 +126,12 @@ assert.equal((await call("/api/checkin?type=board", { method: "POST", body: JSON
   assert.equal(board.headline, "Model v1.6.0 3-1-0");
   assert.deepEqual(board.progress, { label: "Go-live checks", done: 2, of: 4 });
   assert.deepEqual(board.lines.map((l) => [l.t, l.tone]), [["Tonight: Jaylen Brown out", "plain"], ["Paper: Tatum Over 27.5", "warn"]]);
+  assert.equal(board.room, "", "no room: the room named like its key");
+  r = await call("/api/checkin?type=board", { method: "POST", headers: auth, body: JSON.stringify({ key: "plot", data: {
+    title: "My Channel", room: "Acme Media", desk: "My Channel", headline: "Ep 1 voiced" } }) });
+  assert.equal(r.status, 200);
+  const plot = (await (await call("/api/status", { headers: { Cookie: cookie } })).json()).boards.plot;
+  assert.deepEqual([plot.room, plot.desk], ["Acme Media", "My Channel"]);
 }
 
 // a check-in without a detail note clears the previous note

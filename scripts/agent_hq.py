@@ -64,6 +64,12 @@ def post_report(name: str, title: str, body: str, *, timeout: float = 15) -> boo
     return _post("/api/checkin?type=report", {"name": name, "title": str(title)[:140], "body": str(body)[:200_000]}, timeout)
 
 
+def post_board(key: str, data: dict, *, timeout: float = 15) -> bool:
+    """A project's board: the screen on its room's wall (headline, up to 4 tiles, progress, ticker lines).
+    data: {title, room, desk, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}"""
+    return _post("/api/checkin?type=board", {"key": key, "data": data}, timeout)
+
+
 def checkin(name: str, status: str, *, group: str = "General", system: str = "Python",
             message: str = "", detail: str = "", timeout: float = 5, log: bool = True,
             next_run: float | None = None, schedule: str = "", hold: bool = False, ask: dict | None = None,

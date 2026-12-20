@@ -55,6 +55,7 @@
   "Inbox": {"task": "AgentHQ - Inbox", "project": "acme", "log": "logs/inbox-bot.log"},
   "Calendar": {"task": "AgentHQ - Inbox", "project": "acme", "log": "logs/inbox-bot.log"},
   "Applications": {"task": "AgentHQ - Job deadlines", "project": "career", "log": "logs/job-deadlines.log"},
-  "Job Hunter": {"task": "AgentHQ - Job Hunter", "project": "career", "log": "logs/bot-job-hunter.log"}
+  "Job Hunter": {"task": "AgentHQ - Job Hunter", "project": "career", "log": "logs/bot-job-hunter.log"},
+  "Boards": {"task": "AgentHQ - Boards", "project": "career", "log": "logs/boards.log"}
  }
 }

@@ -44,10 +44,10 @@ const at = (iso) => new Date(iso).getTime();
 // ---- the page's warning ----
 assert.equal((await call("/api/pc")).status, 401);
 r = await (await call("/api/pc", { headers: viewer })).json();
-assert.deepEqual(r, { on: true, online: true, seen: presence.seen });
+assert.deepEqual(r, { on: true, online: true, seen: presence.seen, bots: null });
 presence = { pc: false, seen: at("2026-12-16T19:14:00Z") };
 r = await (await call("/api/pc", { headers: viewer })).json();
-assert.deepEqual(r, { on: true, online: false, seen: at("2026-12-16T19:14:00Z") });
+assert.deepEqual(r, { on: true, online: false, seen: at("2026-12-16T19:14:00Z"), bots: null });
 r = await (await call("/api/pc", { headers: viewer }, { ...env, SHELL: "off" })).json();
 assert.deepEqual(r, { on: false }, "no PowerShell relay, no warning");
 reachable = false;
@@ -89,4 +89,26 @@ assert.equal(await pcWatch({ ...env, SHELL: "off" }, Date.now()), "off");
 presence = { pc: false, seen: left2 };
 db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
 assert.equal(await pcWatch({ ...env, PC_OFFLINE_HOURS: "1" }, left2 + 3600_000 + 60_000), "sent to 0");
+
+// the helper's connection went quiet but the PC's Python bots keep checking in (a clock jump, Dec 19 2026):
+// the alert says to restart the helper, not that the PC is off, and the page gets the bots' last check-in
+const left3 = at("2026-12-19T22:20:00Z"); // 5:20 PM EST
+presence = { pc: false, seen: left3 };
+db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+await call("/api/quiet", { method: "POST", headers: viewer, body: JSON.stringify({ on: false, from: 23, to: 7 }) });
+const now3 = left3 + 3 * 3600_000 + 60_000;
+db.prepare("INSERT INTO agents (id, name, grp, system, status, message, updated_at) VALUES ('inbox', 'Inbox', 'Acme Media', 'Python', 'idle', '', ?)").run(now3 - 3 * 60_000);
+db.prepare("INSERT INTO agents (id, name, grp, system, status, message, updated_at) VALUES ('cc', 'Claude Code: x', 'Dev', 'Claude Code', 'idle', '', ?)").run(now3);
+r = await (await call("/api/pc", { headers: viewer })).json();
+assert.equal(r.bots, now3 - 3 * 60_000, "the Python bots' latest check-in, not Claude Code's");
+assert.equal(await pcWatch(env, now3), "sent to 0");
+m = pushes().at(-1);
+assert.equal(m.title, "The PowerShell helper isn't connected");
+assert.match(m.body, /since 5:20 PM, so Run now and PowerShell won't work\. Restart "AgentHQ - PowerShell helper"/);
+assert.equal(m.url, "/?tab=checkup");
+// bots quiet too (the PC really is off): the usual alert
+db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+db.prepare("UPDATE agents SET updated_at = ? WHERE id = 'inbox'").run(left3 - 60_000);
+assert.equal(await pcWatch(env, now3), "sent to 0");
+assert.equal(pushes().at(-1).title, "Your PC has been offline for 3 hours");
 console.log("pc.mjs: all checks passed");

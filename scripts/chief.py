@@ -183,6 +183,29 @@ def format_status(st: dict) -> str:
     return "\n".join(lines).strip() or "No desks yet."
 
 
+def format_boards(st: dict, now_ms: float | None = None) -> str:
+    """Every project board on the office walls (GoodPicks, Career, Trading, Acme Media...): headline, numbers
+    and the first ticker lines. These are each project's own numbers; a stale one means its poster stopped."""
+    now_ms = now_ms or time.time() * 1000
+    out = []
+    for key, b in sorted((st.get("boards") or {}).items()):
+        if not isinstance(b, dict):
+            continue
+        age = (now_ms - float(b.get("updated") or 0)) / 3600_000
+        stale = f"  (STALE: last sent {ago(b.get('updated'))} ago)" if age > 6 else ""
+        out.append(f"## {b.get('title') or key} [{b.get('room') or key}]{stale}")
+        if b.get("headline"):
+            out.append(f"- {b['headline']}")
+        tiles = ", ".join(f"{t.get('label')}: {t.get('value')}" for t in b.get("tiles") or [])
+        if tiles:
+            out.append(f"- {tiles}")
+        p = b.get("progress")
+        if p:
+            out.append(f"- {p.get('label') or 'Progress'}: {p.get('done')} of {p.get('of')}")
+        out += [f"- {l.get('t')}" for l in (b.get("lines") or [])[:5]]
+    return "\n".join(out) or "No project boards yet."
+
+
 def format_waiting(w: dict) -> str:
     lines = []
     for x in w.get("waiting", []):
@@ -526,10 +549,13 @@ def main(argv: list[str] | None = None) -> int:
         c, args = a.cmd, a.args
         if c == "snapshot":
             now = datetime.now()
+            seen = {}
+            status = lambda: seen.setdefault("st", hq_read("status"))  # noqa: E731  (read once for two sections)
             print(f"# Snapshot {now:%a %b %d, %I:%M %p}\n")
             print("\n\n".join([
                 section("Waiting on you", lambda: format_waiting(hq_read("waiting"))),
-                section("Every desk", lambda: format_status(hq_read("status"))),
+                section("Every desk", lambda: format_status(status())),
+                section("Project boards", lambda: format_boards(status())),
                 section("Scheduled tasks on this PC", lambda: format_tasks(tasks())),
                 section("Chief's handoffs (3 days)", lambda: delegated(r)),
                 section("GoodPicks model", lambda: goodpicks_model(r)),
