@@ -10,8 +10,9 @@ inbox one; this script sends the rest:
 
     career    Career room: applications drafted and waiting for you, applied, the next deadline, and
               Job Hunter's last run (ai-job-search's job_search_tracker.csv, logs\\bot-job-hunter.log)
-    trading   Trading room: the Kalshi scanner's forecast check, today's buy-NO ranges and how that verdict
-              has done since November (price-scanner's data\\check_history.json and data\\morning\\)
+    trading   Trading room: the Kalshi scanner's forecast check as its dashboard uses it, buying NO on long shots:
+              today's picks and their record, paper until 50 are graded (price-scanner's data\\check_history.json
+              and data\\morning\\)
     plot      Acme Media room: My Channel's episodes and where each one stands (its episodes\\)
 
 It only reads those folders (from chief\\roster.json: projects career, scanner and plot). It never applies,
@@ -127,36 +128,63 @@ def buy_no_result(row: dict) -> float:
     return (1 - int(row["came_true"])) - no_now - taker_fee(no_now)
 
 
+PAPER_PICKS = 50  # graded long-shot buy-NO picks before the record says much (the dashboard uses the same bar)
+
+
 def trading_board(history: list[dict], morning: dict | None, today: date) -> dict:
-    settled = [r for r in history if r.get("verdict") == "Buy now" and r.get("came_true") in (0, 1)]
+    """The Kalshi scanner's forecast check as its dashboard uses it: buy NO on long shots (YES ask 10 cents or less,
+    with a bid) that the forecast says are even less likely. Its record covers those picks only; the verdicts on
+    other ranges aren't recommendations and lost money (70 of them by Dec 19, -3 cents a contract)."""
+    shots = [r for r in history if r.get("long_shot")]
+    settled = [r for r in shots if r.get("verdict") == "Buy now" and r.get("came_true") in (0, 1)]
     won = sum(1 for r in settled if r["came_true"] == 0)
     net = sum(buy_no_result(r) for r in settled)
     per = net / len(settled) if settled else 0.0
     days = len({r.get("date") for r in history})
-    picks = [r for r in (morning or {}).get("rows", []) if r.get("verdict") == "Buy now"]
-    limits = [r for r in (morning or {}).get("rows", []) if str(r.get("verdict", "")).startswith("Limit at")]
+    live = len(settled) >= PAPER_PICKS and net > 0
+    today_rows = [r for r in (morning or {}).get("rows", []) if r.get("long_shot")]
+    picks = [r for r in today_rows if r.get("verdict") == "Buy now"]
+    limits = [r for r in today_rows if str(r.get("verdict", "")).startswith("Limit at")]
+    # who priced every range better, the forecast or the market (mean squared error)
+    graded = [r for r in history if r.get("came_true") in (0, 1) and r.get("forecast_chance") is not None
+              and r.get("market_chance") is not None]
+    err = lambda key: sum((float(r[key]) - r["came_true"]) ** 2 for r in graded) / len(graded)  # noqa: E731
     tiles = [
         {"label": "Buy NO today", "value": str(len(picks)) if morning else "not read yet", "tone": "plain"},
-        {"label": "Record, buy-NO", "value": f"{won}-{len(settled) - won}" if settled else "none yet", "tone": "plain"},
+        {"label": "Long-shot record", "value": f"{won}-{len(settled) - won}" if settled else "none yet", "tone": "plain"},
         {"label": "Per contract", "value": cents(per) if settled else "-", "tone": "good" if per > 0 else "bad" if per < 0 else "plain"},
-        {"label": "Days tracked", "value": str(days), "tone": "plain"},
+        {"label": "Graded picks", "value": f"{len(settled)} of {PAPER_PICKS}" if not live else str(len(settled)),
+         "tone": "good" if live else "warn"},
     ]
-    headline = (f"Buy-NO ranges won {won} of {len(settled)} ({won / len(settled):.0%}), {cents(per)} a contract after fees"
-                if settled else "Forecast check: no settled buy-NO ranges yet")
+    if settled:
+        headline = f"Long-shot buy-NO: won {won} of {len(settled)}, {cents(per)} a contract after Kalshi's fee"
+        if not live:
+            headline += " (paper)"
+    else:
+        headline = "Forecast check: no graded long-shot picks yet (paper)"
 
     def pick_line(r: dict, how: str) -> str:
         return (f"{how} {r.get('city', '')} {r.get('outcome', '')}: forecast "
                 f"{float(r.get('forecast_chance') or 0):.0%}, priced {float(r.get('market_chance') or 0):.0%}")
 
-    lines = [{"t": pick_line(r, "Today: NO on") + f", NO at {round((1 - float(r.get('yes_bid') or 0)) * 100)}\u00a2", "tone": "plain"}
+    tag = "" if live else " (paper)"
+    lines = [{"t": pick_line(r, f"Today{tag}: NO on") + f", NO at {round((1 - float(r.get('yes_bid') or 0)) * 100)}\u00a2",
+              "tone": "plain"}
              for r in sorted(picks, key=lambda r: float(r.get("forecast_chance") or 0) - float(r.get("market_chance") or 0))[:6]]
-    lines += [{"t": pick_line(r, f"Today: {r['verdict']} for NO on"), "tone": "plain"} for r in limits[:3]]
+    lines += [{"t": pick_line(r, f"Today{tag}: {r['verdict']} for NO on"), "tone": "plain"} for r in limits[:3]]
     if not morning:
         lines.append({"t": f"Today's check ({day_label(today)}) is read between 10 AM and 1 PM", "tone": "plain"})
     elif not picks and not limits:
-        lines.append({"t": f"Today's check ({day_label(today)}): nothing worth buying", "tone": "plain"})
-    lines.append({"t": "The forecast check's verdicts since November, NO bought at the morning's price after Kalshi's "
-                       "fee, before any broker fee. The scanner never trades: it says where to look.", "tone": "plain"})
+        lines.append({"t": f"Today's check ({day_label(today)}): no long shot worth buying NO on", "tone": "plain"})
+    if not live:
+        lines.append({"t": f"Paper: {len(settled)} graded picks over {days} days. One long shot hitting wipes out dozens "
+                           f"of wins, so the record means little before {PAPER_PICKS}.", "tone": "warn"})
+    if graded:
+        fc, mk = err("forecast_chance"), err("market_chance")
+        lines.append({"t": f"Across all {len(graded)} ranges the {'market' if mk < fc else 'forecast'} priced better "
+                           f"(error {min(fc, mk):.3f} vs {max(fc, mk):.3f})", "tone": "plain"})
+    lines.append({"t": "NO bought at the morning's price after Kalshi's fee, before any broker fee. The scanner never "
+                       "trades: it says where to look.", "tone": "plain"})
     return {"title": "Kalshi scanner", "room": "Trading", "desk": "Price scanner", "headline": headline,
             "tiles": tiles, "lines": lines}
 

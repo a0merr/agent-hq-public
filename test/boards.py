@@ -39,30 +39,43 @@ with tempfile.TemporaryDirectory() as d:
     assert h["kind"] == "done" and h["new"] is None and h["text"].startswith("No new matches") and h["at"] == 1797608797.13
     assert boards.hunter_last(d / "missing", d / "lastrun") is None
 
-# ---------- Trading: buy-NO record, after Kalshi's taker fee ----------
+# ---------- Trading: the dashboard's long-shot buy-NO picks, after Kalshi's taker fee ----------
 assert abs(boards.taker_fee(0.5) - 0.0175) < 1e-9
+ls = dict(long_shot=True)
 hist = [
-    {"date": "2026-12-01", "verdict": "Buy now", "yes_bid": 0.40, "came_true": 0},  # NO at 60c wins: +0.40 - fee
-    {"date": "2026-12-01", "verdict": "Buy now", "yes_bid": 0.30, "came_true": 1},  # NO at 70c loses: -0.70 - fee
-    {"date": "2026-12-02", "verdict": "Skip", "yes_bid": 0.10, "came_true": 0},
-    {"date": "2026-12-02", "verdict": "Buy now", "yes_bid": 0.50, "came_true": None},  # not settled
+    {"date": "2026-12-01", "verdict": "Buy now", "yes_bid": 0.05, "came_true": 0, "forecast_chance": 0.01, "market_chance": 0.06, **ls},  # NO at 95c wins
+    {"date": "2026-12-01", "verdict": "Buy now", "yes_bid": 0.04, "came_true": 1, "forecast_chance": 0.02, "market_chance": 0.05, **ls},  # NO at 96c loses
+    {"date": "2026-12-01", "verdict": "Buy now", "yes_bid": 0.40, "came_true": 1, "forecast_chance": 0.1, "market_chance": 0.45},  # not a long shot: left out
+    {"date": "2026-12-02", "verdict": "Skip", "yes_bid": 0.05, "came_true": 0, "forecast_chance": 0.05, "market_chance": 0.06, **ls},
+    {"date": "2026-12-02", "verdict": "Buy now", "yes_bid": 0.03, "came_true": None, **ls},  # not settled
 ]
-net = (0.40 - boards.taker_fee(0.60)) + (-0.70 - boards.taker_fee(0.70))
+net = (0.05 - boards.taker_fee(0.95)) + (-0.96 - boards.taker_fee(0.96))
 morning = {"rows": [
-    {"verdict": "Buy now", "city": "Austin", "outcome": "64\u00b0 to 65\u00b0", "yes_bid": 0.34, "forecast_chance": 0.305, "market_chance": 0.345},
-    {"verdict": "Buy now", "city": "Miami", "outcome": "71\u00b0 to 72\u00b0", "yes_bid": 0.80, "forecast_chance": 0.58, "market_chance": 0.82},
-    {"verdict": "Limit at $0.72", "city": "Denver", "outcome": "50\u00b0 or above", "yes_bid": 0.2, "forecast_chance": 0.1, "market_chance": 0.25},
-    {"verdict": "Skip", "city": "Chicago", "outcome": "x", "yes_bid": 0.2},
+    {"verdict": "Buy now", "city": "Austin", "outcome": "59\u00b0 or below", "yes_bid": 0.04, "forecast_chance": 0.01, "market_chance": 0.05, **ls},
+    {"verdict": "Buy now", "city": "Miami", "outcome": "71\u00b0 to 72\u00b0", "yes_bid": 0.80, "forecast_chance": 0.58, "market_chance": 0.82},  # not a long shot
+    {"verdict": "Limit at $0.95", "city": "Denver", "outcome": "60\u00b0 or above", "yes_bid": 0.04, "forecast_chance": 0.02, "market_chance": 0.05, **ls},
 ]}
 t = boards.trading_board(hist, morning, today)
-assert t["headline"] == f"Buy-NO ranges won 1 of 2 (50%), {boards.cents(net / 2)} a contract after fees", t["headline"]
+assert t["headline"] == f"Long-shot buy-NO: won 1 of 2, {boards.cents(net / 2)} a contract after Kalshi's fee (paper)", t["headline"]
 assert [(x["label"], x["value"], x["tone"]) for x in t["tiles"]] == [
-    ("Buy NO today", "2", "plain"), ("Record, buy-NO", "1-1", "plain"), ("Per contract", boards.cents(net / 2), "bad"), ("Days tracked", "2", "plain")]
-assert t["lines"][0]["t"] == "Today: NO on Miami 71\u00b0 to 72\u00b0: forecast 58%, priced 82%, NO at 20\u00a2", "the biggest gap first"
-assert t["lines"][2]["t"].startswith("Today: Limit at $0.72 for NO on Denver")
-assert t["lines"][-1]["t"].startswith("The forecast check's verdicts since November") and "never trades" in t["lines"][-1]["t"]
+    ("Buy NO today", "1", "plain"), ("Long-shot record", "1-1", "plain"), ("Per contract", boards.cents(net / 2), "bad"),
+    ("Graded picks", "2 of 50", "warn")], t["tiles"]
+texts = [l["t"] for l in t["lines"]]
+assert texts[0] == "Today (paper): NO on Austin 59\u00b0 or below: forecast 1%, priced 5%, NO at 96\u00a2", texts
+assert texts[1].startswith("Today (paper): Limit at $0.95 for NO on Denver")
+assert not any("Miami" in x for x in texts), "only long shots, as the dashboard shows"
+assert texts[2].startswith("Paper: 2 graded picks over 2 days") and "before 50" in texts[2]
+assert texts[3].startswith("Across all 4 ranges the market priced better"), texts[3]
+assert texts[-1].startswith("NO bought at the morning's price") and "never trades" in texts[-1]
+# 50 graded picks that made money: no longer paper
+won = [{"date": f"2026-11-{i % 28 + 1:02d}", "verdict": "Buy now", "yes_bid": 0.05, "came_true": 0, "forecast_chance": 0.01,
+        "market_chance": 0.06, **ls} for i in range(50)]
+live = boards.trading_board(won, morning, today)
+assert not live["headline"].endswith("(paper)") and live["tiles"][3] == {"label": "Graded picks", "value": "50", "tone": "good"}
+assert live["lines"][0]["t"].startswith("Today: NO on Austin")
 none_yet = boards.trading_board([], None, today)
 assert none_yet["tiles"][0]["value"] == "not read yet" and "between 10 AM and 1 PM" in none_yet["lines"][0]["t"]
+assert none_yet["headline"] == "Forecast check: no graded long-shot picks yet (paper)"
 
 # ---------- My Channel ----------
 with tempfile.TemporaryDirectory() as d:

@@ -8,9 +8,9 @@ Grok / cron bots  ─┼─ POST /api/checkin ─▶ Cloudflare Worker + D1 ◀�
 Python scripts    ─┘     (HQ_TOKEN)                                      (viewer password)
 ```
 
-![Agent HQ: the 3D office, a live terminal for one Claude Code session, and its card](docs/agent-hq.png)
+![Agent HQ's public demo: a robot's live terminal, the whole office at work, then the Boards tour](docs/agent-hq-demo.gif)
 
-*Simulated work, from the page's "Simulate work" button.*
+**[Try the live demo](https://agent-hq-demo.a0merr.workers.dev)**: every agent in it is simulated, so click a robot, open its terminal, ask Chief or take the Boards tour. Nothing to sign up for. ([Source](https://github.com/a0merr/agent-hq-public))
 
 **Highlights**
 
@@ -371,7 +371,7 @@ fingers on a phone) or the arrow keys to slide it left, right, in and out, and H
 |---|---|---|
 | GoodPicks | the model record, the paper engine's go-live progress, CLV, the consensus paper record, Odds API credits; ticker: today's paper picks, tonight's NBA absences, tuning verdicts | `scripts\hq_board.py` in goodpicks, after each model record run |
 | Career | applications drafted and waiting for you, applied, the next deadline, Job Hunter's last run; ticker: each one to submit | `scripts\boards.py` (the job tracker and Job Hunter's log) |
-| Trading | the Kalshi scanner's forecast check: today's buy-NO ranges and how that verdict has done since November, per contract after Kalshi's fee | `scripts\boards.py` (price-scanner's `data\check_history.json` and `data\morning\`) |
+| Trading | the Kalshi scanner's forecast check as its dashboard uses it: today's buy-NO picks on long shots, their record (per contract, after Kalshi's fee), marked paper until 50 are graded and they made money, and whether the forecast or the market priced all ranges better | `scripts\boards.py` (price-scanner's `data\check_history.json` and `data\morning\`) |
 | Acme Media | My Channel's episodes and where each stands (script, narration, pictures, video, uploaded); and, in turn, unread and important email and what's next on the calendar | `scripts\boards.py` (the channel's `episodes\`); `scripts\inbox_bot.py` |
 
 `scripts\boards.py` only reads those projects' folders (from `chief\roster.json`) and sends a board when it changes,

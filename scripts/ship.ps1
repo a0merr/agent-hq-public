@@ -56,13 +56,14 @@ function Restart-Bot($name) {
 
 # Which bot restarts when a file changes. Shared files restart every bot that uses them.
 $botsFor = @{
-    "scripts/job_deadlines.py" = @("AgentHQ - Job deadlines")
+    "scripts/job_deadlines.py" = @("AgentHQ - Job deadlines", "AgentHQ - Boards")  # boards.py reads the tracker with it
     "scripts/inbox_bot.py"     = @("AgentHQ - Inbox")
     "scripts/money.py"         = @("AgentHQ - Money")
+    "scripts/boards.py"        = @("AgentHQ - Boards")
     "scripts/hq_shell.py"      = @("AgentHQ - PowerShell helper")
     "scripts/codex_hook.py"    = @("AgentHQ - PowerShell helper")
-    "scripts/agent_hq.py"      = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money")
-    "scripts/run_hidden.py"    = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - PowerShell helper")
+    "scripts/agent_hq.py"      = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards")
+    "scripts/run_hidden.py"    = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards", "AgentHQ - PowerShell helper")
 }
 $everyBot = @($botsFor.Values | ForEach-Object { $_ } | Sort-Object -Unique)
 
