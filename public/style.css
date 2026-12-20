@@ -927,3 +927,9 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
 .chief-a { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 13px; }
 .chief-brief .md { margin-top: 6px; font-size: 13px; }
 .chief-lines { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: var(--ink); }
+
+/* the public demo site (DEMO=true): a banner, and nothing that needs a login or a PC */
+.demo-banner { position: relative; z-index: 50; padding: 7px 14px; font-size: 13px; text-align: center; color: #0b1020;
+  background: linear-gradient(90deg, #a78bfa, #38bdf8); }
+.demo-banner a { color: #0b1020; font-weight: 700; margin-left: 6px; }
+.demo-site #shell-btn, .demo-site #logout-btn, .demo-site #demo-btn, .demo-site a[href="/approve.html"], .demo-site #term-ps { display: none !important; }

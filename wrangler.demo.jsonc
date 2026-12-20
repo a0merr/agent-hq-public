@@ -1,0 +1,20 @@
+{
+	// The public demo of Agent HQ: the same page, running Simulate work only. No database, no secrets, no
+	// PowerShell, no cron; every /api/ route but /api/mode answers "this is the demo". Deploy it from the public copy:
+	//   npx wrangler deploy -c wrangler.demo.jsonc --var DEMO_REPO:https://github.com/YOU/agent-hq-public
+	// It goes to https://agent-hq-demo.YOUR-SUBDOMAIN.workers.dev. If Cloudflare Access covers every workers.dev
+	// address of your account, leave this one out of it, or nobody else can open it.
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "agent-hq-demo",
+	"main": "src/index.js",
+	"compatibility_date": "2025-10-01",
+	"preview_urls": false,
+	"assets": {
+		"directory": "./public"
+	},
+	"vars": {
+		"DEMO": "true",
+		"HQ_TITLE": "Agent HQ",
+		"DEMO_REPO": ""
+	}
+}

@@ -128,6 +128,10 @@ export default {
 
     try {
       if (pathname === "/api/health") return json({ ok: true });
+      // the public demo (wrangler.demo.jsonc, DEMO=true): the page runs Simulate work and nothing else answers
+      const demo = env.DEMO === "true";
+      if (pathname === "/api/mode") return json(demo ? { demo: true, repo: clean(env.DEMO_REPO, 200) } : { demo: false });
+      if (demo) return json({ error: "This is the public demo: every agent is simulated and nothing real is stored." }, 404);
 
       // PowerShell relay (src/shell.js). The PC dials in on /api/checkin, which skips Access.
       if (pathname === "/api/checkin" && isUpgrade(request)) return await shellPc(request, env);

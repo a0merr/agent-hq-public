@@ -32,6 +32,7 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - Approvals, a one-column phone page: approve or decline picks at a review gate, mark applications applied, restart a bot that missed its run, ask Chief, and log out other devices.
 - A Done page: what every bot finished, by day.
 - Security-reviewed: no third-party script runs on the page (three.js and xterm.js are pinned copies whose SHA-384s the tests check), a strict CSP, login limits per address, preview URLs off, and PowerShell warns until it's pinned to your Cloudflare Access email and application.
+- A public demo mode (`wrangler.demo.jsonc`): the same page as a second Worker that runs simulated work only, with no login, database or secrets, for a link anyone can open.
 
 ## Set up (about 15 minutes)
 
@@ -71,6 +72,22 @@ npx wrangler secret put VIEW_PASSWORD   # you use this to open the page
 ```
 
 Open your URL, enter the viewer password, and press **Simulate work** to see a full office before any agent has checked in.
+
+## Public demo
+
+`wrangler.demo.jsonc` deploys the same page as a second Worker, **agent-hq-demo**, that runs **Simulate work** and
+nothing else: no login, no database, no secrets, no PowerShell, no cron. `/api/mode` tells the page it's the demo, so
+it starts the simulation (with Chief's tab and a project board filled in), hides PowerShell, Approvals and Log out,
+and shows a banner with a link to the source. Every other `/api/` route answers "this is the public demo". Deploy it
+from the public copy, so the page carries no personal names:
+
+```powershell
+cd $HOME\agent-hq-public
+npx wrangler deploy -c wrangler.demo.jsonc --var DEMO_REPO:https://github.com/YOU/agent-hq-public
+```
+
+It goes to `https://agent-hq-demo.YOUR-SUBDOMAIN.workers.dev`. If Cloudflare Access covers every workers.dev address
+on your account, leave this one out of it.
 
 ## Connect Claude Code
 

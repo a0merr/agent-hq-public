@@ -47,6 +47,7 @@ const THEMES = {
 
 const REFRESH_MS = 15_000;
 const PREVIEW = window.HQ_PREVIEW === true; // set only by the hosted demo preview
+let demoSite = false; // a public demo deployment (DEMO=true, wrangler.demo.jsonc): simulated work only, see enterDemoSite
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 // phones open to the list; the 3D office is one tap away
 const phoneMQ = matchMedia("(max-width: 700px)");
@@ -4162,7 +4163,7 @@ function render() {
   $("title").textContent = app.title;
   $("login-title").textContent = app.title;
   $("demo-btn").setAttribute("aria-pressed", String(app.demo));
-  $("demo-btn").hidden = PREVIEW;
+  $("demo-btn").hidden = PREVIEW || demoSite;
   $("logout-btn").hidden = app.demo;
 
   const key = groupsOf(app.agents.filter((a) => !isSub(a))).map(([g, m]) => g + ":" + m.map((a) => a.id + "/" + a.system).join(",")).join("|");
@@ -4249,6 +4250,8 @@ $("logout-btn").addEventListener("click", async () => {
 // ---------- simulated work (runs only in your browser; nothing is sent) ----------
 
 const DEMO = [
+  ["Chief", "Office", "Claude Code"],
+  ["GoodPicks model", "GoodPicks", "Python"],
   ["Claude Code: agent-hq", "Dev sessions", "Claude Code"],
   ["Claude Code: goodpicks", "Dev sessions", "Claude Code"],
   ["Codex: edgelab", "Dev sessions", "Codex"],
@@ -4273,6 +4276,30 @@ const DEMO_MSG = {
   error: ["Turn stopped by an API error", "Rate limited by the API"],
   idle: ["Office check-in", "Session ended"],
 };
+// the GoodPicks room's board and Chief's tab in Simulate work (made-up numbers and players)
+function demoBoard() {
+  return {
+    title: "GoodPicks model", updated: Date.now() - 40 * 60_000,
+    headline: "Model v1.6.0 18-12-1, +4.2u (ROI +13.5%), CLV +1.8% on 26, 31 graded",
+    tiles: [{ label: "1.6.0 props graded", value: "31 of 50", tone: "warn" }, { label: "CLV, engine 1.6.0", value: "+1.8% on 26", tone: "good" },
+      { label: "Consensus paper", value: "14-11, CLV +0.9%", tone: "plain" }, { label: "Odds API credits", value: "212 left", tone: "plain" }],
+    progress: { label: "Go-live checks", done: 2, of: 4 },
+    lines: [{ t: "Tonight: a starting guard (Out): 33 min moved to 4 teammates", tone: "plain" },
+      { t: "Paper: Skater A Over 2.5 shots +115", tone: "warn" }, { t: "Paper: Forward B Under 3.5 assists -105", tone: "warn" },
+      { t: "Tuning NHL: not enough yet: 212 of 300 graded props", tone: "plain" }],
+  };
+}
+function demoChief() {
+  const now = Date.now();
+  return {
+    brief: { id: 1, ts: now - 95 * 60_000, title: "Chief, evening brief",
+      body: "**Needs you**\n- 3 picks waiting at the review gate\n- Acme Robotics application closes Dec 21: submit it, then mark it applied\n\n"
+        + "**I handled**\n- Restarted the Inbox sorter after a Gmail timeout at 9:42 AM\n\n"
+        + "**Agents**\n- Career: green, 4 new matches\n- GoodPicks: green, model record updated, 2 paper picks tonight\n- Ops: green" },
+    asks: [{ id: 2, q: "What broke today?", asked: now - 30 * 60_000, status: "answered", updated: now - 28 * 60_000,
+      answer: "Only the **Inbox sorter**: Gmail timed out at 9:42 AM. I restarted it and it has checked in twice since. Nothing else is red." }],
+  };
+}
 let demoTimer = null;
 const pickOne = (list) => list[Math.floor(Math.random() * list.length)];
 function demoStatus() {
@@ -4337,8 +4364,14 @@ function startDemo() {
   demoSubs = 0;
   addDemoSub(app.agents[0], "Explore", "Find where hooks are parsed");
   addDemoSub(app.agents[0], "Plan", "Plan the subagent robots");
+  app.boards = { goodpicks: demoBoard() };
+  chiefView.data = demoChief();
+  chiefView.key = "";
+  renderChief();
+  renderChiefSlot();
   render();
-  if (PREVIEW) {
+  drawBoardScreens();
+  if (PREVIEW || demoSite) {
     // show the robot card right away in the hosted preview
     setTimeout(() => {
       const a = app.agents[0];
@@ -4474,6 +4507,7 @@ function demoTerminal() {
 }
 
 function stopDemo() {
+  if (demoSite) return; // the public demo has nothing real to go back to
   app.demo = false;
   closeTerminal();
   clearInterval(demoTimer);
@@ -4548,6 +4582,21 @@ async function askChief() {
   const q = box.value.trim();
   const note = $("chief-note");
   if (!q || chiefView.sending) return;
+  if (app.demo) { // simulated: a canned answer a moment later
+    const asks = chiefView.data?.asks || [];
+    const a = { id: Date.now(), q, asked: Date.now(), status: "working", answer: "" };
+    chiefView.data = { ...chiefView.data, asks: [a, ...asks] };
+    box.value = "";
+    note.textContent = "Simulated: Chief is on it.";
+    note.hidden = false;
+    renderChief();
+    setTimeout(() => {
+      Object.assign(a, { status: "answered", answer: "In the live HQ, Chief reads every desk and answers here (and on your phone). This demo's agents are simulated, so this answer is too." });
+      chiefView.key = "";
+      renderChief();
+    }, 2500);
+    return;
+  }
   chiefView.sending = true;
   $("chief-send").setAttribute("aria-disabled", "true");
   try {
@@ -4578,6 +4627,28 @@ function renderChiefSlot() {
     brief ? h("ul", { class: "chief-lines" }, (briefLines(brief.body, 4).length ? briefLines(brief.body, 4) : ["Nothing needs you"]).map((l) => h("li", {}, l))) : null,
     open ? h("p", {}, `${open} question${open === 1 ? "" : "s"} waiting for an answer.`) : null,
     h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: () => openTab("tab-chief") }, "Open Chief"))));
+}
+
+// ---------- the public demo site ----------
+// A deployment with DEMO=true (wrangler.demo.jsonc) answers /api/mode with {demo: true}. The page then runs
+// Simulate work for good: no login, no PowerShell, no Approvals, no real data, a banner saying so, and a link to the
+// source. The Worker refuses every other /api/ route there.
+async function siteMode() {
+  try {
+    const res = await fetch("/api/mode", { cache: "no-store" });
+    return res.ok ? await res.json() : {};
+  } catch {
+    return {};
+  }
+}
+function enterDemoSite(m) {
+  demoSite = true;
+  document.body.classList.add("demo-site");
+  const repo = typeof m.repo === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(m.repo) ? m.repo : "";
+  document.body.prepend(h("div", { class: "demo-banner", role: "note" },
+    h("b", {}, "Live demo. "), "Every agent here is simulated: click a robot, open its terminal, ask Chief, try the tabs.",
+    repo ? [" ", h("a", { href: repo, target: "_blank", rel: "noopener noreferrer" }, "Source on GitHub \u2197")] : null));
+  startDemo();
 }
 
 // ---------- tabs, theme, view, keys ----------
@@ -4656,8 +4727,11 @@ if (document.fonts?.ready) document.fonts.ready.then(drawSign);
 applyTheme();
 setView(app.view === "list" || app.view === "done" ? app.view : "3d");
 render();
-if (app.demo) startDemo();
-else refresh();
+siteMode().then((m) => {
+  if (m.demo) enterDemoSite(m);
+  else if (app.demo) startDemo();
+  else refresh();
+});
 // Refresh clock in a worker (browsers throttle page timers in background windows); plain timer as a fallback
 let fallbackClock = null;
 const useFallbackClock = () => { if (!fallbackClock) fallbackClock = setInterval(refresh, REFRESH_MS); };
