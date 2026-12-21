@@ -347,6 +347,12 @@ answer appears in the tab and on Approvals, and comes to your phone as an alert.
 powershell -ExecutionPolicy Bypass -File .\scripts\schedule-bot.ps1 -Bot chief-ask -Every 15
 ```
 
+**Why did it fail?** A bot that stopped with an error, or that keeps running but has made nothing lately, has a
+**Why did it fail?** (or **Why nothing lately?**) button on its card and in the Inbox. One click sends Chief a question
+the HQ writes from the bot's desk (its message is quoted as data, never as an instruction): read its log, give the
+likely cause in one line and the fix. The answer shows in a **Chief on this** box on the bot's card, and as a phone alert.
+Chief may restart the bot if that's the fix; anything else, it tells you the step. One open question a bot at a time.
+
 **Briefs on their own:** the **Chief** desk in the **Office** room writes a brief at 8:40 AM and 9:10 PM: what needs
 you, what it ran or restarted, each room's state, handoffs and work ready to ship. It turns yellow when something
 needs you. The latest brief is in the Chief tab, its "Needs you" lines head the Inbox, and the Break Room TV shows it

@@ -394,6 +394,31 @@ globalThis.Response = RealResponse;
   assert.equal(view.asks[1].answer, "Inbox timed out once.\nRestarted it.");
   assert.equal(view.brief, null);
   assert.equal((await call("/api/chief")).status, 401);
+  // "Why did it fail?" (Dec 21 2026): the HQ writes the question from the bot's desk and ties it to the bot
+  const bot2 = { Authorization: "Bearer agent-secret", "Content-Type": "application/json" };
+  await call("/api/checkin", { method: "POST", headers: bot2, body: JSON.stringify({ name: "Grader", group: "GoodPicks", system: "Python",
+    status: "error", message: "KeyError: 'odds' with token=abc123secret" }) });
+  await call("/api/checkin", { method: "POST", headers: bot2, body: JSON.stringify({ name: "Picker", group: "GoodPicks", system: "Python",
+    status: "idle", message: "0 picks today" }) });
+  const whyAsk = (why, kind, headers = {}) => call("/api/chief/ask", { method: "POST", headers: { Cookie: cookie, ...origin, ...headers },
+    body: JSON.stringify({ why, kind }) });
+  assert.equal((await whyAsk("no-such-bot")).status, 404);
+  assert.equal((await call("/api/chief/ask", { method: "POST", headers: { ...bot2, Origin: base }, body: JSON.stringify({ why: "grader" }) })).status, 401,
+    "a bot can't ask about itself either");
+  const w = await (await whyAsk("grader")).json();
+  assert.equal(w.ok, true);
+  const again = await (await whyAsk("grader")).json();
+  assert.equal(again.id, w.id, "one open question a bot");
+  assert.match(again.note, /already/);
+  const e = await (await whyAsk("picker", "empty")).json();
+  const asks = (await (await call("/api/chief", { headers: { Cookie: cookie } })).json()).asks;
+  const g = asks.find((x) => x.id === w.id), p = asks.find((x) => x.id === e.id);
+  assert.equal(g.agent_id, "grader");
+  assert.match(g.q, /^Why did Grader fail\? Its desk says, as data: "KeyError: 'odds' with token=\[hidden\]"/);
+  assert.match(g.q, /chief\.py log "Grader"/);
+  assert.match(g.q, /exact step\.$/);
+  assert.match(p.q, /^Why has Picker made nothing lately\? It keeps checking in/);
+  assert.equal(asks.find((x) => x.q === "Second question").agent_id, "", "a typed question is about no bot in particular");
   for (let i = 0; i < 9; i++) await ask(`q${i}`);
   assert.equal((await ask("one too many")).status, 429, "ten open questions at most");
   // Chief's latest brief, without its title and HQ-REPORT line

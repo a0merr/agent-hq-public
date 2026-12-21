@@ -2100,6 +2100,7 @@ function renderCard() {
       h("button", { type: "button", class: "x", "aria-label": "Close (Esc)", title: "Close (Esc)", onclick: () => select(null) }, "\u00d7")
     ),
     h("p", { class: "doing" }, a.message || "No message yet."),
+    whyBox(a),
     waiting ? askView(a) : listView(a),
     waiting && d.hold ? h("p", { class: "hint" }, "This waits here until you mark it seen. The bot repeating the same request won't bring it back; something new will.") : null,
     !waiting && !isSub(a) && d.snooze ? snoozedView(a) : null,
@@ -2107,6 +2108,7 @@ function renderCard() {
     snoozeState.note && snoozeState.id === a.id ? h("p", { class: "hint warn", role: "status" }, snoozeState.note) : null,
     h("div", { class: "actions" },
       live_ ? h("a", { class: "btn btn-solid", href: live_, target: "_blank", rel: "noopener noreferrer", title: "Type to it, approve and stop it on claude.ai/code" }, "Open live session \u2197") : null,
+      whyKind(a) ? whyButton(a, whyKind(a)) : null,
       waiting ? h("button", {
         type: "button", class: "btn", disabled: seenState.busy,
         title: "You've seen what it's waiting on. The desk goes idle until the bot asks for something new.",
@@ -4060,10 +4062,10 @@ function checkupItems(now = Date.now()) {
     if (missed) items.push([a, "needs_approval", `${a.name} missed its ${runTime(missed)} run`, "The PC was probably off or asleep. It catches up the next time you log on."]);
     const none = noOutput(a, now);
     if (none) items.push([a, "needs_approval", `${a.name} has made no ${none.what} in ${none.days} days`,
-      `It keeps running and checking in, so something upstream is probably blocking it (last ${none.what}: ${runTime(none.from)}). Ask Chief to look.`]);
+      `It keeps running and checking in, so something upstream is probably blocking it (last ${none.what}: ${runTime(none.from)}).`, false, "empty"]);
     const over = isSub(a) ? null : app.overLimit[a.id];
     if (over) items.push([a, "needs_approval", `${a.name} passed its ${usd(over.limit)} daily limit`, `${usd(over.spent)} today at API prices. It keeps running: stop it from its session if you want, or change the limit on its card.`]);
-    if (st === "error") items.push([a, st, `${a.name} stopped with an error`, a.message || "Check its logs, then run it again."]);
+    if (st === "error") items.push([a, st, `${a.name} stopped with an error`, a.message || "Check its logs, then run it again.", false, isSub(a) ? "" : "error"]);
     else if (st === "needs_approval") items.push([a, st, `${a.name} is waiting on you`,
       a.message || (a.system === "Claude Code" ? "Open its session to approve or deny." : "It's waiting on you"), true]);
     else if (st === "no_update") items.push([a, st, `${a.name} went quiet ${ago(a.updatedAt, now)} ago while working`, "It may have crashed or lost its connection."]);
@@ -4084,16 +4086,17 @@ function renderCheckup() {
   // redraw only when something changed, so an open list doesn't jump on every refresh
   const key = JSON.stringify([items.map(([a, st, title, sub, ask]) => [a.id, st, title, sub, ask ? a.detail?.ask ?? null : null]),
     app.agents.length, [...checkupOpen], seenState, snoozeState, fileState, pcTasks.off, pcOffline() && pcState.seen,
-    itemState.busy, itemState.note, [...itemState.done]]);
+    itemState.busy, itemState.note, [...itemState.done], whyKey()]);
   if (key === checkupKey && panel.childElementCount) return;
   checkupKey = key;
   if (!items.length) {
     panel.replaceChildren(h("p", { class: "ok" }, h("span", { class: "dot", color: STATES.working.hex }), app.agents.length ? "Nothing needs you. Every agent looks healthy." : "No agents to check yet."));
     return;
   }
-  panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub, ask]) =>
+  panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub, ask, why]) =>
     h("li", {}, h("span", { class: "dot", color: STATES[st].hex }),
-      h("span", {}, h("b", {}, title), h("span", { class: "sub" }, sub), ask ? waitingDetails(a) : null), h("span", {}))
+      h("span", {}, h("b", {}, title), h("span", { class: "sub" }, sub), ask ? waitingDetails(a) : null,
+        why ? h("span", { class: "why-row" }, whyButton(a, why)) : null), h("span", {}))
   )));
 }
 
@@ -4362,7 +4365,7 @@ async function refresh() {
       limits: data.limits || {}, defaultLimit: data.defaultLimit || 0, overLimit: data.overLimit || {}, boards: data.boards || {} });
     render();
     drawBoardScreens();
-    if (!$("chief").hidden || Date.now() - chiefView.at > 5 * 60_000) loadChief();
+    if (!$("chief").hidden || Date.now() - chiefView.at > 5 * 60_000 || whyOpen()) loadChief();
     openPendingAgent();
     if (push.state === "checking") checkPush().then(renderCheckup);
     if (Date.now() - pcState.at > 60_000) loadPc();
@@ -4563,6 +4566,9 @@ function startDemo() {
     deadlines.detail.ask = { do: "Finish it, then tell Chief it's done.",
       items: [{ t: "Conference abstract", s: `Due tomorrow (${new Date(now + 86400_000).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` }] };
   }
+  // a bot that stopped with an error: its card and the Inbox offer "Why did it fail?"
+  const thumbs = app.agents.find((a) => a.name === "Thumbnail bot");
+  if (thumbs) Object.assign(thumbs, { status: "error", state: "error", message: "Stopped: the image API answered 429 Too Many Requests" });
   // a bot that keeps running and checking in but has made nothing for 3 days (the Inbox flags it)
   const odds = app.agents.find((a) => a.name === "Odds engine");
   if (odds) odds.detail.output = { what: "picks", days: 2, last: 0, at: now - 3.2 * 86400_000, since: now - 30 * 86400_000 };
@@ -4764,6 +4770,8 @@ async function loadChief(force = false) {
   renderChief();
   renderChiefSlot();
   drawTv();
+  renderCard(); // a "Why did it fail?" answer shows on the bot's card
+  renderCheckup();
 }
 
 const ASK_STATE = { waiting: ["Waiting", "needs_approval"], working: ["Working on it", "working"], answered: ["Answered", "answered"] };
@@ -4799,6 +4807,67 @@ function renderChief() {
       h("h3", {}, "Latest brief", brief ? h("span", { class: "on-tag" }, `${ago(brief.ts)} ago`) : null),
       brief ? h("div", { class: "md" }, renderMarkdown(brief.body)) : h("p", {}, "Chief hasn't written a brief yet (8:40 AM and 9:10 PM).")),
   ].filter(Boolean));
+}
+
+// "Why did it fail?" (Dec 21 2026): one click asks Chief about this bot. The HQ writes the question from the bot's
+// desk (POST /api/chief/ask {why, kind}); Chief reads its log and answers with the likely cause and the fix, which
+// shows on the bot's card and comes to your phone. kind "empty": a bot that keeps running but has made nothing.
+const whyState = { busy: "", note: "", id: "" };
+const whyKind = (a) => (isSub(a) ? "" : stateOf(a) === "error" ? "error" : noOutput(a) ? "empty" : "");
+const whyAsk = (a) => (chiefView.data?.asks || []).find((q) => q.agent_id === a.id && Date.now() - q.asked < 86400_000) || null;
+const whyOpen = () => (chiefView.data?.asks || []).some((q) => q.agent_id && q.status !== "answered");
+const whyKey = () => [whyState.busy, (chiefView.data?.asks || []).filter((q) => q.agent_id).map((q) => `${q.id}:${q.status}`)];
+function whyButton(a, kind) {
+  const q = whyAsk(a);
+  const looking = (q && q.status !== "answered") || whyState.busy === a.id;
+  return h("button", { type: "button", class: "btn", disabled: looking ? "" : null,
+    title: "Chief reads this bot's log and tells you the likely cause and the fix. It may restart the bot; anything else, it tells you what to do.",
+    onclick: () => askWhy(a, kind) }, looking ? "Chief is looking\u2026" : kind === "empty" ? "Why nothing lately?" : "Why did it fail?");
+}
+function whyBox(a) {
+  const q = whyAsk(a);
+  const note = whyState.id === a.id && whyState.note ? h("p", { class: "hint warn", role: "status" }, whyState.note) : null;
+  if (!q) return note;
+  const [label, st] = ASK_STATE[q.status] || ASK_STATE.waiting;
+  return h("section", { class: "why" },
+    h("h3", {}, h("span", { class: "dot", color: STATES[st].hex }), "Chief on this", h("span", { class: "on-tag" }, `${label}, ${ago(q.updated || q.asked)} ago`)),
+    q.answer ? h("div", { class: "md" }, renderMarkdown(q.answer))
+      : h("p", {}, "Reading its log. The answer lands here and on your phone."), note);
+}
+async function askWhy(a, kind = "error") {
+  if (whyState.busy) return;
+  Object.assign(whyState, { busy: a.id, id: a.id, note: "" });
+  renderCard();
+  renderCheckup();
+  try {
+    if (app.demo) { // simulated: a canned answer a moment later
+      const q = { id: Date.now(), agent_id: a.id, q: `Why did ${a.name} fail?`, asked: Date.now(), updated: Date.now(), status: "working", answer: "" };
+      chiefView.data = { ...chiefView.data, asks: [q, ...(chiefView.data?.asks || [])] };
+      setTimeout(() => {
+        Object.assign(q, { status: "answered", updated: Date.now(), answer: kind === "empty"
+          ? "**Likely cause:** its odds feed came back empty for 3 days (the free plan's monthly quota ran out).\n\n**Fix:** nothing to restart. It picks up again when the quota resets on the 1st, or raise the plan.\n\n*Simulated: in the live HQ Chief reads the bot's real log.*"
+          : "**Likely cause:** the API rate-limited it at 9:41 AM and the run gave up after 3 tries.\n\n**Fix:** I restarted it; it checked in fine at 9:58 AM. If it happens again, space out its 9:40 run.\n\n*Simulated: in the live HQ Chief reads the bot's real log.*" });
+        chiefView.key = "";
+        renderChief();
+        renderCard();
+        renderCheckup();
+      }, 2500);
+      return;
+    }
+    const res = await fetch("/api/chief/ask", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ why: a.id, kind }) });
+    const out = await res.json().catch(() => ({}));
+    if (res.status === 401) showLogin();
+    whyState.note = res.ok ? (out.started ? "" : out.note || "") : out.error || "That didn't send.";
+  } catch {
+    whyState.note = "Couldn't reach the HQ. Try again in a moment.";
+  } finally {
+    whyState.busy = "";
+    chiefView.at = 0;
+    await loadChief(true);
+    renderCard();
+    renderCheckup();
+  }
 }
 
 async function askChief() {

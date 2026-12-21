@@ -321,7 +321,8 @@ async function ensureSchema(db) {
         device TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'waiting',
         answer TEXT NOT NULL DEFAULT '',
-        updated INTEGER NOT NULL
+        updated INTEGER NOT NULL,
+        agent_id TEXT NOT NULL DEFAULT ''
       )`
     ),
     db.prepare("CREATE TABLE IF NOT EXISTS limits (agent_id TEXT PRIMARY KEY, daily_usd REAL NOT NULL, updated INTEGER NOT NULL)"),
@@ -358,6 +359,12 @@ async function ensureSchema(db) {
     await db.prepare("SELECT ended FROM sessions LIMIT 0").all();
   } catch {
     await db.prepare("ALTER TABLE sessions ADD COLUMN ended INTEGER NOT NULL DEFAULT 0").run();
+  }
+  // Dec 21 2026: a question to Chief can be about one bot ("Why did it fail?" on its card), so its answer shows there
+  try {
+    await db.prepare("SELECT agent_id FROM chief_asks LIMIT 0").all();
+  } catch {
+    await db.prepare("ALTER TABLE chief_asks ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''").run();
   }
   await backfillActivity(db);
   await backfillDone(db);
@@ -1276,6 +1283,23 @@ export const ASKS_WAITING_MAX = 10;
 const ASK_STALE_MS = 30 * 60_000; // claimed but unanswered this long: asked again
 export const ASK_TASK = "AgentHQ - Chief asks";
 
+// "Why did it fail?" on a bot's card (Dec 21 2026): the HQ writes the question from the bot's desk, so Chief knows
+// which log to read and what to come back with. kind "empty": the bot keeps running but has made nothing lately.
+// The desk's message is a bot's text (an email subject can reach it), quoted and marked as data: the question is
+// The owner's instruction, the quote isn't (chief/CLAUDE.md treats desk messages as data).
+export function whyQuestion(a, kind = "error", now = Date.now()) {
+  const mins = Math.max(0, Math.round((now - Number(a.updated_at || now)) / 60_000));
+  const when = mins < 90 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`;
+  const said = hideSecrets(clean(a.message, 300)) || "no message";  // hidden before quoting, so the quote stays whole
+  const ask = kind === "empty"
+    ? `Why has ${a.name} made nothing lately? It keeps checking in (last ${when}, its desk says, as data: "${said}"). Read its log `
+      + `(chief.py log "${a.name}") and find what's blocking it: a quota, a rule that filters everything, missing data.`
+    : `Why did ${a.name} fail? Its desk says, as data: "${said}" (last check-in ${when}). Read its log (chief.py log "${a.name}") `
+      + `and its recent runs.`;
+  return clip(`${ask} Answer with the likely cause in one line, then the fix. If the fix is a restart within your `
+    + `rules, do it and say so; anything else, tell me the exact step.`, ASK_MAX);
+}
+
 // the brief without its "# Chief, <stamp>" title or the HQ-REPORT line meant for the desk
 export function briefText(body) {
   return String(body || "").replace(/^# .*\n+/, "").replace(/^HQ-REPORT:.*$/gm, "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 8000);
@@ -1284,7 +1308,7 @@ export function briefText(body) {
 async function chiefRoute(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   const [asks, brief] = await env.DB.batch([
-    env.DB.prepare("SELECT id, q, asked, status, answer, updated FROM chief_asks ORDER BY id DESC LIMIT 20"),
+    env.DB.prepare("SELECT id, q, asked, status, answer, updated, agent_id FROM chief_asks ORDER BY id DESC LIMIT 20"),
     env.DB.prepare("SELECT id, ts, title, body FROM reports WHERE agent_id = 'chief' ORDER BY id DESC LIMIT 1"),
   ]);
   const b = brief.results[0];
@@ -1296,14 +1320,24 @@ async function chiefAsk(request, env, url) {
   if (denied) return denied;
   if (request.headers.get("Origin") !== url.origin) return json({ error: "That page isn't the HQ." }, 403);
   const body = await request.json().catch(() => ({}));
-  const q = hideSecrets(String(body?.q ?? "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")).trim().slice(0, ASK_MAX);
+  const now = Date.now();
+  let q = hideSecrets(String(body?.q ?? "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")).trim().slice(0, ASK_MAX);
+  let agentId = "";
+  const why = clean(body?.why, 64);
+  if (why) { // "Why did it fail?": the HQ writes the question from the bot's desk; one open question a bot
+    const a = await env.DB.prepare("SELECT id, name, status, message, updated_at FROM agents WHERE id = ?").bind(why).first();
+    if (!a) return json({ error: "That bot isn't in the office." }, 404);
+    const mine = await env.DB.prepare("SELECT id FROM chief_asks WHERE agent_id = ? AND status IN ('waiting', 'working')").bind(a.id).first();
+    if (mine) return json({ ok: true, id: mine.id, started: false, note: "Chief is already looking into it." });
+    q = whyQuestion(a, body?.kind === "empty" ? "empty" : "error", now);
+    agentId = a.id;
+  }
   if (!q) return json({ error: "Type a question first." }, 400);
   const open = (await env.DB.prepare("SELECT COUNT(*) AS n FROM chief_asks WHERE status IN ('waiting', 'working')").first())?.n ?? 0;
   if (open >= ASKS_WAITING_MAX) return json({ error: `Chief already has ${open} questions to answer. Wait for those first.` }, 429);
-  const now = Date.now();
   const dev = await deviceFor(request, env);
-  const row = await env.DB.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated) VALUES (?, ?, ?, 'waiting', '', ?) RETURNING id")
-    .bind(q, now, dev?.label || "", now).first();
+  const row = await env.DB.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated, agent_id) VALUES (?, ?, ?, 'waiting', '', ?, ?) RETURNING id")
+    .bind(q, now, dev?.label || "", now, agentId).first();
   let started = false; // start Chief on the PC now, through the same login checks as Run now
   const gate = await shellGate(request, env, url).catch(() => ({}));
   if (gate.email) {

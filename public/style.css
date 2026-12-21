@@ -1019,3 +1019,18 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
   .phone-nav .tab-n { position: absolute; top: 3px; left: calc(50% + 5px); }
   body.term-open .phone-nav { display: none; }
 }
+
+/* "Why did it fail?": Chief's answer about one bot, on its card (Dec 21 2026) */
+.why { margin: 4px 0 12px; padding: 10px 12px; font-size: 13px; line-height: 1.45;
+  border: 1px solid color-mix(in srgb, #a78bfa 45%, var(--line)); border-left: 3px solid #a78bfa; border-radius: 6px;
+  background: color-mix(in srgb, #a78bfa 7%, var(--panel)); }
+.why h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-size: 12px; font-weight: 700; color: #c4b5fd; }
+[data-theme="day"] .why h3 { color: #6d28d9; }
+.why h3 .on-tag { margin-left: auto; font-weight: 600; color: var(--ink-soft); }
+.why p { margin: 0; color: var(--ink-soft); }
+.why .md { font-size: 13px; }
+.why .md > :first-child { margin-top: 0; }
+.why .md > :last-child { margin-bottom: 0; }
+.checks .why-row { display: block; margin-top: 6px; }
+.checks .why-row .btn { padding: 3px 10px; font-size: 12.5px; }
+.btn[disabled] { opacity: 0.65; cursor: progress; }
