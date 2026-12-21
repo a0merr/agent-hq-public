@@ -719,6 +719,9 @@ class Helper:
             elif action == "applied":
                 name = str(msg.get("key", ""))
                 answer = self.applied(name)
+            elif action == "draft":
+                name = str(msg.get("key", ""))
+                answer = self.draft(name)
             elif action == "pick":
                 name = str(msg.get("key", ""))
                 # no scheduler restart here: it could cut off a running job. The Worker takes the pick
@@ -732,7 +735,7 @@ class Helper:
                 answer = self.tasks.act(action, name)
         except Exception as exc:  # Task Scheduler not available, timeout, ...
             answer = {"ok": False, "error": f"Couldn't reach Task Scheduler: {exc}"}
-        if action in ("run", "restart", "stop", "open", "reveal", "applied", "bet", "pick"):
+        if action in ("run", "restart", "stop", "open", "reveal", "applied", "draft", "bet", "pick"):
             log(f"{action} {name} for {msg.get('email') or 'the HQ'}: {answer.get('note') or answer.get('error')}")
         self.send({"t": "task", "id": str(msg.get("id", ""))[:32], **answer})
 
@@ -748,6 +751,12 @@ class Helper:
             except Exception:  # the desk catches up at its next hourly check
                 pass
         return answer
+
+    def draft(self, key: str) -> dict:
+        """Draft application, next to a match on Job Hunter's card: the Career agent runs the ai-job-search /apply
+        workflow for that posting (job_drafts.py). It drafts only; you submit it yourself."""
+        import job_drafts  # next to this file
+        return job_drafts.start(key)
 
     def log_bet(self, bet: dict) -> dict:
         """Log a Kalshi bet in your P&L ledger (the Money bot's code), then refresh the Money tab."""

@@ -30,7 +30,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_hq import checkin, post_report  # noqa: E402
+from agent_hq import checkin, post_report, post_side  # noqa: E402
 
 NAME, GROUP = "Applications", "Career"
 TO_SUBMIT = {"drafted", "draft", "to apply", "ready"}  # tracker statuses that still need you to submit
@@ -204,7 +204,8 @@ def run_once(today: date | None = None, *, quiet: bool = False) -> dict | None:
                 schedule="Checks the job tracker hourly")
         print(f"No tracker at {path}. Set JOB_TRACKER to its path.", file=sys.stderr)
         return None
-    p = plan(load(path), today, int(os.environ.get("DEADLINE_DAYS") or DEFAULT_DUE_DAYS))
+    rows = load(path)
+    p = plan(rows, today, int(os.environ.get("DEADLINE_DAYS") or DEFAULT_DUE_DAYS))
     try:
         last = json.loads(STATE.read_text())
     except (OSError, ValueError):
@@ -214,14 +215,36 @@ def run_once(today: date | None = None, *, quiet: bool = False) -> dict | None:
             hold=True, ask=p["ask"], listing=p["listing"])
     if p["key"] != last.get("key") and p["count"]:
         post_report(NAME, p["title"], p["report"])
+    matches_key = send_matches(rows, today, last.get("matches"))
     try:
         STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({"status": p["status"], "message": p["message"], "key": p["key"]}))
+        STATE.write_text(json.dumps({"status": p["status"], "message": p["message"], "key": p["key"], "matches": matches_key}))
     except OSError:
         pass
     if not quiet:
         print(f"{p['status']}: {p['message']}\n\n{p['report']}")
     return p
+
+
+HUNTER = "Job Hunter"
+
+
+def send_matches(rows: list[dict], today: date, last_key: str | None = None) -> str | None:
+    """Job Hunter's "New matches" on its card, each with Draft application (job_drafts.py). Sent when the list
+    changes, or at least once a day. Returns the list's key; a problem here never stops the Applications desk."""
+    try:
+        import job_drafts
+        items = job_drafts.matches(job_drafts.load_seen(), rows, today, job_drafts.load_started())
+    except Exception as exc:  # noqa: BLE001  the matches are extra; the deadlines are the job
+        print(f"Couldn't read Job Hunter's matches: {exc}", file=sys.stderr)
+        return last_key
+    side = {"title": "New matches", "items": items[:25]}
+    if len(items) > 25:
+        side["more"] = len(items) - 25
+    key = hashlib.sha1(json.dumps([today.isoformat(), [it["k"] for it in items]]).encode()).hexdigest()
+    if key == last_key:
+        return key
+    return key if post_side(HUNTER, side if items else None) else last_key
 
 
 def main(argv: list[str]) -> int:

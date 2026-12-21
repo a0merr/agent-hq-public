@@ -440,6 +440,16 @@ from checkin import checkin
 checkin("Inbox sorter", "answered", group="Ops", system="Grok", message="Sorted 42 emails")
 ```
 
+### Progress and a picture on a card
+
+A bot partway through a long run can send its step: `{"progress": {"step": 3, "of": 5, "label": "Rendering
+video", "pct": 60}}` in a working check-in shows "Step 3 of 5: Rendering video · 60%" and a bar on its card
+(it clears when the bot stops working). A bot can also send one picture to show on its card (a JPEG, PNG
+or WebP up to 1 MB; the last 3 per desk are kept): `POST /api/checkin?type=picture` with `{"name",
+"title", "mime", "data": <base64>}`. My Channel sends both: each step of `make`, and the contact
+sheet of an episode's pictures, so you can check them from your phone before it renders
+(`agent_hq.post_picture` in that repo).
+
 Any language works. It's one HTTP request:
 
 ```
@@ -591,6 +601,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Job dead
 
 Settings: `JOB_TRACKER` (the CSV's path, default `~\Documents\ai-job-search\job_search_tracker.csv`)
 and `DEADLINE_DAYS` (how far ahead counts as due, default 7).
+
+### New matches and Draft application
+
+Job Hunter's card also lists its **New matches**: High and Medium fit postings from its last few runs
+(`job_scraper/seen_jobs.json`, 3 days) that aren't in the tracker yet, High first. The Applications bot
+keeps that list current each hour (`scripts\job_drafts.py`); Job Hunter's own check-ins don't touch it.
+
+**Draft application** next to a match starts the Career agent on the repo's own `/apply` workflow for
+that posting, unattended (`scripts\bot.py`, through the PowerShell helper and the same login checks as
+Mark applied): a tailored CV and cover letter, compiled and checked, and a `drafted` row in the tracker,
+so it moves to **To submit**. It takes 20 to 40 minutes; watch it on the Career agent's desk. It stops
+without drafting if the posting looks closed, isn't a US summer 2027 internship, scores under 60 or trips
+the posting guard. It only drafts: it never applies, submits a form, emails anyone or marks anything
+applied. You read it, submit it yourself, then press Mark applied. One draft at a time.
+
+```powershell
+python scripts\job_drafts.py           # the matches the card shows, with their keys
+python scripts\job_drafts.py <key>     # what Draft application does for one of them
+```
 
 ## Inbox and Calendar
 
@@ -879,6 +908,7 @@ scripts/new-shell-token.ps1  makes the PC's SHELL_TOKEN
 scripts/new-push-keys.ps1    makes the phone-alert keys (VAPID_PUBLIC, VAPID_PRIVATE)
 scripts/agent_hq.py          check-ins, terminal lines and reports from Python bots
 scripts/job_deadlines.py     the Applications desk: drafted job applications and deadlines
+scripts/job_drafts.py        Job Hunter's New matches and Draft application (starts the Career agent)
 scripts/inbox_bot.py         the Inbox and Calendar desks: read-only Gmail and Google Calendar
 scripts/money.py             the Money tab and desk: your P&L ledger, Kalshi bets settled from Kalshi
 scripts/enable_usage.py      sends Claude Code's token counts to the Usage tab (otel_headers.py adds the token)
@@ -891,6 +921,8 @@ test/usage.mjs               usage, token metrics and bot review tests
 test/limits.mjs              daily spending limits tests
 test/sessions.mjs            closed sessions, the sweep and the App label
 test/job_deadlines.py        application deadlines desk test
+test/job_drafts.py           New matches and Draft application (fake roster and spawn)
+test/picture.mjs             a picture on a card, and step progress
 test/inbox_bot.py            Inbox and Calendar desks test (fake Google answers)
 test/seen.mjs                waiting on you: hold and Mark seen
 test/money.mjs               the Money tab's API

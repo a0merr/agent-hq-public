@@ -175,6 +175,16 @@ h.send = sent.append
 h.task({"t": "task", "id": "m1", "action": "applied", "key": "0123456789abcdef", "email": "a@b.c"})
 assert seen_keys == ["0123456789abcdef"] and restarts == [("restart", "AgentHQ - Job deadlines")], (seen_keys, restarts)
 assert sent[-1]["ok"] and sent[-1]["note"] == "Marked Acme applied in the tracker. The Applications desk updates in a minute.", sent
+# Draft application: the Career agent starts on that match (job_drafts.start); nothing restarts
+import job_drafts
+drafted, restarts = [], []
+job_drafts.start = lambda key: (drafted.append(key), {"ok": True, "note": "The Career agent is drafting Acme: Intern."})[1]
+h = hq_shell.Helper.__new__(hq_shell.Helper)
+h.tasks, h.files, sent = FakeTasks(), None, []
+h.send = sent.append
+h.task({"t": "task", "id": "d1", "action": "draft", "key": "fedcba9876543210", "email": "a@b.c"})
+assert drafted == ["fedcba9876543210"] and restarts == [] and sent[-1] == {"t": "task", "id": "d1", "ok": True,
+                                                                         "note": "The Career agent is drafting Acme: Intern."}, (drafted, sent)
 # Log a bet: the Money bot's code logs it, then the Money desk refreshes
 import money
 logged, restarts = [], []

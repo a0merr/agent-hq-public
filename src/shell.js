@@ -10,7 +10,7 @@
 // Messages are JSON. Page -> PC: open {cols, rows, cwd}, in {d}, resize {cols, rows}, close.
 // PC -> page: out {d}, exit {code, reason}. The relay tags each page with a session id (sid).
 //
-// Run now / Restart / Stop (and Mark applied, Log bet, Approve / Decline a pick): the Worker POSTs {action, name} to /task; the relay asks the PC
+// Run now / Restart / Stop (and Mark applied, Draft application, Log bet, Approve / Decline a pick): the Worker POSTs {action, name} to /task; the relay asks the PC
 // {t: "task", id, action, name, email} and returns the PC's answer {t: "task", id, ok, tasks|error}.
 // The PC only acts on its own "AgentHQ - ..." scheduled tasks (see scripts/hq_shell.py).
 
@@ -74,7 +74,7 @@ export class ShellRelay {
   async task(body) {
     const pc = this.pcs()[0];
     if (!pc) return Response.json({ ok: false, pc: false, error: "Your PC isn't connected (is hq_shell.py running?)." });
-    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "bet", "pick"].includes(body.action) ? body.action : null;
+    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "draft", "bet", "pick"].includes(body.action) ? body.action : null;
     if (!action) return Response.json({ ok: false, error: "Unknown action." }, { status: 400 });
     const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
     let timer;
@@ -84,7 +84,7 @@ export class ShellRelay {
     });
     const msg = { t: "task", id, action, name: String(body.name || "").slice(0, 120), email: String(body.email || "") };
     if (action === "open" || action === "reveal") msg.path = String(body.path || "").slice(0, 400);
-    if (action === "applied" || action === "pick") msg.key = String(body.key || "").slice(0, 40);
+    if (action === "applied" || action === "draft" || action === "pick") msg.key = String(body.key || "").slice(0, 40);
     if (action === "pick") msg.decision = body.decision === "approve" ? "approve" : "decline"; // Approve / Decline a GoodPicks draft
     if (action === "bet" && body.bet && typeof body.bet === "object") msg.bet = body.bet; // checked by the Worker, and again on the PC
     pc.send(JSON.stringify(msg));

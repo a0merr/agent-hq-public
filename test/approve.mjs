@@ -195,6 +195,48 @@ assert.deepEqual(tasks.at(-1), { action: "applied", key: "aaaaaaaaaaaaaaaa", ema
 w = await (await call("/api/waiting", as(phone))).json();
 assert.equal(w.waiting.some((x) => x.name === "Applications"), false);
 
+// ---------- Job Hunter's New matches (type=side) and Draft application ----------
+const side = (body, h = auth) => call("/api/checkin?type=side", { method: "POST", headers: h, body: JSON.stringify(body) });
+const D1K = "1111aaaa2222bbbb", D2K = "3333cccc4444dddd";
+const matches = { title: "New matches", more: 3, items: [
+  { t: "Fabrikam: Security Intern", s: "High fit, found Dec 21", u: "https://example.com/f", a: "draft", k: D1K },
+  { t: "Tailspin: ML Intern", s: "Medium fit, found Dec 20", u: "javascript:alert(1)", a: "draft", k: D2K }] };
+assert.equal((await side({ name: "Job Hunter", list: matches }, {})).status, 401, "bots only");
+assert.equal((await side({ name: "Nobody yet", list: matches })).status, 404, "only on a desk that exists");
+assert.equal((await side({ name: "Job Hunter", list: "nope" })).status, 400);
+assert.equal((await side({ list: matches })).status, 400);
+assert.equal((await side({ name: "Job Hunter", list: matches })).status, 200);
+const hunterRow = () => JSON.parse(env.DB.db.prepare("SELECT detail FROM agents WHERE id = 'job-hunter'").get().detail);
+let hs = hunterRow().side;
+assert.equal(hs.title, "New matches");
+assert.deepEqual(hs.items.map((it) => [it.a, it.k]), [["draft", D1K], ["draft", D2K]]);
+assert.equal(hs.items[1].u, undefined, "only http(s) links");
+// Job Hunter's own check-ins keep the list (it's another bot's)
+await checkin({ name: "Job Hunter", group: "Career", system: "Claude Code", status: "needs_approval", message: "18 new matches",
+  ask: { do: "Read the report.", items: [{ t: "Report: 18 new matches" }] } });
+assert.equal(hunterRow().side.items.length, 2, "a desk's own check-in doesn't touch its side list");
+
+// Draft application from the phone: the PC starts the Career agent; the match leaves the list, the desk still waits
+assert.equal((await item({ action: "draft", key: "../../etc" })).status, 400);
+assert.equal((await item({ action: "draft", key: D1K }, phone, { "Cf-Access-Jwt-Assertion": "" })).status, 403, "needs the Access login too");
+reply = { ok: true, note: "The Career agent is drafting Fabrikam: Security Intern. You submit it." };
+r = await item({ action: "draft", key: D1K });
+assert.deepEqual(await r.json(), { pc: true, ok: true, note: "The Career agent is drafting Fabrikam: Security Intern. You submit it." });
+assert.deepEqual(tasks.at(-1), { action: "draft", key: D1K, email: "owner@example.com" });
+hs = hunterRow().side;
+assert.deepEqual(hs.items.map((it) => it.k), [D2K], "the drafted match leaves New matches");
+let hunterNow = env.DB.db.prepare("SELECT status FROM agents WHERE id = 'job-hunter'").get();
+assert.equal(hunterNow.status, "needs_approval", "the desk still waits on its report");
+assert.equal(hunterRow().ask.items.length, 1);
+// the PC says no (already started, Career agent busy): the match stays
+reply = { ok: false, error: "The Career agent is busy with another draft. Try again in a few minutes." };
+r = await item({ action: "draft", key: D2K });
+assert.equal((await r.json()).ok, false);
+assert.equal(hunterRow().side.items.length, 1);
+// null clears it
+assert.equal((await side({ name: "Job Hunter", list: null })).status, 200);
+assert.equal(hunterRow().side, undefined);
+
 // ---------- alerts open the approval page ----------
 const urls = [];
 const spy = { ...env, VAPID_PUBLIC: "x", VAPID_PRIVATE: "y", DB: { prepare: (sql) => ({ bind: (...a) => { if (/INSERT INTO push_msgs/.test(sql)) urls.push(a[3]); return { run: async () => ({}), all: async () => ({ results: [] }) }; }, all: async () => ({ results: [] }) }), batch: async (s) => s.map(() => ({ results: [] })) } };

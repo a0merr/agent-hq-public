@@ -64,6 +64,12 @@ def post_report(name: str, title: str, body: str, *, timeout: float = 15) -> boo
     return _post("/api/checkin?type=report", {"name": name, "title": str(title)[:140], "body": str(body)[:200_000]}, timeout)
 
 
+def post_side(name: str, side: dict | None, *, timeout: float = 15) -> bool:
+    """A second list on an existing desk's card, kept apart from the desk's own check-ins (Job Hunter's "New matches",
+    which the Applications bot keeps). side: {"title", "items": [...], "more"} as a listing; None clears it."""
+    return _post("/api/checkin?type=side", {"name": name, "list": side}, timeout)
+
+
 def post_board(key: str, data: dict, *, timeout: float = 15) -> bool:
     """A project's board: the screen on its room's wall (headline, up to 4 tiles, progress, ticker lines).
     data: {title, room, desk, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}"""

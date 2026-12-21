@@ -2100,8 +2100,11 @@ function renderCard() {
       h("button", { type: "button", class: "x", "aria-label": "Close (Esc)", title: "Close (Esc)", onclick: () => select(null) }, "\u00d7")
     ),
     h("p", { class: "doing" }, a.message || "No message yet."),
+    progressView(a),
     whyBox(a),
     waiting ? askView(a) : listView(a),
+    sideView(a),
+    waiting ? null : pictureView(a),
     waiting && d.hold ? h("p", { class: "hint" }, "This waits here until you mark it seen. The bot repeating the same request won't bring it back; something new will.") : null,
     !waiting && !isSub(a) && d.snooze ? snoozedView(a) : null,
     seenState.note && seenState.id === a.id ? h("p", { class: "hint warn", role: "status" }, seenState.note) : null,
@@ -2167,6 +2170,7 @@ function askView(a, { actions = false } = {}) {
     h("p", { class: "ask-do" }, todo),
     items.length ? h("ol", { class: "ask-items" }, items.map(itemView)) : null,
     ask.more ? h("p", { class: "ask-note" }, `and ${ask.more} more`) : null,
+    pictureView(a),
     (linkOk(ask.link?.u) || actions) ? h("div", { class: "ask-actions" },
       linkOk(ask.link?.u) ? extLink(ask.link.u, `${ask.link.t || "Open"}\u00a0\u2197`, "btn btn-solid") : null,
       actions && report && !ask.do ? h("button", { type: "button", class: "btn btn-solid", title: report.title, onclick: () => openReport(a.id, report.id) }, "Read report") : null,
@@ -2176,6 +2180,33 @@ function askView(a, { actions = false } = {}) {
       actions ? h("button", { type: "button", class: "btn", onclick: () => select(a.id, true, true) }, "Open its card") : null) : null,
     actions && seenState.note && seenState.id === a.id ? h("p", { class: "ask-note warn", role: "status" }, seenState.note) : null,
     actions && snoozeState.note && snoozeState.id === a.id ? h("p", { class: "ask-note warn", role: "status" }, snoozeState.note) : null);
+}
+
+// Where a bot is in its run, from the "progress" it sends while working ({step, of, label, pct}): one segment
+// per step, the current one filling with pct. My Channel sends narration, pictures, video, thumbnail, description.
+function progressView(a) {
+  const p = a.detail?.progress;
+  if (!p || stateOf(a) !== "working" || !(p.of >= 1) || !(p.step >= 1)) return null;
+  const pct = Number.isFinite(p.pct) ? p.pct : null;
+  const overall = Math.round(100 * Math.min(1, (p.step - 1 + (pct ?? 0) / 100) / p.of));
+  const label = `Step ${p.step} of ${p.of}${p.label ? `: ${p.label}` : ""}${pct !== null ? ` \u00b7 ${pct}%` : ""}`;
+  return h("div", { class: "progress", role: "progressbar", "aria-label": label, "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(overall) },
+    h("div", { class: "progress-steps" }, Array.from({ length: p.of }, (_, i) => h("span", {
+      class: i < p.step - 1 ? "done" : i === p.step - 1 ? "now" : "",
+    }, i === p.step - 1 ? h("i", { width: `${pct ?? 50}%` }) : null))),
+    h("p", { class: "progress-label" }, label));
+}
+
+// A picture a bot put on its card (My Channel's contact sheet: every picture of an episode, numbered), so you can
+// check the pictures from your phone. Served only after you log in; the public demo has none.
+function pictureView(a) {
+  const p = a.detail?.picture;
+  if (!p?.id || app.demo) return null;
+  const src = `/api/picture/${encodeURIComponent(p.id)}`;
+  return h("figure", { class: "pic" },
+    h("a", { href: src, target: "_blank", rel: "noopener noreferrer", title: "Open it full size" },
+      h("img", { src, alt: p.title || "Picture", loading: "lazy", decoding: "async" })),
+    h("figcaption", {}, h("span", {}, p.title || "Picture"), live(p.t, { after: " ago" })));
 }
 
 // one listed item: its title (linked if it has a link), second line, and its buttons
@@ -2196,19 +2227,36 @@ function listView(a) {
     l.more ? h("p", { class: "ask-note" }, `and ${l.more} more`) : null);
 }
 
+// A second list another bot keeps on this desk's card (detail.side): Job Hunter's "New matches", from the
+// Applications bot, each with Draft application.
+function sideView(a) {
+  const l = a.detail?.side;
+  if (!Array.isArray(l?.items) || !l.items.length) return null;
+  const n = l.items.length + (Number(l.more) || 0);
+  return h("section", { class: "ask list side", "aria-label": l.title },
+    h("h3", {}, `${l.title} (${n})`),
+    l.items.some((it) => it.a === "draft") ? h("p", { class: "ask-do" },
+      "Draft application has the Career agent tailor a CV and cover letter for it (20 to 40 minutes). It never submits: you do, then Mark applied.") : null,
+    h("ol", { class: "ask-items" }, l.items.map(itemView)),
+    l.more ? h("p", { class: "ask-note" }, `and ${l.more} more, which move up as these leave the list`) : null);
+}
+
 // Mark applied, next to an application you've submitted yourself: the PC helper sets that one row of
 // the job tracker to "applied" and the Applications desk checks again. Same login checks as PowerShell.
+// Draft application, next to a Job Hunter match: the PC helper starts the Career agent on it (job_drafts.py).
 const itemState = { busy: "", note: "", noteFor: "", done: new Set() };
 
 function itemButtons(it) {
-  if (it.a !== "applied" || !it.k || (pcTasks.off && !app.demo)) return null;
+  if (!["applied", "draft"].includes(it.a) || !it.k || (pcTasks.off && !app.demo)) return null;
+  const draft = it.a === "draft";
   const note = itemState.noteFor === it.k && itemState.note ? h("span", { class: "ask-file-note", role: "status" }, itemState.note) : null;
-  if (itemState.done.has(it.k)) return h("span", { class: "ask-file" }, h("span", { class: "ask-done" }, "\u2713 Marked applied"), note);
+  if (itemState.done.has(it.k)) return h("span", { class: "ask-file" }, h("span", { class: "ask-done" }, draft ? "\u2713 Drafting" : "\u2713 Marked applied"), note);
   const busy = itemState.busy === it.k;
   return h("span", { class: "ask-file" },
     h("button", { type: "button", class: "btn", disabled: !!itemState.busy, "aria-busy": busy ? "true" : null,
-      title: "You've submitted it yourself: set its status to applied in the job tracker",
-      onclick: () => markApplied(it) }, busy ? "Marking\u2026" : "Mark applied"),
+      title: draft ? "The Career agent drafts a tailored CV and cover letter for it. It never submits anything."
+        : "You've submitted it yourself: set its status to applied in the job tracker",
+      onclick: () => markApplied(it) }, busy ? (draft ? "Starting\u2026" : "Marking\u2026") : (draft ? "Draft application" : "Mark applied")),
     note);
 }
 
@@ -2219,13 +2267,13 @@ async function markApplied(it) {
   renderCheckup();
   let ok = false;
   let note;
-  if (app.demo) [ok, note] = [true, "Marked applied (simulated)."];
+  if (app.demo) [ok, note] = [true, it.a === "draft" ? "The Career agent started drafting it (simulated)." : "Marked applied (simulated)."];
   else {
     try {
       const res = await fetch("/api/item", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "applied", key: it.k }),
+        body: JSON.stringify({ action: it.a === "draft" ? "draft" : "applied", key: it.k }),
       });
       const data = await res.json().catch(() => ({}));
       ok = !!data.ok;
@@ -4567,6 +4615,12 @@ function startDemo() {
       ],
       link: { t: "Open the Acme Robotics posting", u: "https://example.com/jobs/acme" },
     };
+    // its new matches, each with Draft application (the Applications bot keeps this list on its card)
+    hunter.detail.side = { title: "New matches", more: 14, items: [
+      { t: "Fabrikam: Security Engineering Intern, Summer 2027", s: "High fit, found Dec 21", u: "https://example.com/jobs/fabrikam", a: "draft", k: "d4f6b8c0e2a3b5c7" },
+      { t: "Tailspin AI: Machine Learning Intern", s: "High fit, found Dec 21, closes Jan 15", u: "https://example.com/jobs/tailspin", a: "draft", k: "e5a7c9d1f3b4c6d8" },
+      { t: "Woodgrove Bank: Software Engineer Intern", s: "Medium fit, found Dec 20", u: "https://example.com/jobs/woodgrove", a: "draft", k: "f6b8d0e2a4c5d7e9" },
+    ] };
   }
   // the Deadlines desk: a deadline 2 days out or less waits on you (a phone alert a day as it counts down)
   const deadlines = app.agents.find((a) => a.name === "Deadlines");
@@ -4576,6 +4630,12 @@ function startDemo() {
       note: "Reads your dates and the job tracker every 30 minutes" });
     deadlines.detail.ask = { do: "Finish it, then tell Chief it's done.",
       items: [{ t: "Conference abstract", s: `Due tomorrow (${new Date(now + 86400_000).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` }] };
+  }
+  // a bot partway through a run: its card shows which step (My Channel sends these)
+  const cover = app.agents.find((a) => a.name === "History cover");
+  if (cover) {
+    Object.assign(cover, { status: "working", state: "working", message: "Ep 4: rendering video 60% (3/5)" });
+    cover.detail.progress = { step: 3, of: 5, label: "Rendering video", pct: 60 };
   }
   // a bot that stopped with an error: its card and the Inbox offer "Why did it fail?"
   const thumbs = app.agents.find((a) => a.name === "Thumbnail bot");

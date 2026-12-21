@@ -17,6 +17,8 @@
 //   POST   /api/checkin?type=log|report  the same terminal lines, or a run's full report (Bearer HQ_TOKEN).
 //                            Bots on your PC use these: /api/checkin is the one path Cloudflare Access lets through.
 //   GET    /api/reports/:id  an agent's last 10 reports (titles); GET /api/report/:n one report (viewer cookie)
+//   POST   /api/checkin?type=picture  {name, title, mime, data (base64)} a picture for a desk's card, like an episode's
+//                            contact sheet (Bearer HQ_TOKEN); GET /api/picture/:n shows it (viewer cookie)
 //   GET    /api/push/key | POST /api/push/subscribe | /unsubscribe | /test   phone alerts (viewer cookie)
 //   GET    /api/push/latest  what the newest phone alert says (the service worker shows it)
 //   GET    /api/pc           is your PC connected, and when was it last heard from (viewer cookie)
@@ -163,6 +165,8 @@ export default {
       if (rlist && method === "GET") return await listReports(request, env, rlist[1]);
       const rone = pathname.match(/^\/api\/report\/(\d{1,12})$/);
       if (rone && method === "GET") return await readReport(request, env, Number(rone[1]));
+      const pic = pathname.match(/^\/api\/picture\/(\d{1,12})$/);
+      if (pic && method === "GET") return await readPicture(request, env, Number(pic[1]));
       if (pathname === "/api/push/key" && method === "GET") return await pushKey(request, env);
       if (pathname === "/api/push/latest" && method === "GET") return await pushLatest(request, env);
       if (pathname === "/api/push/subscribe" && method === "POST") return await pushSubscribe(request, env, url);
@@ -280,6 +284,17 @@ async function ensureSchema(db) {
       )`
     ),
     db.prepare("CREATE INDEX IF NOT EXISTS reports_agent ON reports (agent_id, id)"),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS pictures (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        mime TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`
+    ),
+    db.prepare("CREATE INDEX IF NOT EXISTS pictures_agent ON pictures (agent_id, id)"),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS push_subs (
         endpoint TEXT PRIMARY KEY,
@@ -433,6 +448,8 @@ async function checkin(request, env, url, ctx) {
   const type = url.searchParams.get("type");
   if (type === "log") return writeLog(request, env);
   if (type === "report") return writeReport(request, env);
+  if (type === "picture") return writePicture(request, env);
+  if (type === "side") return writeSide(request, env);
   if (type === "otlp") return writeOtlp(request, env, ctx);
   if (type === "money") return writeMoney(request, env);
   if (type === "read") return readRoute(request, env, url);
@@ -607,6 +624,9 @@ async function checkin(request, env, url, ctx) {
     // "alert_every_min": 120 sends this desk's phone alert at most once per 120 minutes (busy bots, like a scanner)
     alertEveryMs: Math.min(Math.max(Number(body.alert_every_min) || 0, 0), 1440) * 60_000 || undefined,
   };
+  // "progress": {step, of, label, pct} while working, a bar on its card (My Channel's narration, pictures, render)
+  const progress = state === "working" ? cleanProgress(body.progress) : null;
+  if (progress) rec.progress = progress;
   // what this run produced: the Inbox flags a bot that keeps running but produces nothing (noOutput)
   const output = cleanOutput(body.output);
   if (output) rec.output = output;
@@ -919,11 +939,15 @@ export async function dropItem(env, key, note, done = "All picks reviewed", now 
     const detail = parseDetail(a.detail);
     const asked = Array.isArray(detail.ask?.items) ? detail.ask.items : [];
     const listed = Array.isArray(detail.list?.items) ? detail.list.items : [];
-    if (!asked.some((it) => it.k === key) && !listed.some((it) => it.k === key)) continue;
+    const side = Array.isArray(detail.side?.items) ? detail.side.items : [];
+    if (!asked.some((it) => it.k === key) && !listed.some((it) => it.k === key) && !side.some((it) => it.k === key)) continue;
     dropped++;
     if (listed.length) detail.list = { ...detail.list, items: listed.filter((it) => it.k !== key) };
+    if (side.length) detail.side = { ...detail.side, items: side.filter((it) => it.k !== key) };
     const left = asked.filter((it) => it.k !== key);
-    if (!detail.ask || left.length || Number(detail.ask.more) > 0 || a.status !== "needs_approval") {
+    // a match drafted from the side list leaves that list only: what the desk waits on is untouched
+    const sideOnly = side.some((it) => it.k === key) && !asked.some((it) => it.k === key) && !listed.some((it) => it.k === key);
+    if (sideOnly || !detail.ask || left.length || Number(detail.ask.more) > 0 || a.status !== "needs_approval") {
       if (detail.ask) detail.ask = { ...detail.ask, items: left };
       await env.DB.prepare("UPDATE agents SET detail = ? WHERE id = ?").bind(JSON.stringify(detail), a.id).run();
     } else {
@@ -984,6 +1008,8 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
   else delete detail.snooze; // it reported something else, or the snooze is over
   if (r.list) detail.list = r.list; // a list the card shows whatever the status; a check-in without one clears it
   else delete detail.list;
+  if (r.status === "working" && r.progress) detail.progress = r.progress; // the bar lasts while it works
+  else delete detail.progress;
   for (const k of r.clear || []) delete detail[k];
   if (r.output) { // when it last produced something, and since when it has reported at all
     const o = old.output || {};
@@ -1265,6 +1291,87 @@ async function writeReport(request, env) {
       .bind(a, a, REPORTS_KEPT - 1),
   ]);
   return json({ ok: true, id: row.id });
+}
+
+// ---------- pictures on a desk's card ----------
+// A bot can put one picture on its card (My Channel sends each episode's contact sheet, so the pictures can be
+// checked from a phone). Only JPEG, PNG or WebP that really are one (their first bytes are checked), at most about
+// 1 MB, the last PICTURES_KEPT per desk. Shown only to a logged-in viewer (and scripts with the agent token, like reports).
+const PICTURES_KEPT = 3;
+export const PICTURE_MAX = 1_048_576;
+const PICTURE_TYPES = { "image/jpeg": [0xff, 0xd8, 0xff], "image/png": [0x89, 0x50, 0x4e, 0x47], "image/webp": [0x52, 0x49, 0x46, 0x46] };
+
+export function pictureBytes(mime, data) {
+  const magic = PICTURE_TYPES[mime];
+  if (!magic || typeof data !== "string" || data.length > Math.ceil(PICTURE_MAX / 3) * 4 + 4) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+  let bin;
+  try { bin = atob(data); } catch { return null; }
+  if (!bin.length || bin.length > PICTURE_MAX) return null;
+  if (!magic.every((b, i) => bin.charCodeAt(i) === b)) return null;
+  if (mime === "image/webp" && bin.slice(8, 12) !== "WEBP") return null;
+  return bin;
+}
+
+// POST /api/checkin?type=picture  {name or id, title, mime, data}
+async function writePicture(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Body must be JSON." }, 400);
+  }
+  const who = clean(body?.id || body?.name, 64);
+  if (!who) return json({ error: "Send {name, title, mime, data}." }, 400);
+  const mime = String(body.mime || "");
+  if (!pictureBytes(mime, body.data)) return json({ error: `Send a JPEG, PNG or WebP of at most ${PICTURE_MAX / 1_048_576} MB, base64.` }, 400);
+  const a = slug(who);
+  const now = Date.now();
+  const title = clean(body.title, 140) || `${who} picture`;
+  const row = await env.DB.prepare("INSERT INTO pictures (agent_id, ts, title, mime, data) VALUES (?, ?, ?, ?, ?) RETURNING id")
+    .bind(a, now, title, mime, body.data).first();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE agents SET detail = json_set(detail, '$.picture', json(?)) WHERE id = ?")
+      .bind(JSON.stringify({ id: row.id, t: now, title }), a),
+    env.DB.prepare("DELETE FROM pictures WHERE agent_id = ? AND id < (SELECT id FROM pictures WHERE agent_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)")
+      .bind(a, a, PICTURES_KEPT - 1),
+  ]);
+  return json({ ok: true, id: row.id });
+}
+
+// POST /api/checkin?type=side  {name or id, list: {title, items, more} or null}: a second list on an existing desk's
+// card that its own check-ins don't touch. Job Hunter's "New matches" (each with Draft application) comes from the
+// Applications bot, which reads the matches each hour; Job Hunter itself only checks in when it runs.
+async function writeSide(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Body must be JSON." }, 400);
+  }
+  const who = clean(body?.id || body?.name, 64);
+  if (!who) return json({ error: "Send {name, list}." }, 400);
+  const side = body.list === null ? null : cleanList(body.list);
+  if (body.list !== null && !side) return json({ error: "Send list: {title, items: [{t, s, u, a, k}]} or null." }, 400);
+  const a = slug(who);
+  const res = side
+    ? await env.DB.prepare("UPDATE agents SET detail = json_set(detail, '$.side', json(?)) WHERE id = ?").bind(JSON.stringify(side), a).run()
+    : await env.DB.prepare("UPDATE agents SET detail = json_remove(detail, '$.side') WHERE id = ?").bind(a).run();
+  if (!res.meta?.changes) return json({ error: `No desk "${who}" yet: it appears after its first check-in.` }, 404);
+  return json({ ok: true });
+}
+
+// GET /api/picture/:n  the picture itself, for a logged-in viewer (isViewer also takes the agent token, as for reports)
+async function readPicture(request, env, n) {
+  if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
+  const p = await env.DB.prepare("SELECT mime, data FROM pictures WHERE id = ?").bind(n).first();
+  const bin = p ? pictureBytes(p.mime, p.data) : null;
+  if (!bin) return json({ error: "That picture is gone." }, 404);
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new Response(bytes, { headers: {
+    "Content-Type": p.mime, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'", "Content-Disposition": "inline",
+  } });
 }
 
 async function listReports(request, env, id) {
@@ -1757,6 +1864,17 @@ export async function missedWatch(env, now = Date.now()) {
 // no pick, and nothing here said so. A bot can add "output" to its check-in, {"count": 3, "what": "picks", "days": 2}:
 // what this run produced and how many days of nothing are worth a flag (OUTPUT_DAYS by default, 1 to 30).
 export const OUTPUT_DAYS = 2;
+export function cleanProgress(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const of = Math.round(Number(raw.of));
+  const step = Math.round(Number(raw.step));
+  if (!Number.isFinite(of) || !Number.isFinite(step) || of < 1 || of > 20 || step < 1 || step > of) return null;
+  const out = { step, of, label: clean(raw.label, 40) };
+  const pct = Number(raw.pct);
+  if (raw.pct !== undefined && raw.pct !== null && Number.isFinite(pct)) out.pct = Math.min(100, Math.max(0, Math.round(pct)));
+  return out;
+}
+
 export function cleanOutput(raw) {
   if (!raw || typeof raw !== "object") return null;
   const count = Number(raw.count);
@@ -2005,7 +2123,7 @@ const askUrl = (u) => {
 };
 // A waiting bot's "ask": what to do, the things waiting (each a line, a second line and a link) and one
 // main link. Only http(s) links are kept; text is cleaned and secrets hidden like everything else.
-export const ITEM_ACTIONS = ["applied", "pick"]; // Mark applied; Approve / Decline a GoodPicks pick
+export const ITEM_ACTIONS = ["applied", "pick", "draft"]; // Mark applied; Approve / Decline a GoodPicks pick; Draft application
 
 // {title, items}: like an ask's items, shown on the card whatever the status (the Applications desk's "To submit")
 export function cleanList(raw) {
@@ -2875,7 +2993,7 @@ async function pcItem(request, env, url) {
   const body = await request.json().catch(() => ({}));
   const action = String(body.action || "");
   const key = String(body.key || "");
-  if (!ITEM_ACTIONS.includes(action) || !/^[a-f0-9]{16}$/.test(key)) return json({ ok: false, error: "Send {action: applied, key}." }, 400);
+  if (!ITEM_ACTIONS.includes(action) || !/^[a-f0-9]{16}$/.test(key)) return json({ ok: false, error: "Send {action: applied or draft, key}." }, 400);
   const decision = String(body.decision || "");
   if (action === "pick" && decision !== "approve" && decision !== "decline") {
     return json({ ok: false, error: "Send {action: pick, key, decision: approve or decline}." }, 400);
@@ -2887,6 +3005,7 @@ async function pcItem(request, env, url) {
     if (answer?.ok && env.DB) {
       await ensureSchema(env.DB);
       if (action === "pick") await dropItem(env, key, answer.note || (decision === "approve" ? "Approved from the HQ" : "Declined from the HQ"));
+      else if (action === "draft") await dropItem(env, key, answer.note || "Draft started from the HQ", "Nothing left to draft");
       else await dropItem(env, key, answer.note || "Marked applied from the HQ", "Nothing left to mark");
     }
     return json(answer);
