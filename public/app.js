@@ -3521,6 +3521,7 @@ function closeShell() {
 }
 
 $("shell-btn").addEventListener("click", () => openShell());
+$("shell-menu").addEventListener("click", () => openShell()); // phones: PowerShell lives in the menu
 $("shell-close").addEventListener("click", closeShell);
 $("shell-new").addEventListener("click", () => { shell.cwd = ""; startShell(); });
 $("shell-size").addEventListener("click", () => {
@@ -3686,7 +3687,7 @@ async function loadPanel(view, url, demoData, maxAge, then) {
     view.error = err.message.replace(" to read reports", "");
   }
   view.demo = app.demo;
-  view.at = Date.now();
+  view.at = view.error ? Date.now() - Math.max(0, maxAge - 15_000) : Date.now();
   view.loading = false;
   then();
 }

@@ -142,6 +142,7 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
 }
 .menu-item:hover, .menu-item:focus-visible { background: var(--raise); }
 .menu-item[aria-pressed="true"]::after { content: "\2713"; color: var(--accent); font-weight: 800; }
+.menu-item.phone-only { display: none; } /* shown on phones, where the header has no room for it */
 
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--idle)); flex: none; }
 
@@ -821,8 +822,8 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
     grid-row: 2;
     flex-wrap: nowrap;
     overflow-x: auto;
-    margin: 0 -14px;
-    padding: 2px 14px;
+    margin: 0 -12px; /* the bar's side padding, so the row reaches the edges without widening the page */
+    padding: 2px 12px;
     scrollbar-width: none;
   }
   .chips::-webkit-scrollbar { display: none; }
@@ -879,9 +880,8 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
   .ln .tm { display: none; }
   .home-btn { left: 8px; top: 8px; min-height: 40px; }
   .boards-btn { left: auto; right: 8px; }
-  #shell-btn { grid-column: 2; grid-row: 1; }
-  #shell-btn .long { display: none; }
-  #shell-btn .short { display: inline; }
+  #shell-btn { display: none; } /* it shared a cell with the "need you" button; on phones PowerShell is in the menu */
+  .menu-item.phone-only { display: flex; }
   #term-ps { display: none; }
   .card h2 { font-size: 17px; }
   .card .actions .btn { flex: 1 1 auto; min-height: 44px; font-size: 14px; }
@@ -1001,7 +1001,7 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
 .demo-banner { position: relative; z-index: 40; padding: 7px 14px; font-size: 13px; text-align: center; color: #0b1020;
   background: linear-gradient(90deg, #a78bfa, #38bdf8); }
 .demo-banner a { color: #0b1020; font-weight: 700; margin-left: 6px; }
-.demo-site #shell-btn, .demo-site #logout-btn, .demo-site #demo-btn, .demo-site a[href="/approve.html"], .demo-site #term-ps { display: none !important; }
+.demo-site #shell-btn, .demo-site #shell-menu, .demo-site #logout-btn, .demo-site #demo-btn, .demo-site a[href="/approve.html"], .demo-site #term-ps { display: none !important; }
 
 /* ---------- phones: the sections along the bottom ---------- */
 .phone-nav { display: none; }
