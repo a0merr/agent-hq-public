@@ -85,10 +85,13 @@
 // (default 3, "off" to keep them). The hooks also send which app the session runs in (X-HQ-App:
 // CLAUDE_CODE_ENTRYPOINT, TERM_PROGRAM and VSCODE_PID), shown on the desk's card as App.
 //
-// Alerts: set the DISCORD_WEBHOOK secret and the Worker posts to that Discord channel whenever an
-// agent changes to one of ALERT_ON (default: needs_approval, error), at most once a minute per agent.
+// Alerts: the Worker posts to Discord whenever an agent changes to one of ALERT_ON (default: needs_approval, error),
+// at most once a minute per agent and not in quiet hours: from the Discord bot (DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID),
+// with buttons, or else to DISCORD_WEBHOOK. Chief's briefs, and its answers to what you asked from Discord, go there too.
+// Talking back from Discord (/status, /ask, the buttons): POST /api/checkin?type=discord, src/discord.js.
 
 import { accessLogin } from "./shell.js";
+import { alertPost, answerPost, briefPost, discordOn, doneUpdate, option, postDiscord, reply, talkOn, userOf, verifyDiscord } from "./discord.js";
 export { ShellRelay } from "./shell.js";
 
 export const STATUSES = ["working", "needs_approval", "answered", "error", "idle"];
@@ -443,11 +446,13 @@ function lastDays(n, now = Date.now()) {
 // ---------- routes ----------
 
 async function checkin(request, env, url, ctx) {
+  // Discord's requests carry its signature, not the agent token (this is the one path Cloudflare Access lets through)
+  if (url.searchParams.get("type") === "discord") return discordRoute(request, env, url, ctx);
   if (!env.HQ_TOKEN) return json({ error: "Set the HQ_TOKEN secret first." }, 500);
   if (!safeEqual(bearer(request), env.HQ_TOKEN)) return json({ error: "Bad or missing token." }, 401);
   const type = url.searchParams.get("type");
   if (type === "log") return writeLog(request, env);
-  if (type === "report") return writeReport(request, env);
+  if (type === "report") return writeReport(request, env, url, ctx);
   if (type === "picture") return writePicture(request, env);
   if (type === "side") return writeSide(request, env);
   if (type === "otlp") return writeOtlp(request, env, ctx);
@@ -1268,7 +1273,7 @@ async function moneyRoute(request, env) {
 const REPORTS_KEPT = 10;
 
 // POST /api/checkin?type=report  {name or id, title, body}  a run's full report (Markdown)
-async function writeReport(request, env) {
+async function writeReport(request, env, url, ctx) {
   let body;
   try {
     body = await request.json();
@@ -1290,6 +1295,10 @@ async function writeReport(request, env) {
     env.DB.prepare("DELETE FROM reports WHERE agent_id = ? AND id < (SELECT id FROM reports WHERE agent_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)")
       .bind(a, a, REPORTS_KEPT - 1),
   ]);
+  // Chief's briefs (and its weekly review) go to Discord too
+  if (a === "chief" && discordOn(env)) {
+    background(ctx, postDiscord(env, briefPost(title, briefText(text), `${env.HQ_URL || url.origin}/?tab=chief`)));
+  }
   return json({ ok: true, id: row.id });
 }
 
@@ -1427,7 +1436,9 @@ async function chiefRoute(request, env) {
     env.DB.prepare("SELECT id, ts, title, body FROM reports WHERE agent_id = 'chief' ORDER BY id DESC LIMIT 1"),
   ]);
   const b = brief.results[0];
-  return json({ asks: asks.results, brief: b ? { id: b.id, ts: b.ts, title: b.title, body: briefText(b.body) } : null });
+  // a question from Discord shows as you typed it (the note telling Chief to answer only is for Chief)
+  const shown = asks.results.map((a) => (String(a.q).startsWith(DISCORD_NOTE) ? { ...a, q: a.q.slice(DISCORD_NOTE.length) } : a));
+  return json({ asks: shown, brief: b ? { id: b.id, ts: b.ts, title: b.title, body: briefText(b.body) } : null });
 }
 
 async function chiefAsk(request, env, url) {
@@ -1448,11 +1459,10 @@ async function chiefAsk(request, env, url) {
     agentId = a.id;
   }
   if (!q) return json({ error: "Type a question first." }, 400);
-  const open = (await env.DB.prepare("SELECT COUNT(*) AS n FROM chief_asks WHERE status IN ('waiting', 'working')").first())?.n ?? 0;
-  if (open >= ASKS_WAITING_MAX) return json({ error: `Chief already has ${open} questions to answer. Wait for those first.` }, 429);
   const dev = await deviceFor(request, env);
-  const row = await env.DB.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated, agent_id) VALUES (?, ?, ?, 'waiting', '', ?, ?) RETURNING id")
-    .bind(q, now, dev?.label || "", now, agentId).first();
+  const queued = await queueAsk(env, q, dev?.label || "", agentId, now);
+  if (queued.error) return json({ error: queued.error }, 429);
+  const row = queued.row;
   let started = false; // start Chief on the PC now, through the same login checks as Run now
   const gate = await shellGate(request, env, url).catch(() => ({}));
   if (gate.email) {
@@ -1467,6 +1477,15 @@ async function chiefAsk(request, env, url) {
   }
   return json({ ok: true, id: row.id, started,
     note: started ? "Chief is on it." : "Saved. Chief answers on its next check (every 15 minutes while your PC is on)." });
+}
+
+// A question for Chief, from the HQ or from Discord (device "Discord"). At most ASKS_WAITING_MAX open at once.
+async function queueAsk(env, q, device, agentId, now) {
+  const open = (await env.DB.prepare("SELECT COUNT(*) AS n FROM chief_asks WHERE status IN ('waiting', 'working')").first())?.n ?? 0;
+  if (open >= ASKS_WAITING_MAX) return { error: `Chief already has ${open} questions to answer. Wait for those first.` };
+  const row = await env.DB.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated, agent_id) VALUES (?, ?, ?, 'waiting', '', ?, ?) RETURNING id")
+    .bind(q, now, device, now, agentId).first();
+  return { row };
 }
 
 // POST /api/checkin?type=chief {action: list | claim | answer}: Chief's side (chief.py), with the agent token
@@ -1487,9 +1506,12 @@ async function chiefBot(request, env, url, ctx) {
     const id = Number(body.id);
     const text = block(body.text, 6000, 150);
     if (!Number.isInteger(id) || !text) return json({ error: "Send {action: answer, id, text}." }, 400);
-    const row = await env.DB.prepare("SELECT id, q FROM chief_asks WHERE id = ?").bind(id).first();
+    const row = await env.DB.prepare("SELECT id, q, device FROM chief_asks WHERE id = ?").bind(id).first();
     if (!row) return json({ error: "No question with that number." }, 404);
     await env.DB.prepare("UPDATE chief_asks SET status = 'answered', answer = ?, updated = ? WHERE id = ?").bind(text, now, id).run();
+    if (row.device === DISCORD_DEVICE) { // asked from Discord: the answer goes back there
+      background(ctx, postDiscord(env, answerPost(row.q.replace(DISCORD_NOTE, ""), text, `${env.HQ_URL || url.origin}/?tab=chief`)));
+    }
     if (!isQuiet(await quietSettings(env), now, zone)) {
       const first = text.split("\n").find((l) => l.trim()) || "";
       background(ctx, pushMessage(env, { title: "Chief answered", body: clip(`${clean(row.q, 80)}: ${clean(first, 120)}`, 180),
@@ -1652,7 +1674,8 @@ export function alertMessage(rec) {
 
 // ---------- quiet hours ----------
 // Phone alerts that come up in quiet hours wait, and come as one message when quiet hours end (unless the
-// morning summary already covered them). Discord alerts, the morning summary and test alerts aren't held.
+// morning summary already covered them). Discord alerts wait too (Discord always gets that message). The morning
+// summary and test alerts aren't held.
 export const QUIET_DEFAULT = { on: true, from: 23, to: 7 };
 const hourOk = (v) => Number.isInteger(v) && v >= 0 && v <= 23;
 
@@ -1697,8 +1720,6 @@ export async function quietCatchup(env, now = Date.now()) {
   try { held = JSON.parse(row.v); } catch { held = []; }
   if (!Array.isArray(held) || !held.length) return "nothing held";
   const first = Math.min(...held.map((x) => Number(x.t) || now));
-  const summary = await env.DB.prepare("SELECT 1 FROM push_msgs WHERE tag LIKE 'summary-%' AND ts >= ? LIMIT 1").bind(first).first();
-  if (summary) return "the morning summary covered it";
   // only what still needs you
   const ids = [...new Set(held.map((x) => String(x.id)))].slice(0, 50);
   const rows = (await env.DB.prepare(`SELECT id, name, status, updated_at, detail FROM agents WHERE id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all()).results;
@@ -1715,6 +1736,13 @@ export async function quietCatchup(env, now = Date.now()) {
     waiting.length ? `Waiting on you: ${nameList(waiting)}.` : "",
     errors.length ? `Stopped with an error: ${nameList(errors)}.` : "",
   ].filter(Boolean).join(" ");
+  const base = env.HQ_URL || "https://agent-hq.example";
+  if (discordOn(env)) { // Discord gets no morning summary, so it always gets this
+    await postDiscord(env, { content: `\u{1F319} **While alerts were quiet: ${plural(n, "thing")} ${n === 1 ? "needs" : "need"} you**\n${body}`,
+      url: `${base}/?tab=checkup`, components: [{ type: 1, components: [{ type: 2, style: 5, label: "Open the Inbox", url: `${base}/?tab=checkup` }] }] }).catch(() => false);
+  }
+  const summary = await env.DB.prepare("SELECT 1 FROM push_msgs WHERE tag LIKE 'summary-%' AND ts >= ? LIMIT 1").bind(first).first();
+  if (summary) return "the morning summary covered it";
   const sent = await pushMessage(env, {
     title: `While alerts were quiet: ${plural(n, "thing")} ${n === 1 ? "needs" : "need"} you`,
     body: clip(`${body} Tap to see them in the Inbox.`, 180),
@@ -1925,12 +1953,15 @@ export async function outputWatch(env, now = Date.now()) {
 export async function sendPush(env, rec, origin) {
   return pushMessage(env, {
     ...alertMessage(rec),
-    url: !rec.id ? "/" : rec.status === "needs_approval" && !inSession(rec)
-      ? `/approve.html?agent=${encodeURIComponent(rec.id)}` // the phone's approval page: Approve / Decline there
-      : `/?agent=${encodeURIComponent(rec.id)}`,
+    url: deskPath(rec),
     tag: rec.id || "hq",
   }, origin);
 }
+
+// Where an alert opens: the phone's approval page for a desk waiting on you (Approve / Decline there), else its card.
+export const deskPath = (rec) => !rec.id ? "/" : rec.status === "needs_approval" && !inSession(rec)
+  ? `/approve.html?agent=${encodeURIComponent(rec.id)}`
+  : `/?agent=${encodeURIComponent(rec.id)}`;
 
 async function pushMessage(env, msg, origin) {
   if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE) return 0;
@@ -2164,10 +2195,15 @@ async function markSeen(request, env, url, id) {
   // a logged-in person only: a bot holding the agent token can't dismiss its own request
   const denied = await personOnly(request, env, url);
   if (denied) return denied;
+  const res = await seenDesk(env, id, Date.now(), "You marked this seen");
+  return json(res, res.code || 200);
+}
+
+// Mark seen: the desk goes idle with "Seen: <what it waited on>". From the HQ and from Discord.
+async function seenDesk(env, id, now, why) {
   const a = await env.DB.prepare("SELECT name, status, message, detail FROM agents WHERE id = ?").bind(id).first();
-  if (!a) return json({ error: "That desk isn't in the office any more." }, 404);
-  if (a.status !== "needs_approval") return json({ ok: true, status: a.status, message: a.message });
-  const now = Date.now();
+  if (!a) return { error: "That desk isn't in the office any more.", code: 404 };
+  if (a.status !== "needs_approval") return { ok: true, status: a.status, message: a.message };
   const detail = parseDetail(a.detail);
   const message = seenText(a.message);
   detail.seen = { m: a.message, t: now };
@@ -2181,8 +2217,8 @@ async function markSeen(request, env, url, id) {
       .bind(message, now, JSON.stringify(detail), id),
     env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(id, a.name, message, now),
   ]);
-  await addLog(env.DB, [{ a: id, k: "end", t: "You marked this seen" }], now);
-  return json({ ok: true, status: "idle", message });
+  await addLog(env.DB, [{ a: id, k: "end", t: why }], now);
+  return { ok: true, status: "idle", message };
 }
 
 // ---------- snooze ----------
@@ -2240,10 +2276,17 @@ async function snoozeRoute(request, env, url, id) {
     if (!detail.snooze) return json({ ok: true, status: a.status, message: a.message });
     return json({ ok: true, ...(await wake(env, { id, ...a, detail }, now, { push: false, why: "You brought it back" })) });
   }
-  if (a.status !== "needs_approval") return json({ error: "It isn't waiting on you any more." }, 409);
+  const res = await snoozeDesk(env, { id, ...a, detail }, choice, now, "You snoozed this.");
+  return json(res, res.code || 200);
+}
+
+// Snooze: idle until then, then back to waiting on you (wakeSnoozed). From the HQ and from Discord.
+async function snoozeDesk(env, a, choice, now, why) {
+  const { id, detail } = a;
+  if (a.status !== "needs_approval") return { error: "It isn't waiting on you any more.", code: 409 };
   const when = snoozeUntil(choice, now, env);
   if (!when) {
-    return json({ error: choice === "tonight" ? "It's already evening. Pick 1 hour or morning." : "Pick 1 hour, tonight or morning." }, 400);
+    return { error: choice === "tonight" ? "It's already evening. Pick 1 hour or morning." : "Pick 1 hour, tonight or morning.", code: 400 };
   }
   const message = snoozeText(a.message, when.until, now, env);
   detail.snooze = { m: a.message, text: message, until: when.until, quiet: when.quiet, hold: !!detail.hold, ask: detail.ask, t: now };
@@ -2257,8 +2300,8 @@ async function snoozeRoute(request, env, url, id) {
       .bind(message, now, JSON.stringify(detail), id),
     env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(id, a.name, message, now),
   ]);
-  await addLog(env.DB, [{ a: id, k: "end", t: `You snoozed this. ${message}` }], now);
-  return json({ ok: true, status: "idle", message, snooze: detail.snooze });
+  await addLog(env.DB, [{ a: id, k: "end", t: `${why} ${message}` }], now);
+  return { ok: true, status: "idle", message, snooze: detail.snooze };
 }
 
 // Puts a snoozed desk back to waiting on you, with what it was waiting on, and (unless quiet) a phone alert.
@@ -2700,29 +2743,110 @@ function alertStates(env) {
   return new Set(String(list).split(",").map((x) => x.trim()).filter(Boolean));
 }
 
-const ALERT_TEXT = {
-  needs_approval: ["\u{1F7E0}", "is waiting on you"],
-  error: ["\u{1F534}", "stopped with an error"],
-  answered: ["\u{1F7E2}", "finished"],
-  working: ["\u{1F535}", "started working"],
-  idle: ["\u26AA", "went idle"],
-};
-
-export async function sendAlert(env, rec, origin) {
-  const hook = String(env.DISCORD_WEBHOOK || "");
-  if (!/^https:\/\/(discord\.com|discordapp\.com|canary\.discord\.com|ptb\.discord\.com)\/api\/webhooks\//.test(hook)) return false;
-  const [icon, verb] = ALERT_TEXT[rec.status] ?? ["\u2022", rec.status];
-  const lines = [`${icon} **${rec.name}** ${verb}`];
-  if (rec.message) lines.push(rec.message);
-  lines.push(`${rec.grp} \u00b7 ${rec.system} \u00b7 ${origin}`);
-  const res = await fetch(hook, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    // allowed_mentions: none, so an agent name can never ping @everyone
-    body: JSON.stringify({ username: "Agent HQ", content: lines.join("\n").slice(0, 1900), allowed_mentions: { parse: [] } }),
-  });
-  return res.ok;
+// A status alert to Discord (src/discord.js): with a link to the desk, and buttons when it comes from the bot. In quiet
+// hours it waits: alertPush keeps the list, and quietCatchup posts one message when they end.
+export async function sendAlert(env, rec, origin, now = Date.now()) {
+  if (!discordOn(env)) return false;
+  if (env.DB) {
+    await ensureSchema(env.DB);
+    if (isQuiet(await quietSettings(env), now, env.HQ_TZ || "America/New_York")) return false;
+  }
+  const acts = [...(rec.ask?.items || []), ...(rec.list?.items || [])].some((it) => it?.a); // picks, applications
+  return postDiscord(env, alertPost(rec, `${env.HQ_URL || origin}${deskPath(rec)}`, { canSeen: !acts }));
 }
+
+// ---------- Discord: what you can do from there ----------
+// POST /api/checkin?type=discord: Discord's Interactions endpoint. Every request must carry Discord's signature for
+// this application (DISCORD_PUBLIC_KEY) and come from DISCORD_USER_ID. What it can do: /status, /ask (Chief answers
+// only: it doesn't run, restart or hand off anything for a Discord question), and an alert's Mark seen, Snooze 1 hr
+// and Why did it fail?. Everything that approves, submits, runs or opens a shell stays behind the HQ login.
+export const DISCORD_DEVICE = "Discord";
+export const DISCORD_NOTE = "(Asked from Discord, so answer only: don't run, restart, stop or hand off anything. "
+  + "If something should be done, say exactly what and I'll do it from the HQ.) ";
+
+async function discordRoute(request, env, url, ctx) {
+  if (!talkOn(env) || !env.DB) return json({ error: "Discord isn't set up here." }, 404);
+  const raw = await request.text();
+  if (raw.length > 50_000) return json({ error: "Too big." }, 413);
+  const ok = await verifyDiscord(env.DISCORD_PUBLIC_KEY, request.headers.get("X-Signature-Ed25519"), request.headers.get("X-Signature-Timestamp"), raw);
+  if (!ok) return new Response("Bad signature.", { status: 401 });
+  let i;
+  try { i = JSON.parse(raw); } catch { return json({ error: "Body must be JSON." }, 400); }
+  if (i?.type === 1) return json({ type: 1 }); // Discord checking the endpoint
+  if (userOf(i) !== String(env.DISCORD_USER_ID)) return json(reply("This bot only answers its owner."));
+  await ensureSchema(env.DB);
+  const now = Date.now();
+  const base = env.HQ_URL || url.origin;
+  if (i.type === 2) {
+    const cmd = String(i.data?.name || "");
+    if (cmd === "status") return json(reply(await statusText(env, now, base)));
+    if (cmd === "ask") {
+      const q = hideSecrets(String(option(i, "question") ?? "").replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")).trim().slice(0, ASK_MAX);
+      if (!q) return json(reply("Type a question after /ask."));
+      const queued = await queueAsk(env, DISCORD_NOTE + q, DISCORD_DEVICE, "", now);
+      if (queued.error) return json(reply(queued.error));
+      background(ctx, startChief(env)); // Discord wants an answer within 3 seconds; the PC can take one or two
+      return json(reply(`\u{1F4AC} Asked Chief: ${q.slice(0, 300)}\n-# Its answer comes here, usually within a few minutes while your PC is on.`, { only: false }));
+    }
+    return json(reply("I don't know that command."));
+  }
+  if (i.type === 3) {
+    const m = /^(seen|snooze|why):([a-z0-9][a-z0-9-]{0,63})$/.exec(String(i.data?.custom_id || ""));
+    if (!m) return json(reply("That button doesn't do anything any more."));
+    const [, act, id] = m;
+    const a = await env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents WHERE id = ?").bind(id).first();
+    if (!a) return json(reply("That desk isn't in the office any more."));
+    const detail = parseDetail(a.detail);
+    if (act === "seen") {
+      if ([...(detail.ask?.items || []), ...(detail.list?.items || [])].some((it) => it?.a)) return json(reply("It lists things to approve or mark: open it in the HQ."));
+      const res = await seenDesk(env, id, now, "You marked this seen from Discord");
+      return json(res.error ? reply(res.error) : doneUpdate(i.message, res.status === "idle" ? "Marked seen" : "It isn't waiting on you any more"));
+    }
+    if (act === "snooze") {
+      const res = await snoozeDesk(env, { ...a, detail }, "hour", now, "You snoozed this from Discord.");
+      return json(res.error ? reply(res.error) : doneUpdate(i.message, `Snoozed for an hour: it comes back at ${localTime(res.snooze.until, env.HQ_TZ || zone, { hour: "numeric", minute: "2-digit" })}`));
+    }
+    // why: the same question as the card's "Why did it fail?" (the HQ writes it); one open question a bot
+    const mine = await env.DB.prepare("SELECT id FROM chief_asks WHERE agent_id = ? AND status IN ('waiting', 'working')").bind(id).first();
+    if (mine) return json(doneUpdate(i.message, "Chief is already looking into it"));
+    const queued = await queueAsk(env, whyQuestion(a, "error", now), DISCORD_DEVICE, id, now);
+    if (queued.error) return json(reply(queued.error));
+    background(ctx, startChief(env));
+    return json(doneUpdate(i.message, "Asked Chief why. Its answer comes here."));
+  }
+  return json(reply("Nothing to do."));
+}
+
+// Start Chief's question run on the PC now (a fixed task; nothing else can be run from Discord). False if the PC is off.
+async function startChief(env) {
+  if (!shellOn(env)) return false;
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "run", name: ASK_TASK, email: "Discord" }) });
+    return !!(await res.json())?.ok;
+  } catch {
+    return false;
+  }
+}
+
+// /status: what's waiting on you, what stopped with an error, what's working.
+async function statusText(env, now, base) {
+  const rows = (await env.DB.prepare("SELECT id, name, system, status, message, updated_at, detail FROM agents ORDER BY name").all()).results;
+  const by = { needs_approval: [], error: [], working: [] };
+  for (const a of rows) {
+    if (parseDetail(a.detail).kind === "subagent") continue;
+    const st = liveState(a, now, env);
+    if (by[st]) by[st].push(a);
+  }
+  const line = (a) => `\u2022 ${plainLine(a.name, 60)}${a.message ? `: ${plainLine(a.message, 120)}` : ""}`;
+  const out = [`**Agent HQ** \u00b7 ${by.needs_approval.length} waiting on you \u00b7 ${by.error.length} stopped \u00b7 ${by.working.length} working`];
+  if (by.needs_approval.length) out.push("\u{1F7E0} **Waiting on you**", ...by.needs_approval.slice(0, 10).map(line));
+  if (by.error.length) out.push("\u{1F534} **Stopped with an error**", ...by.error.slice(0, 10).map(line));
+  if (by.working.length) out.push(`\u{1F535} **Working:** ${by.working.slice(0, 15).map((a) => plainLine(a.name, 40)).join(", ")}`);
+  if (!by.needs_approval.length && !by.error.length) out.push("Nothing needs you right now.");
+  out.push(`[Open the HQ](<${base}/>)`);
+  return out.join("\n");
+}
+const plainLine = (s, n) => clean(s, n).replace(/[\\`*_~|[\]<>@#]/g, "\\$&");
 
 function background(ctx, promise) {
   const p = promise.catch((err) => console.error("alert failed", err));

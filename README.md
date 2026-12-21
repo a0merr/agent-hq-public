@@ -458,22 +458,53 @@ Authorization: Bearer <HQ_TOKEN>
 {"name": "Inbox sorter", "group": "Ops", "system": "Grok", "status": "working", "message": "Reading mail"}
 ```
 
-## Discord alerts
+## Discord
 
-Get a Discord message when an agent needs your approval or hits an error.
+Agent HQ can post to a Discord channel of yours, and you can answer it there:
 
-1. In Discord, open the server and channel you want, then **Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL**.
-2. Save it as a secret (paste the URL at the prompt):
+- **Alerts** when a bot starts waiting on you or stops with an error, with an **Open** button for its card (the
+  approval page when it's waiting). Under a waiting desk: **Mark seen** and **Snooze 1 hr**; under an error: **Why did
+  it fail?**, which asks Chief and posts its answer in the channel. A desk that lists picks or applications gets
+  **Open to approve** instead of Mark seen, since approving stays in the HQ.
+- **Chief's briefs** (morning, evening and the weekly review), with a button to read the rest in the HQ.
+- **/status**: what's waiting on you, what stopped and what's working (only you see the reply).
+- **/ask**: a question for Chief. Its answer comes back in the channel. From Discord, Chief only answers: it doesn't
+  run, restart or hand off anything, and says what you'd do from the HQ instead.
+- **Quiet hours** (the HQ's, 11 PM to 7 AM by default) hold alerts. When they end, one message lists what still needs you.
+
+What Discord can't do: approve or decline picks, Draft application, Mark applied, Run now, Restart or PowerShell.
+Those stay behind the HQ login. Every request from Discord must carry Discord's signature for your application
+(checked with `DISCORD_PUBLIC_KEY`, and refused if over 5 minutes old) and come from your Discord account
+(`DISCORD_USER_ID`). Anyone else gets "This bot only answers its owner". Bot text is posted with its markdown escaped,
+so a message can't hide a link. No message ever pings anyone, and links don't unfurl.
+
+### Set it up (about 10 minutes)
+
+1. Ship the HQ first (`npm run ship`).
+2. Go to the [Discord Developer Portal](https://discord.com/developers/applications) and click **New Application**
+   (name it what the messages should say, like "Agent HQ"). On its **Bot** page turn **Public Bot** off (so only you
+   can add it to a server), then press **Reset Token** and copy the token.
+3. In Discord, open **Settings > Advanced** and turn on **Developer Mode**. Then make or pick a channel in your server,
+   right-click it and choose **Copy Channel ID**.
+4. Press the **Copy** button under the new token, then run the setup. `--clipboard` reads the token you copied and
+   clears the clipboard (without it, it asks at a hidden prompt, where nothing shows while you paste):
    ```powershell
-   npx wrangler secret put DISCORD_WEBHOOK
+   python scripts\discord_setup.py --channel <CHANNEL_ID> --clipboard
    ```
-3. Test it:
-   ```powershell
-   python scripts\checkin.py --name "Alert test" --status error --message "Testing alerts"
-   python scripts\checkin.py --name "Alert test" --remove
-   ```
+   The first time, it prints a link that adds the bot to your server. Open it, then run the setup again. If the channel
+   is private, also add the bot to it under the channel's **Permissions**. The second run saves the four Worker secrets
+   (`DISCORD_BOT_TOKEN`, `DISCORD_PUBLIC_KEY`, `DISCORD_USER_ID`, `DISCORD_CHANNEL_ID`) with `wrangler secret bulk`,
+   from stdin, never a file. Then it adds /status and /ask to the server, points the application's
+   **Interactions Endpoint URL** at `<HQ_URL>/api/checkin?type=discord` and posts a test message.
 
-Alerts go out when an agent *changes* to Waiting on you (`needs_approval`) or Error, at most once a minute per agent, and they never @mention anyone. To change which statuses alert, add `"ALERT_ON": "needs_approval,error,answered"` under `vars` in `wrangler.jsonc` and deploy.
+That address is on `/api/checkin`, the path Cloudflare Access already lets through for your bots, so Access needs no
+change. To stop it all: `npx wrangler secret delete DISCORD_BOT_TOKEN`.
+
+**Just a webhook (alerts only, no buttons):** Edit Channel > Integrations > Webhooks > New Webhook > Copy Webhook URL,
+then `npx wrangler secret put DISCORD_WEBHOOK`. The bot is used when both are set.
+
+Which statuses alert: `"ALERT_ON": "needs_approval,error"` under `vars` in `wrangler.jsonc` (the default), at most
+once a minute per agent.
 
 ## Phone alerts
 
@@ -528,8 +559,9 @@ service (Google, Apple or Mozilla) only passes it along. To stop, press **Turn o
 alerts that come up in those hours wait instead of buzzing your phone. When quiet hours end, the
 cron sends one message, "While alerts were quiet: 2 things need you", naming only what still needs
 you (anything handled overnight is left out, and nothing comes if it's all handled). If the morning
-summary goes out first, it already lists them, so there's no extra message. The morning summary,
-**Send a test** and Discord alerts aren't held. Untick it to get alerts any time.
+summary goes out first, it already lists them, so there's no extra message. Discord alerts wait too, and Discord
+always gets that one message (it doesn't get the morning summary). The morning summary and **Send a test** aren't
+held. Untick it to get alerts any time.
 
 **PC offline**: the PowerShell helper says "ping" to the HQ every minute. If the HQ hasn't heard from
 your PC for 3 minutes (asleep, off, no internet, or the helper stopped), a red **PC offline** pill shows
@@ -913,6 +945,10 @@ scripts/inbox_bot.py         the Inbox and Calendar desks: read-only Gmail and G
 scripts/money.py             the Money tab and desk: your P&L ledger, Kalshi bets settled from Kalshi
 scripts/enable_usage.py      sends Claude Code's token counts to the Usage tab (otel_headers.py adds the token)
 src/shell.js                 PowerShell relay (Durable Object) and Access login check
+src/discord.js               Discord: alert and brief messages, signature checks, /status and /ask
+scripts/discord_setup.py     connects the HQ to your Discord (secrets, commands, the endpoint)
+test/discord.mjs             Discord: signatures, only you, buttons, quiet hours, the webhook
+test/discord_setup.py        the setup script with a fake Discord
 test/shell.mjs               PowerShell relay and login tests
 scripts/checkin.py           check-in helper for any bot
 test/smoke.mjs               API test with an in-memory database

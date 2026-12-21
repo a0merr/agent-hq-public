@@ -229,6 +229,8 @@ assert.equal(d2.agents[0].detail.steps.length, 1);
   };
   await send("working", "go");
   assert.equal(sent.length, 0);
+  // quiet hours off, so this test doesn't depend on the time of day (test/discord.mjs covers quiet hours)
+  env4.DB.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: false, from: 23, to: 7 }));
   await send("needs_approval", "Wants to send 3 emails");
   assert.equal(sent.length, 1);
   assert.match(sent[0].body.content, /is waiting on you/);
