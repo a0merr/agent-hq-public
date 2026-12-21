@@ -95,6 +95,17 @@ assert.ok(use.tokensOn);
 assert.ok(!use.rows.some((x) => x.id === "old-bot"), "nothing today");
 assert.ok((await usageReport(env, 30)).rows.some((x) => x.id === "old-bot"), "but in the last 30 days");
 
+// a bot run (scripts/bot.py, hooks off) sends its Claude Code session with a check-in: that session's tokens
+// land on its desk instead of "Sessions not matched to a desk". A malformed id is ignored.
+const linkSession = (session) => call("/api/checkin", { method: "POST", headers: auth,
+  body: JSON.stringify({ name: "Job Hunter", group: "Career", system: "Claude Code", status: "working", log: false, session }) });
+assert.equal((await linkSession("x'; DROP TABLE sessions; --")).status, 200);
+assert.equal((await linkSession("sess-unknown")).status, 200);
+const linked = await usageReport(env, 1);
+assert.equal(linked.rows.find((x) => x.id === "job-hunter").total, 99);
+assert.ok(linked.rows.some((x) => x.name === "Sessions not matched to a desk" && x.total === 200), "only gem-1 is left unmatched");
+assert.equal(db.prepare("SELECT ended FROM sessions WHERE session_id = 'sess-unknown'").get().ended, 1, "a bot run's session never keeps a folder desk open");
+
 // the 14-day review
 assert.equal((await call("/api/review")).status, 401);
 const rv = await (await call("/api/review", { headers: viewer })).json();

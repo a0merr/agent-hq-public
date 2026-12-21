@@ -618,6 +618,14 @@ async function checkin(request, env, url, ctx) {
   }
   const res = await upsert(env.DB, rec, now, false, alertStates(env));
   if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), alertPush(env, rec, url.origin, now)]));
+  // "session": the Claude Code session a bot run is using (scripts/bot.py reads it from Claude Code's output;
+  // its hooks are off, so nothing else links it). Its token counts then land on this desk, not "not matched".
+  const session = typeof body.session === "string" && /^[A-Za-z0-9-]{8,64}$/.test(body.session) ? body.session : "";
+  if (session) {
+    await env.DB.prepare(
+      "INSERT INTO sessions (session_id, agent_id, ts, ended) VALUES (?, ?, ?, 1) ON CONFLICT(session_id) DO UPDATE SET agent_id = excluded.agent_id, ts = excluded.ts"
+    ).bind(session, rec.id, now).run();
+  }
   // every new status update is also a terminal line, so plain bots get a terminal too
   // ("log": false skips it, for heartbeats that only keep the desk fresh)
   if (env.TERMINAL !== "false" && body.log !== false && !res.same) {
@@ -875,7 +883,7 @@ async function revokeDevice(request, env, url) {
 }
 
 // ---------- the phone's approval page ----------
-// GET /api/waiting: desks waiting on you (not Claude Code sessions: those are approved in the session) with
+// GET /api/waiting: desks waiting on you (not live Claude Code sessions: those are approved in the session) with
 // their lists, desks with a list you act on (Applications' "To submit"), and scheduled bots that missed a run
 // while the PC was on (Restart from the page).
 async function waitingRoute(request, env) {
@@ -889,7 +897,7 @@ async function waitingRoute(request, env) {
     const d = parseDetail(a.detail);
     const todo = (d.list?.items || []).filter((it) => it.a && it.k); // e.g. Applications' "To submit", with Mark applied
     const live = liveState(a, now, env); // as the HQ shows it: an old request goes idle after STICKY_HOURS
-    if ((live === "needs_approval" && a.system !== "Claude Code") || todo.length) {
+    if ((live === "needs_approval" && !inSession(a)) || todo.length) {
       waiting.push({ id: a.id, name: a.name, group: a.grp, status: live, message: a.message, ask: live === "needs_approval" ? d.ask || null : null,
         list: todo.length ? { title: d.list.title, items: todo } : null, updated: a.updated_at });
     }
@@ -1504,6 +1512,11 @@ const endStop = (t) => (!t || /[.!?\u2026]$/.test(t) ? t : `${t}.`);
 
 // What a phone alert says. The title is what happened, in the bot's words; the body says which bot
 // and what to do about it, and how much is waiting behind the tap.
+// A live Claude Code session (its desk comes from the hooks, id "cc-..."): when it waits on you, you approve
+// or deny in the session itself. A scheduled bot that runs on Claude Code (Job Hunter, Chief) waits on you
+// with a report or brief instead, like any other bot: Mark seen, Snooze, the phone's approval page.
+export const inSession = (a) => a?.system === "Claude Code" && /^(cc|sub)-/.test(String(a.id || ""));
+
 export function alertMessage(rec) {
   const name = clean(rec.name, 60) || "A bot";
   const msg = clean(rec.message, 300);
@@ -1516,7 +1529,7 @@ export function alertMessage(rec) {
         const tap = n > 1 ? `Tap to see all ${n}.` : n === 1 ? "Tap to see it." : "Tap to open it.";
         return { title: clip(msg || `${name} is waiting on you`, 70), body: clip(`${name}: ${endStop(todo)} ${tap}`, 180) };
       }
-      const how = rec.system === "Claude Code" ? "Approve or deny it in its session." : "Tap to see what it needs.";
+      const how = inSession(rec) ? "Approve or deny it in its session." : "Tap to see what it needs.";
       return { title: clip(`${name} is waiting on you`, 70), body: clip(msg ? `${endStop(msg)} ${how}` : how, 180) };
     }
     case "error":
@@ -1794,7 +1807,7 @@ export async function outputWatch(env, now = Date.now()) {
 export async function sendPush(env, rec, origin) {
   return pushMessage(env, {
     ...alertMessage(rec),
-    url: !rec.id ? "/" : rec.status === "needs_approval" && rec.system !== "Claude Code"
+    url: !rec.id ? "/" : rec.status === "needs_approval" && !inSession(rec)
       ? `/approve.html?agent=${encodeURIComponent(rec.id)}` // the phone's approval page: Approve / Decline there
       : `/?agent=${encodeURIComponent(rec.id)}`,
     tag: rec.id || "hq",

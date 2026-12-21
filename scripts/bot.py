@@ -245,8 +245,9 @@ class Terminal:
             self._flush()
 
 
-def stream(cmd: list, prompt: str, folder: Path, limit_s: int, term: Terminal) -> tuple[str, str, int]:
-    """Run Claude Code, turning its stream-json output into terminal lines. Returns (answer, stderr, exit code)."""
+def stream(cmd: list, prompt: str, folder: Path, limit_s: int, term: Terminal, on_session=None) -> tuple[str, str, int]:
+    """Run Claude Code, turning its stream-json output into terminal lines. Returns (answer, stderr, exit code).
+    on_session(id) is called once with the session id from Claude Code's first ("init") event."""
     proc = subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace")
     errors: list[str] = []
@@ -268,6 +269,12 @@ def stream(cmd: list, prompt: str, folder: Path, limit_s: int, term: Terminal) -
                 continue
             if not isinstance(event, dict):
                 continue
+            if on_session and event.get("type") == "system" and event.get("subtype") == "init" and event.get("session_id"):
+                try:
+                    on_session(str(event["session_id"]))
+                except Exception:  # linking the session is for the token counts only; never stop the run for it
+                    pass
+                on_session = None
             if event.get("type") == "result":
                 answer = event.get("result") if isinstance(event.get("result"), str) else answer
             for line in term_lines(event):
@@ -353,7 +360,10 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
     term = Terminal(name)
     term.add({"k": "note", "t": f"Run started {datetime.now():%a %b %d, %I:%M %p} in {folder}"})
     try:
-        out, err, code = stream([*cmd, "--settings", str(tmp)], bot["prompt"], folder, 60 * int(bot.get("timeout_minutes", 45)), term)
+        # hooks are off for the run, so the session id goes with a check-in: its token counts land on this desk
+        link = lambda sid: checkin(name, "working", group=room, system="Claude Code", log=False, message=working, session=sid)
+        out, err, code = stream([*cmd, "--settings", str(tmp)], bot["prompt"], folder, 60 * int(bot.get("timeout_minutes", 45)), term,
+                                on_session=link)
     except OSError as exc:
         out, err, code = "", f"couldn't start Claude Code: {exc}", 127
     finally:

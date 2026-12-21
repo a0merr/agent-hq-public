@@ -23,8 +23,11 @@ assert.ok(gap.title.length <= 70 && gap.title.endsWith("\u2026") && !/\s\u2026$/
 assert.equal(gap.body, "Price scanner: Prices move fast: check first. Tap to open it.");
 
 // Claude Code asking permission: name in the title, where to answer in the body
-const cc = alertMessage({ name: "Claude Code: agent-hq", system: "Claude Code", status: "needs_approval", message: "Wants to use Bash: git push origin main" });
+const cc = alertMessage({ id: "cc-agent-hq", name: "Claude Code: agent-hq", system: "Claude Code", status: "needs_approval", message: "Wants to use Bash: git push origin main" });
 assert.deepEqual(cc, { title: "Claude Code: agent-hq is waiting on you", body: "Wants to use Bash: git push origin main. Approve or deny it in its session." });
+// a scheduled bot that runs on Claude Code finished with a report: nothing to approve in a session
+const jh = alertMessage({ id: "job-hunter", name: "Job Hunter", system: "Claude Code", status: "needs_approval", message: "17 new matches" });
+assert.deepEqual(jh, { title: "Job Hunter is waiting on you", body: "17 new matches. Tap to see what it needs." });
 
 // errors and finishes
 assert.deepEqual(alertMessage({ name: "Grader", status: "error", message: "ESPN didn't answer" }),

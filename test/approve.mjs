@@ -141,10 +141,12 @@ await checkin({ name: "Applications", group: "Jobs", status: "idle", message: "1
   list: { title: "To submit", items: [{ t: "Acme: Intern", a: "applied", k: "aaaaaaaaaaaaaaaa" }, { t: "Just a note" }] } });
 await checkin({ name: "Scanner", group: "Betting", status: "needs_approval", message: "3 price gaps", ask: { items: [{ t: "Rain in NYC: 12% gap" }] } });
 await call("/api/checkin", { method: "POST", headers: auth, body: JSON.stringify({ session_id: "s1", cwd: "C:\\x\\agent-hq", hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command: "ls" } }) });
+// a scheduled bot that runs on Claude Code (Job Hunter) finished with a report: it is on the page like any bot
+await checkin({ name: "Job Hunter", group: "Career", system: "Claude Code", status: "needs_approval", message: "17 new matches" });
 
 assert.equal((await call("/api/waiting")).status, 401);
 let w = await (await call("/api/waiting", as(phone))).json();
-assert.deepEqual(w.waiting.map((x) => x.name).sort(), ["Applications", "GoodPicks scheduler", "Scanner"], "Claude Code approvals stay in their session");
+assert.deepEqual(w.waiting.map((x) => x.name).sort(), ["Applications", "GoodPicks scheduler", "Job Hunter", "Scanner"], "Claude Code session approvals stay in their session");
 const gb = w.waiting.find((x) => x.name === "GoodPicks scheduler");
 assert.deepEqual(gb.ask.items.map((it) => [it.a, it.k]), [["pick", K1], ["pick", K2]]);
 assert.deepEqual(w.waiting.find((x) => x.name === "Applications").list.items, [{ t: "Acme: Intern", a: "applied", k: "aaaaaaaaaaaaaaaa" }]);

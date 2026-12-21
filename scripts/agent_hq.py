@@ -73,7 +73,8 @@ def post_board(key: str, data: dict, *, timeout: float = 15) -> bool:
 def checkin(name: str, status: str, *, group: str = "General", system: str = "Python",
             message: str = "", detail: str = "", timeout: float = 5, log: bool = True,
             next_run: float | None = None, schedule: str = "", hold: bool = False, ask: dict | None = None,
-            alert_every_min: float = 0, listing: dict | None = None, output: dict | None = None) -> bool:
+            alert_every_min: float = 0, listing: dict | None = None, output: dict | None = None,
+            session: str = "") -> bool:
     """Send one status update. Returns True if Agent HQ accepted it.
     It also shows as a line in the bot's terminal, unless log=False (use that for heartbeats).
     Scheduled bots can add next_run (Unix seconds) and schedule ("Weekdays at 8:12 AM"); the office
@@ -89,7 +90,8 @@ def checkin(name: str, status: str, *, group: str = "General", system: str = "Py
     listing: a list the card shows whatever the status, {"title": "To submit", "items": [...]} (same items
     as ask). A check-in without one clears it. An item with "a": "applied" and "k" gets a Mark applied button.
     output: what this run produced, {"count": 3, "what": "picks", "days": 2}. Agent HQ flags the bot (the Inbox,
-    a phone alert, the morning summary, Chief) if it keeps running but produces nothing for "days" days."""
+    a phone alert, the morning summary, Chief) if it keeps running but produces nothing for "days" days.
+    session: the Claude Code session id a bot run uses (scripts/bot.py), so its token counts land on this desk."""
     if "PYTEST_CURRENT_TEST" in os.environ:  # stay quiet during test runs
         return False
     if status not in STATUSES:
@@ -113,6 +115,8 @@ def checkin(name: str, status: str, *, group: str = "General", system: str = "Py
         body["list"] = listing
     if output is not None:
         body["output"] = output
+    if session:
+        body["session"] = str(session)[:64]
     return _post("/api/checkin", body, timeout)
 
 

@@ -726,6 +726,11 @@ names and account details are dropped. `HQ_TOKEN` isn't written into settings.js
 `scripts\otel_headers.py` for it. The cost column is what the tokens would cost at API prices, not
 what a Claude plan charges.
 
+Each session's tokens go to its desk. A live session is linked by its hooks. A scheduled bot that runs on
+Claude Code (Job Hunter, Chief, Chief's answers and handoffs) has its hooks off, so `scripts\bot.py` reads
+the session id from Claude Code's first message and sends it with a check-in. Anything still unlinked
+shows as *Sessions not matched to a desk* (runs from before Dec 21, 2026 stay there).
+
 ### Daily spending limits
 
 Open a bot's card and use **Set a limit** next to *Daily limit*. The limit is dollars a day at API

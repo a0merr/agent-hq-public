@@ -2114,7 +2114,7 @@ function renderCard() {
         title: "You've seen what it's waiting on. The desk goes idle until the bot asks for something new.",
         onclick: () => markSeen(a),
       }, seenState.busy && seenState.id === a.id ? "Marking\u2026" : "Mark seen") : null,
-      ...(waiting && a.system !== "Claude Code" ? snoozeButtons(a) : []),
+      ...(waiting && !inSession(a) ? snoozeButtons(a) : []),
       h("button", { type: "button", class: live_ ? "btn" : "btn btn-solid", onclick: () => openTerminal(a.id) }, term.id === a.id ? "Terminal is open" : "Open terminal"),
       d.lastReport?.id ? h("button", { type: "button", class: "btn", title: d.lastReport.title, onclick: () => openReport(a.id, d.lastReport.id) }, "Read report") : null,
       ...taskButtons(a),
@@ -2147,13 +2147,19 @@ function renderCard() {
 // waiting (picks, applications, emails, an episode) and a link. Shown on its card and in the Inbox.
 
 const linkOk = (u) => /^https?:\/\//i.test(String(u || ""));
+// A live Claude Code session waits for you to approve or deny in the session. A scheduled bot that runs on
+// Claude Code (Job Hunter, Chief) has finished and waits with a report or brief, like any other bot.
+const inSession = (a) => a?.system === "Claude Code" && (/^(cc|sub)-/.test(String(a.id || "")) || isSub(a)
+  || (!!a.detail?.folder && !a.detail?.schedule && !a.detail?.lastReport)); // the demo's sessions have no cc- id
 const extLink = (u, text, cls) => h("a", { class: cls, href: u, target: "_blank", rel: "noopener noreferrer" }, text);
 
 function askView(a, { actions = false } = {}) {
   const ask = a.detail?.ask || {};
   const items = Array.isArray(ask.items) ? ask.items : [];
-  const claude = a.system === "Claude Code";
+  const claude = inSession(a);
+  const report = a.detail?.lastReport?.id ? a.detail.lastReport : null;
   const todo = ask.do || (claude ? "Open its session to approve or deny what it wants to do."
+    : report ? "It finished and left you a report. Read it, then click Mark seen. It comes back only if the bot asks for something new."
     : "When you've handled it, click Mark seen. It comes back only if the bot asks for something new.");
   const count = items.length + (Number(ask.more) || 0);
   return h("section", { class: "ask", "aria-label": `What ${a.name} needs from you` },
@@ -2163,6 +2169,7 @@ function askView(a, { actions = false } = {}) {
     ask.more ? h("p", { class: "ask-note" }, `and ${ask.more} more`) : null,
     (linkOk(ask.link?.u) || actions) ? h("div", { class: "ask-actions" },
       linkOk(ask.link?.u) ? extLink(ask.link.u, `${ask.link.t || "Open"}\u00a0\u2197`, "btn btn-solid") : null,
+      actions && report && !ask.do ? h("button", { type: "button", class: "btn btn-solid", title: report.title, onclick: () => openReport(a.id, report.id) }, "Read report") : null,
       actions && !claude ? h("button", { type: "button", class: "btn", disabled: seenState.busy, onclick: () => markSeen(a) },
         seenState.busy && seenState.id === a.id ? "Marking\u2026" : "Mark seen") : null,
       ...(actions && !claude ? snoozeButtons(a) : []),
@@ -4068,7 +4075,7 @@ function checkupItems(now = Date.now()) {
     if (over) items.push([a, "needs_approval", `${a.name} passed its ${usd(over.limit)} daily limit`, `${usd(over.spent)} today at API prices. It keeps running: stop it from its session if you want, or change the limit on its card.`]);
     if (st === "error") items.push([a, st, `${a.name} stopped with an error`, a.message || "Check its logs, then run it again.", false, isSub(a) ? "" : "error"]);
     else if (st === "needs_approval") items.push([a, st, `${a.name} is waiting on you`,
-      a.message || (a.system === "Claude Code" ? "Open its session to approve or deny." : "It's waiting on you"), true]);
+      a.message || (inSession(a) ? "Open its session to approve or deny." : "It's waiting on you"), true]);
     else if (st === "no_update") items.push([a, st, `${a.name} went quiet ${ago(a.updatedAt, now)} ago while working`, "It may have crashed or lost its connection."]);
     else if (age > 3 * 24 * 3600 * 1000) items.push([a, "idle", `${a.name} hasn't checked in for ${ago(a.updatedAt, now)}`, "Retired? Click it, then use Remove from office on its card."]);
   }
@@ -4540,6 +4547,9 @@ function startDemo() {
       : { note: "Runs on a schedule and checks in after each run", steps: [{ t: updatedAt, s: status, m: message }] };
     return { id: `demo-${i}`, name, group, system, status, state: status, message, updatedAt, detail };
   });
+  // Chief and Job Hunter are scheduled bots that run on Claude Code (scripts/bot.py), not live sessions
+  const chiefDesk = app.agents.find((a) => a.name === "Chief");
+  if (chiefDesk) Object.assign(chiefDesk.detail, { schedule: "Every day at 8:40 AM and 9:10 PM", nextRun: Date.now() + 9 * 3600_000 });
   const hunter = app.agents.find((a) => a.name === "Job Hunter");
   if (hunter) {
     hunter.detail.lastReport = { id: DEMO_REPORT.id, t: DEMO_REPORT.ts, title: DEMO_REPORT.title };
