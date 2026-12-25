@@ -12,13 +12,14 @@ import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
+// means: what the legend along the bottom of the office says when you point at that colour
 const STATES = {
-  working: { label: "Working", verb: "started working", hex: "#22c55e" },
-  needs_approval: { label: "Waiting on you", verb: "is waiting on you", hex: "#f59e0b" },
-  answered: { label: "Answered", verb: "answered", hex: "#14b8a6" },
-  error: { label: "Error", verb: "hit an error", hex: "#ef4444" },
-  idle: { label: "Idle", verb: "went idle", hex: "#9ca3af" },
-  no_update: { label: "No update", verb: "stopped updating", hex: "#4b5563" },
+  working: { label: "Working", verb: "started working", hex: "#22c55e", means: "Busy right now." },
+  needs_approval: { label: "Waiting on you", verb: "is waiting on you", hex: "#f59e0b", means: "It has something for you to approve, answer or look at." },
+  answered: { label: "Answered", verb: "answered", hex: "#14b8a6", means: "It finished, with nothing for you to do." },
+  error: { label: "Error", verb: "hit an error", hex: "#ef4444", means: "It stopped with an error." },
+  idle: { label: "Idle", verb: "went idle", hex: "#9ca3af", means: "Nothing to do right now. Idle robots are dimmed." },
+  no_update: { label: "No update", verb: "stopped updating", hex: "#4b5563", means: "It was working but hasn't reported for a while. It waits in the break room." },
 };
 const ORDER = Object.keys(STATES);
 const RESTING = new Set(["idle", "no_update"]); // dimmed, name tag hidden until you point at the robot
@@ -131,6 +132,7 @@ const app = {
   limits: {}, // desk id -> daily limit in dollars (API prices)
   defaultLimit: 0,
   overLimit: {}, // desk id -> {spent, limit}: passed its limit today
+  limitStops: new Set(), // desk ids with "Stop it at the limit" on
 };
 if (!THEMES[app.theme]) app.theme = "night";
 
@@ -2253,6 +2255,8 @@ function itemButtons(it) {
   if (itemState.done.has(it.k)) return h("span", { class: "ask-file" }, h("span", { class: "ask-done" }, draft ? "\u2713 Drafting" : "\u2713 Marked applied"), note);
   const busy = itemState.busy === it.k;
   return h("span", { class: "ask-file" },
+    draft ? null : h("button", { type: "button", class: "btn", title: "The cover letter drafted for it, read from your PC",
+      onclick: () => readLetter(it) }, "Read it"),
     h("button", { type: "button", class: "btn", disabled: !!itemState.busy, "aria-busy": busy ? "true" : null,
       title: draft ? "The Career agent drafts a tailored CV and cover letter for it. It never submits anything."
         : "You've submitted it yourself: set its status to applied in the job tracker",
@@ -2286,6 +2290,68 @@ async function markApplied(it) {
   Object.assign(itemState, { busy: "", note });
   renderCard();
   renderCheckup();
+}
+
+// Read it, next to an application waiting for you to submit: the cover letter drafted for it, read from your PC when
+// you ask (the Worker's /api/letter) and shown in the report reader. The HQ keeps no copy.
+const DEMO_LETTER = "Dear Acme Robotics team,\n\nI'm applying for the Software Engineering internship. This letter is simulated: on your own HQ, "
+  + "Read it shows the cover letter your Career agent drafted, read from your PC.\n\n- **Agents:** a research agent that runs experiments overnight.\n"
+  + "- **Data:** Python and SQL every day.\n\nKind regards,\n\nYou";
+
+async function readLetter(it) {
+  const mine = `letter:${it.k}`;
+  reportView.agentId = mine;
+  $("report-title").textContent = "Cover letter";
+  $("report-meta").textContent = it.t || "";
+  $("report-pick-label").hidden = true;
+  $("report-body").replaceChildren(h("p", { class: "report-note" }, "Getting it from your PC\u2026"));
+  if (!$("report").open) $("report").showModal();
+  let data = { ok: true, text: DEMO_LETTER };
+  if (!app.demo) {
+    try {
+      const res = await fetch("/api/letter", { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: it.k }) });
+      data = await res.json().catch(() => ({}));
+      if (!data.ok && !data.error) data.error = `That didn't work (${res.status}).`;
+    } catch {
+      data = { ok: false, error: "Can't reach the HQ. Check your connection." };
+    }
+  }
+  if (reportView.agentId !== mine) return; // closed, or a report was opened meanwhile
+  $("report-body").replaceChildren(...(data.ok ? renderMarkdown(String(data.text || "")) : [h("p", { class: "report-note" }, data.error)]));
+  if (data.ok) $("report-body").append(letterFix(it));
+  $("report-body").scrollTop = 0;
+}
+
+// Ask for a change, under the letter you've just read: what you type goes to the Career agent on your PC (the Worker's
+// /api/revise), which makes that one change to that one letter and rebuilds its PDF. It never submits. It reports on
+// its desk in the Career room; then Read it again.
+function letterFix(it) {
+  const box = h("textarea", { rows: "2", maxlength: "500", "aria-label": "What should change in this letter",
+    placeholder: "Something to fix? Say what should change, in your words" });
+  const note = h("p", { class: "report-note", role: "status" });
+  const send = h("button", { type: "button", class: "btn" }, "Ask for this change");
+  send.addEventListener("click", async () => {
+    const text = String(box.value || "").trim();
+    if (text.length < 3) { note.textContent = "Say what to change first."; return; }
+    send.disabled = true;
+    note.textContent = "Asking the Career agent on your PC\u2026";
+    let data = { ok: true, note: "The Career agent is changing it (simulated)." };
+    if (!app.demo) {
+      try {
+        const res = await fetch("/api/revise", { method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: it.k, note: text }) });
+        data = await res.json().catch(() => ({}));
+        if (!data.ok && !data.error) data.error = `That didn't work (${res.status}).`;
+      } catch {
+        data = { ok: false, error: "Can't reach the HQ. Check your connection." };
+      }
+    }
+    note.textContent = data.ok ? data.note || "The Career agent is on it." : data.error;
+    send.disabled = !!data.ok; // started: one change at a time, and Read it again shows the result
+    if (data.ok) box.value = "";
+  });
+  return h("div", { class: "letter-fix" }, box, send, note);
 }
 
 // Open / Show in folder, next to a file a bot listed (the video to watch, its thumbnail). The PC helper
@@ -2501,7 +2567,13 @@ async function snoozeDesk(a, choice) {
 // alert that day and shows in the Inbox and Usage. It never stops the bot.
 
 const usd = (v) => `$${Number(v).toFixed(2)}`;
-const limitEdit = { id: "", value: "", note: "", busy: false, focus: false };
+const limitEdit = { id: "", value: "", note: "", busy: false, focus: false, stop: false };
+// "Stop it at the limit" (Dec 24 2026) is for bots that scripts/bot.py runs: they ask the HQ before a run and every
+// minute of it, and stop themselves. A Claude Code session you are typing in can't be stopped from here.
+const canStopAtLimit = (a) => a?.system === "Claude Code" && !inSession(a);
+const stopsAtLimit = (a) => canStopAtLimit(a) && app.limitStops.has(a.id);
+const LIMIT_KEEPS = "One phone alert the day it passes. The bot keeps running.";
+const LIMIT_STOPS = "One phone alert the day it passes. Its run is ended within a minute or two, and it doesn't start again that day.";
 
 function limitFact(a) {
   if (isSub(a)) return null;
@@ -2513,8 +2585,9 @@ function limitFact(a) {
     return h("span", {},
       over ? h("b", { class: "warn" }, `Passed today at ${usd(over.spent)}. `) : null,
       lim ? `${usd(lim)} a day at API prices${own === undefined ? " (the default)" : ""}. ` : "None. ",
+      lim && stopsAtLimit(a) ? "It stops there. " : null,
       h("button", { type: "button", class: "link inline", onclick: () => {
-        Object.assign(limitEdit, { id: a.id, value: own === undefined ? "" : String(own), note: "", focus: true });
+        Object.assign(limitEdit, { id: a.id, value: own === undefined ? "" : String(own), note: "", focus: true, stop: stopsAtLimit(a) });
         renderCard();
       } }, lim ? "Change" : "Set a limit"));
   }
@@ -2537,7 +2610,11 @@ function limitFact(a) {
     h("button", { type: "button", class: "btn", disabled: limitEdit.busy, onclick: () => saveLimit(a, limitEdit.value) }, "Save"),
     own === undefined ? null : h("button", { type: "button", class: "btn", disabled: limitEdit.busy, onclick: () => saveLimit(a, null) }, "Remove limit"),
     h("button", { type: "button", class: "link inline", onclick: close }, "Cancel"),
-    h("span", { class: "limit-note", role: "status" }, limitEdit.note || "One phone alert the day it passes. The bot keeps running."));
+    canStopAtLimit(a) ? h("label", { class: "limit-stop", title: "It asks the HQ before each run and every minute of one, and stops itself once it has passed the limit" },
+      h("input", { type: "checkbox", checked: limitEdit.stop ? "" : null, disabled: limitEdit.busy ? "" : null,
+        onchange: (e) => { limitEdit.stop = e.target.checked; limitEdit.note = ""; renderCard(); } }),
+      "Stop it at the limit") : null,
+    h("span", { class: "limit-note", role: "status" }, limitEdit.note || (canStopAtLimit(a) && limitEdit.stop ? LIMIT_STOPS : LIMIT_KEEPS)));
 }
 
 async function saveLimit(a, value) {
@@ -2554,7 +2631,8 @@ async function saveLimit(a, value) {
   if (!app.demo) {
     try {
       const res = await fetch(`/api/limits/${encodeURIComponent(a.id)}`, {
-        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ daily_usd: v }),
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ daily_usd: v, ...(v !== null && canStopAtLimit(a) ? { stop: !!limitEdit.stop } : {}) }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) error = "Log in to the HQ again, then save.";
@@ -2573,6 +2651,9 @@ async function saveLimit(a, value) {
   app.limits = { ...app.limits };
   if (v === null) delete app.limits[a.id];
   else app.limits[a.id] = Math.round(v * 100) / 100;
+  app.limitStops = new Set(app.limitStops);
+  if (v !== null && canStopAtLimit(a) && limitEdit.stop) app.limitStops.add(a.id);
+  else app.limitStops.delete(a.id); // no limit of its own: nothing of its own to stop at
   app.overLimit = { ...app.overLimit };
   delete app.overLimit[a.id]; // a new limit starts fresh today
   Object.assign(limitEdit, { id: "", note: "", focus: false });
@@ -2718,6 +2799,77 @@ async function taskAction(action, t) {
     renderCard();
     setTimeout(() => loadPcTasks(true), 4000); // the bot's own check-in follows; refresh the task state too
   }
+}
+
+// Stop all (Menu, Dec 24 2026): shows what is running on your PC right now, and one press stops each of them, with the
+// same Stop a card has. Nothing is turned off: each starts again at its next scheduled time, or with Run now.
+const stopAll = { busy: false };
+function stopAllRunning() {
+  if (app.demo) return app.agents.filter((x) => !isSub(x)).map(demoTask).filter((t) => t && t.state === "Running" && t.control);
+  return pcTasks.list.filter((t) => t && t.state === "Running" && t.control);
+}
+async function openStopAll() {
+  const dlg = $("report");
+  const body = $("report-body");
+  reportView.agentId = null;
+  $("report-title").textContent = "Stop all bots";
+  $("report-meta").textContent = "";
+  $("report-pick-label").hidden = true;
+  const say = (...kids) => body.replaceChildren(...kids);
+  say(h("p", { class: "report-note" }, "Asking your PC what is running\u2026"));
+  if (!dlg.open) dlg.showModal();
+  if (!app.demo) {
+    try {
+      const res = await fetch("/api/tasks", { credentials: "same-origin", cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !Array.isArray(data.tasks)) {
+        say(h("p", { class: "report-note" }, res.status === 401 ? "Log in to the HQ again first." : data.error || data.why || "Your PC didn't answer, so nothing can be stopped from here right now."));
+        return;
+      }
+      pcTasks.list = data.tasks;
+      pcTasks.at = Date.now();
+    } catch {
+      say(h("p", { class: "report-note" }, "Can't reach the HQ. Check your connection."));
+      return;
+    }
+  }
+  const running = stopAllRunning();
+  if (!running.length) {
+    say(h("p", { class: "report-note" }, "Nothing is running on your PC right now, so there is nothing to stop."));
+    return;
+  }
+  const names = running.map((t) => t.bot || String(t.name).replace(/^AgentHQ - /, ""));
+  const go = h("button", { type: "button", class: "btn danger", onclick: () => runStopAll(say) }, names.length === 1 ? `Stop ${names[0]}` : `Stop all ${names.length}`);
+  say(h("div", { class: "stop-all" },
+    h("p", {}, `Running on your PC right now: ${names.length === 1 ? "1 bot" : `${names.length} bots`}.`),
+    h("ul", {}, names.map((n) => h("li", {}, n))),
+    h("p", { class: "report-note" }, "Each one is stopped where it is, as Stop on its card does. Nothing is turned off: a bot on a schedule starts again at its next time, and one that starts when you sign in stays stopped until you sign in again or press Run now on its card. The PowerShell helper keeps running."),
+    h("div", { class: "actions" }, go, h("button", { type: "button", class: "btn", onclick: () => dlg.close() }, "Cancel"))));
+}
+async function runStopAll(say) {
+  if (stopAll.busy) return;
+  stopAll.busy = true;
+  say(h("p", { class: "report-note" }, "Stopping them\u2026"));
+  let note;
+  if (app.demo) {
+    const running = stopAllRunning();
+    for (const t of running) t.state = "Ready";
+    note = `Stopped ${running.length} (simulated).`;
+  } else {
+    try {
+      const res = await fetch("/api/tasks", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stopall" }) });
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.tasks)) pcTasks.list = data.tasks;
+      note = data.note || data.error || (res.status === 401 ? "Log in to the HQ again first." : "That didn't work, so check each bot's card.");
+    } catch {
+      note = "Can't reach the HQ, so it isn't known what was stopped. Check each bot's card.";
+    }
+  }
+  stopAll.busy = false;
+  pcTasks.at = Date.now();
+  say(h("p", { class: "stop-all-done", role: "status" }, note));
+  renderCard();
+  if (!app.demo) setTimeout(() => loadPcTasks(true), 4000);
 }
 
 // the simulation's pretend tasks
@@ -3141,7 +3293,11 @@ function demoSummary() {
   const line = (a, text) => `- **${a.name}** ${text}${a.message ? `: ${a.message}` : ""}`;
   const needs = bots.filter((a) => ["needs_approval", "error"].includes(stateOf(a)))
     .map((a) => line(a, stateOf(a) === "error" ? "stopped with an error" : "is waiting on you"));
-  const missed = bots.filter((a) => missedRun(a, now)).map((a) => `- **${a.name}** missed its ${runTime(missedRun(a, now))} run. It catches up the next time you log on.`);
+  // several at once is one event (the PC was off, usually): one line, as the Worker's summary has it
+  const missedBots = bots.filter((a) => missedRun(a, now));
+  const missed = missedBots.length > 2
+    ? [`- **${missedBots.length} bots missed a run** since ${runTime(Math.min(...missedBots.map((a) => missedRun(a, now))))}: ${missedBots.map((a) => a.name).join(", ")}. They catch up the next time you log on.`]
+    : missedBots.map((a) => `- **${a.name}** missed its ${runTime(missedRun(a, now))} run. It catches up the next time you log on.`);
   const empty = bots.filter((a) => noOutput(a, now)).map((a) => { const n = noOutput(a, now); return `- **${a.name}** has made no ${n.what} in ${n.days} days while checking in. Something upstream is probably blocking it.`; });
   const ran = bots.filter((a) => app.events.some((e) => e.agentId === a.id && e.status === "answered"))
     .map((a) => `- **${a.name}**: finished ${app.events.filter((e) => e.agentId === a.id && e.status === "answered").length === 1 ? "once" : `${app.events.filter((e) => e.agentId === a.id && e.status === "answered").length} times`}. Latest: ${a.message || "no message"}`);
@@ -3153,7 +3309,7 @@ function demoSummary() {
   const reports = bots.filter((a) => a.detail?.lastReport?.id).map((a) => ({ id: a.detail.lastReport.id, agentId: a.id, name: a.name, title: a.detail.lastReport.title, ts: a.updatedAt }));
   if (reports.length) sections.push({ heading: "New reports", lines: [] });
   const headline = needs.length || missed.length || empty.length
-    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? `${missed.length} missed run${missed.length === 1 ? "" : "s"}` : "",
+    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? `${missedBots.length} missed run${missedBots.length === 1 ? "" : "s"}` : "",
       empty.length ? `${empty.length} producing nothing` : ""].filter(Boolean).join(", ")
     : `All quiet: ${bots.length} bot${bots.length === 1 ? "" : "s"} healthy`;
   return { day: new Date(now).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }) + " (simulated)", headline, sections, reports };
@@ -3607,6 +3763,16 @@ function counts() {
   return c;
 }
 
+// What each light colour means, along the bottom of the office (Dec 24 2026). The counts in the top bar show only the
+// statuses some bot is in, and only their dots on a narrow window; this names all six. Beside it, the switch to the
+// list: the same list as Menu > List view, which has "3D office" at its top to come back.
+function renderLegend() {
+  $("legend").replaceChildren(
+    h("ul", { "aria-label": "What each light colour means" },
+      ORDER.map((s) => h("li", { title: `${STATES[s].label}: ${STATES[s].means}` }, h("span", { class: "dot", color: STATES[s].hex }), STATES[s].label))),
+    h("button", { type: "button", class: "legend-view", title: "Every bot in one list, by room (also under Menu)", onclick: () => setView("list") }, "List view"));
+}
+
 function renderChips() {
   const c = counts();
   const n = needsCount(checkupItems());
@@ -4041,10 +4207,19 @@ function renderActivity() {
 }
 
 const runTime = (ts) => new Date(ts).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
-// a scheduled bot whose next run came and went with no check-in (PC off or asleep)
+// a scheduled bot whose next run came and went with no check-in (the PC off or asleep, or the bot stopped). Not one
+// whose task was still running on the PC then (detail.alive, set by the Worker's missedWatch) until it has been
+// silent for 3 hours: some bots run quiet jobs between reports
 const missedRun = (a, now = Date.now()) => {
   const next = Number(a.detail?.nextRun);
-  return next > 0 && now > next + 30 * 60_000 && a.updatedAt < next && stateOf(a) !== "working" ? next : 0;
+  if (!(next > 0 && now > next + 30 * 60_000 && a.updatedAt < next && stateOf(a) !== "working")) return 0;
+  return Number(a.detail.alive) === next && now < next + 3 * 3600_000 ? 0 : next;
+};
+// why, as far as the HQ can tell: with the PC reachable it's the bot that stopped or got stuck, and Restart is on its card
+const missedWhy = (a) => {
+  if (app.demo || !pcState.on || !pcState.online) return "The PC was probably off or asleep. It catches up the next time you log on.";
+  if (taskFor(a)?.state === "Running") return "It's running on your PC but hasn't reported since, so it may be stuck. Restart it on its card.";
+  return "Your PC is on but it hasn't checked in since. If it doesn't catch up soon, it has stopped: restart it on its card.";
 };
 // a bot that reports output, still running, with nothing produced for its "days" (the Worker's noOutput)
 const noOutput = (a, now = Date.now()) => {
@@ -4065,7 +4240,17 @@ function scheduleText(a, d) {
 // Is your PC there? (GET /api/pc) Its PowerShell helper says "ping" to the HQ every minute; three missed
 // and the PC counts as offline: asleep, off or without internet. Bots on it don't run until it's back.
 
-const pcState = { at: 0, on: false, online: true, seen: null, bots: null };
+const pcState = { at: 0, on: false, online: true, seen: null, bots: null, last: null };
+// The last time it was offline and why ({off, on, why}): the HQ asks the PC what Windows logged once it is back
+// (pcBackWatch in src/index.js) and sends it here for 12 hours.
+const PC_WAS_OFF_MS = 12 * 3600_000;
+const pcWasOff = (now = Date.now()) => (!pcOffline() && pcState.last && now - pcState.last.on < PC_WAS_OFF_MS ? pcState.last : null);
+// "9:35 PM" for today, "Wed 9:29 PM" for another day
+function pcClock(t, now = Date.now()) {
+  const d = new Date(t);
+  const today = d.toDateString() === new Date(now).toDateString();
+  return d.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+}
 
 async function loadPc() {
   if (app.demo) return;
@@ -4074,7 +4259,8 @@ async function loadPc() {
     const res = await fetch("/api/pc", { credentials: "same-origin", cache: "no-store" });
     if (!res.ok) return;
     const p = await res.json();
-    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null });
+    const last = p.last && Number(p.last.off) > 0 && Number(p.last.on) > 0 ? { off: Number(p.last.off), on: Number(p.last.on), why: String(p.last.why || "") } : null;
+    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null, last });
   } catch {
     return; // the HQ itself is unreachable: the connection label already says so
   }
@@ -4111,21 +4297,27 @@ setInterval(() => { if (pcOffline()) renderPc(); }, 60_000); // keeps "offline 2
 function checkupItems(now = Date.now()) {
   const items = [];
   if (pcOffline()) items.push([{ id: "pc" }, "error", helperOnly() ? "The PowerShell helper isn't connected" : "Your PC is offline", pcText()]);
+  // back now: when it was off and why, there to read for 12 hours (it doesn't count as needing you)
+  const was = pcWasOff(now);
+  if (was) items.push([{ id: "pc" }, "idle", `Your PC was off from ${pcClock(was.off, now)} to ${pcClock(was.on, now)}`, was.why]);
   for (const a of app.agents) {
     const st = stateOf(a);
     const age = now - a.updatedAt;
     const missed = missedRun(a, now);
-    if (missed) items.push([a, "needs_approval", `${a.name} missed its ${runTime(missed)} run`, "The PC was probably off or asleep. It catches up the next time you log on."]);
+    if (missed) items.push([a, "needs_approval", `${a.name} missed its ${runTime(missed)} run`, missedWhy(a)]);
     const none = noOutput(a, now);
     if (none) items.push([a, "needs_approval", `${a.name} has made no ${none.what} in ${none.days} days`,
       `It keeps running and checking in, so something upstream is probably blocking it (last ${none.what}: ${runTime(none.from)}).`, false, "empty"]);
     const over = isSub(a) ? null : app.overLimit[a.id];
-    if (over) items.push([a, "needs_approval", `${a.name} passed its ${usd(over.limit)} daily limit`, `${usd(over.spent)} today at API prices. It keeps running: stop it from its session if you want, or change the limit on its card.`]);
+    if (over) items.push([a, "needs_approval", `${a.name} passed its ${usd(over.limit)} daily limit`, stopsAtLimit(a)
+      ? `${usd(over.spent)} today at API prices. It stops at the limit: its run is ended and it won't start again today. Raise the limit on its card to let it run.`
+      : `${usd(over.spent)} today at API prices. It keeps running: stop it from its session if you want, or change the limit on its card.`]);
     if (st === "error") items.push([a, st, `${a.name} stopped with an error`, a.message || "Check its logs, then run it again.", false, isSub(a) ? "" : "error"]);
     else if (st === "needs_approval") items.push([a, st, `${a.name} is waiting on you`,
       a.message || (inSession(a) ? "Open its session to approve or deny." : "It's waiting on you"), true]);
     else if (st === "no_update") items.push([a, st, `${a.name} went quiet ${ago(a.updatedAt, now)} ago while working`, "It may have crashed or lost its connection."]);
-    else if (age > 3 * 24 * 3600 * 1000) items.push([a, "idle", `${a.name} hasn't checked in for ${ago(a.updatedAt, now)}`, "Retired? Click it, then use Remove from office on its card."]);
+    // a ship desk ("goodpicks ships", system Git) only reports when you ship: it gets a month before this, not 3 days
+    else if (age > (a.system === "Git" ? 30 : 3) * 24 * 3600 * 1000) items.push([a, "idle", `${a.name} hasn't checked in for ${ago(a.updatedAt, now)}`, "Retired? Click it, then use Remove from office on its card."]);
   }
   return items;
 }
@@ -4211,7 +4403,7 @@ function renderList() {
       ));
     }
   }
-  $("listview").replaceChildren(rows.length
+  $("list-rows").replaceChildren(rows.length
     ? h("table", {}, h("thead", {}, h("tr", {}, ["Agent", "System", "Status", "Message", "Updated"].map((c) => h("th", {}, c)))), h("tbody", {}, rows))
     : h("p", { class: "none" }, "No agents have checked in yet."));
 }
@@ -4418,7 +4610,8 @@ async function refresh() {
     if (app.demo) return; // simulation was switched on while waiting
     hideLogin();
     Object.assign(app, { title: data.title, agents: data.agents, events: data.events, lastOk: Date.now(), failed: false,
-      limits: data.limits || {}, defaultLimit: data.defaultLimit || 0, overLimit: data.overLimit || {}, boards: data.boards || {} });
+      limits: data.limits || {}, defaultLimit: data.defaultLimit || 0, overLimit: data.overLimit || {}, boards: data.boards || {},
+      limitStops: new Set(Array.isArray(data.limitStops) ? data.limitStops : []) });
     render();
     drawBoardScreens();
     if (!$("chief").hidden || Date.now() - chiefView.at > 5 * 60_000 || whyOpen()) loadChief();
@@ -4660,6 +4853,8 @@ function startDemo() {
   app.limits = { [app.agents[0].id]: 2, [app.agents[1].id]: 5 };
   app.defaultLimit = 0;
   app.overLimit = { [app.agents[0].id]: { spent: 2.16, limit: 2 } };
+  app.limitStops = new Set();
+  pcState.last = { off: Date.now() - 150 * 60_000, on: Date.now() - 81 * 60_000, why: "It was shut down from the Start menu, signed in as you." };
   // the first session is busy and has handed work to two subagents
   Object.assign(app.agents[0], { status: "working", state: "working", message: "Using Agent: Map how hooks are parsed" });
   demoSubs = 0;
@@ -4814,7 +5009,8 @@ function stopDemo() {
   clearInterval(demoTimer);
   clearInterval(subTimer);
   clearInterval(betTimer);
-  Object.assign(app, { agents: [], events: [], lastOk: 0, failed: false });
+  Object.assign(app, { agents: [], events: [], lastOk: 0, failed: false, limitStops: new Set() });
+  Object.assign(pcState, { last: null, at: 0 }); // the simulation's "PC was off" line goes; the real one is asked for again
   render();
   refresh();
 }
@@ -5095,6 +5291,8 @@ document.querySelectorAll("[data-theme-btn]").forEach((b) =>
 );
 
 $("list-btn").addEventListener("click", () => setView(app.view === "list" ? "3d" : "list"));
+$("office-btn").addEventListener("click", () => setView("3d"));
+$("stopall-btn").addEventListener("click", openStopAll);
 $("done-btn").addEventListener("click", () => setView(app.view === "done" ? "3d" : "done"));
 
 $("home-btn").addEventListener("click", goHome);
@@ -5156,6 +5354,7 @@ if (document.fonts?.ready) document.fonts.ready.then(drawSign);
 // ---------- start ----------
 
 applyTheme();
+renderLegend();
 showTab(store.get("hq-tab", "tab-checkup"), false, false); // Chief's answers load with the first refresh
 if (topTab !== store.get("hq-tab", topTab)) showTab("tab-checkup", false, false);
 setView(app.view === "list" || app.view === "done" ? app.view : "3d");

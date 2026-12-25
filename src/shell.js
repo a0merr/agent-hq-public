@@ -74,7 +74,7 @@ export class ShellRelay {
   async task(body) {
     const pc = this.pcs()[0];
     if (!pc) return Response.json({ ok: false, pc: false, error: "Your PC isn't connected (is hq_shell.py running?)." });
-    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "draft", "bet", "pick"].includes(body.action) ? body.action : null;
+    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "draft", "letter", "revise", "bet", "pick", "why"].includes(body.action) ? body.action : null;
     if (!action) return Response.json({ ok: false, error: "Unknown action." }, { status: 400 });
     const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
     let timer;
@@ -84,7 +84,9 @@ export class ShellRelay {
     });
     const msg = { t: "task", id, action, name: String(body.name || "").slice(0, 120), email: String(body.email || "") };
     if (action === "open" || action === "reveal") msg.path = String(body.path || "").slice(0, 400);
-    if (action === "applied" || action === "draft" || action === "pick") msg.key = String(body.key || "").slice(0, 40);
+    if (action === "applied" || action === "draft" || action === "pick" || action === "letter" || action === "revise") msg.key = String(body.key || "").slice(0, 40);
+    if (action === "revise") msg.note = String(body.note || "").slice(0, 600); // what to change in that cover letter, as you typed it
+    if (action === "why") msg.since = Number(body.since) || 0; // what Windows logged since then (why the PC went off): it only reads
     if (action === "pick") msg.decision = body.decision === "approve" ? "approve" : "decline"; // Approve / Decline a GoodPicks draft
     if (action === "bet" && body.bet && typeof body.bet === "object") msg.bet = body.bet; // checked by the Worker, and again on the PC
     pc.send(JSON.stringify(msg));
@@ -107,7 +109,14 @@ export class ShellRelay {
         const done = this.waiting.get(String(msg.id));
         if (done) done({ ok: !!msg.ok, tasks: Array.isArray(msg.tasks) ? msg.tasks.slice(0, 50) : undefined,
           error: msg.error ? String(msg.error).slice(0, 300) : undefined, note: msg.note ? String(msg.note).slice(0, 300) : undefined,
-          text: typeof msg.text === "string" ? msg.text.slice(0, 20_000) : undefined });
+          text: typeof msg.text === "string" ? msg.text.slice(0, 20_000) : undefined,
+          // Read it: whose cover letter it is. Until Dec 24 2026 this was dropped here, so Discord's card said
+          // "Cover letter: Cover letter".
+          title: typeof msg.title === "string" ? msg.title.slice(0, 200) : undefined,
+          // why the PC went off: what Windows logged, and when the helper started and reconnected (the Worker checks them)
+          events: Array.isArray(msg.events) ? msg.events.slice(0, 60) : undefined,
+          started: Number(msg.started) > 0 ? Number(msg.started) : undefined,
+          linked: Number(msg.linked) > 0 ? Number(msg.linked) : undefined });
         return;
       }
       // after a reconnect the PC lists the shells it still has; close the ones whose page is gone

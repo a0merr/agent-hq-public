@@ -52,15 +52,17 @@ assert run.calls[0][1] == {"DISCORD_BOT_TOKEN": TOKEN, "DISCORD_PUBLIC_KEY": "ab
                            "DISCORD_CHANNEL_ID": CHANNEL}, "on stdin, never on the command line"
 assert TOKEN not in " ".join(run.calls[0][0])
 put = next(c for c in calls if c[0] == "PUT")
-assert put[1] == "/applications/222222222222222222/guilds/333333333333333333/commands" and [c["name"] for c in put[2]] == ["status", "ask"]
+assert put[1] == "/applications/222222222222222222/guilds/333333333333333333/commands" and [c["name"] for c in put[2]] == ["status", "ask", "bots", "report", "log", "spend", "run", "next"]
 assert ("PATCH", "/applications/@me", {"interactions_endpoint_url": "https://hq.example/api/checkin?type=discord"}) in calls
 assert calls[-1][0] == "POST" and calls[-1][1] == f"/channels/{CHANNEL}/messages"
 assert all(c["default_member_permissions"] == "0" for c in ds.COMMANDS), "only server admins see the commands"
 
-# the same commands as the Worker's list
-js = (Path(__file__).resolve().parent.parent / "src" / "discord.js").read_text(encoding="utf-8")
-for c in ds.COMMANDS:
-    assert f'name: "{c["name"]}"' in js and c["description"] in js, c["name"]
+# the same commands as the Worker's list (the cron registers that one; a rerun of this must not drop any)
+import subprocess as _sp
+root = Path(__file__).resolve().parent.parent
+js_cmds = json.loads(_sp.run(["node", "-e", "import('./src/discord.js').then(m => console.log(JSON.stringify(m.COMMANDS)))"],
+                             cwd=str(root), capture_output=True, text=True, check=True).stdout)
+assert js_cmds == ds.COMMANDS, "scripts/discord_setup.py COMMANDS differs from src/discord.js"
 
 # the bot isn't in the server yet: the link that adds it, and nothing saved
 api, calls = fake(seen=False)

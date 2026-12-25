@@ -21,6 +21,7 @@ python ../scripts/chief.py delegate <project> "<task>"   # hand a task to a proj
 python ../scripts/chief.py delegated            # your handoffs of the last 3 days and how each ended
 python ../scripts/chief.py projects             # the roster
 python ../scripts/chief.py week                 # the week in review (Sunday's evening brief)
+python ../scripts/chief.py asked                # what your earlier briefs put under Needs you, by day (/brief uses it)
 python ../scripts/chief.py asks                 # The owner's questions from the HQ's Ask Chief box (/answer handles them)
 python ../scripts/chief.py answer <n> "<text>"  # post your answer to question n (answer <n> -  reads it from stdin)
 ```
@@ -57,6 +58,9 @@ Job Hunter (`chief.py projects` lists them).
 - When the owner asks you to track a date ("remember the abstract is due Jan 11"), add it to `chief/deadlines.json`
   (what, due as YYYY-MM-DD, "kind": "date" for an event rather than something due from them). It shows on the
   Deadlines board in the Career room within 30 minutes. Never add a date they didn't give you.
+- When the owner says to drop or snooze something your briefs keep asking them for ("drop the test video", "snooze
+  the applications to Jan 2"), add one line to `notes.md`: `Dropped: <what>` or `Snoozed until YYYY-MM-DD: <what>`.
+  Your briefs then leave it out (`/brief` says how). Only on their word: never drop or snooze a thing yourself.
 - Hand a task to a project agent with `delegate`. Write the task so it stands alone: what to do, why, what done
   looks like. The agent works in the background with its own desk in Agent HQ and changes nothing it can't undo:
   its code changes stay uncommitted for the owner. In an unattended brief, hand off at most one task, and only to fix

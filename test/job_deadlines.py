@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from job_deadlines import plan, when, mark_applied, row_key  # noqa: E402
+from job_deadlines import plan, when, mark_applied, row_key, letter_text, read_letter, letter_file  # noqa: E402
 
 today = date(2026, 12, 16)
 row = lambda company, status, deadline="", fit="80", role="Intern": {  # noqa: E731
@@ -78,4 +78,83 @@ with tempfile.TemporaryDirectory() as d:
     f.write_text(odd, encoding="utf-8")
     assert "unusual" in mark_applied(row_key({"company": "Odd", "role": "Intern"}), path=f)["error"]
     assert f.read_text(encoding="utf-8") == odd
+
+# Read it: a drafted application's cover letter as text, for the HQ and Discord
+SAMPLE = r"""%%%%%%%%%%
+% Cover Letter - Acme
+%%%%%%%%%%
+\documentclass[]{cover}
+\usepackage{fancyhdr}
+\rfoot{Page \thepage \hspace{0pt}}
+\begin{document}
+
+\namesection{}{\Huge{Pat Example}}{  \href{mailto:pat@example.com}{pat@example.com} | 555-0100 |  \urlstyle{same}\href{https://example.com/in/pat}{LinkedIn}
+}
+
+\currentdate{\today}
+\lettercontent{Dear Acme Team,}
+
+\lettercontent{I'm applying for the internship. R\&D is 50\% of it -- and I like that. % a note to self
+See \href{https://example.com/x}{my project}.}
+
+{\raggedright\fontspec[Path = OpenFonts/fonts/raleway/]{Raleway-Medium}\fontsize{11pt}{13pt}\selectfont
+\begin{itemize}
+    \item \textbf{Agents:} a research agent that runs 20 experiments a night.
+    \item \textbf{Data:} Python and \texttt{SQL} every day.
+\end{itemize}\par}
+\vspace{6pt}
+\lettercontent{I would welcome the chance to talk.}
+
+
+\begin{flushright}
+\closing{Kind regards,}
+
+\signature{Pat Example}
+\end{flushright}
+\end{document}
+"""
+LETTER = "\n\n".join([
+    "Dear Acme Team,",
+    "I'm applying for the internship. R&D is 50% of it \u2013 and I like that. See my project.",
+    "- **Agents:** a research agent that runs 20 experiments a night.\n- **Data:** Python and SQL every day.",
+    "I would welcome the chance to talk.",
+    "Kind regards,",
+    "Pat Example"])
+assert letter_text(SAMPLE) == LETTER, letter_text(SAMPLE)
+assert letter_text("no letter here") == "" and letter_text("") == ""
+import tempfile  # noqa: E402
+with tempfile.TemporaryDirectory() as tmp:
+    jobs = Path(tmp) / "jobs"
+    (jobs / "cover_letters").mkdir(parents=True)
+    (jobs / "cover_letters" / "cover_acme.tex").write_text(SAMPLE, encoding="utf-8")
+    (jobs / "notes.txt").write_text(SAMPLE, encoding="utf-8")
+    outside = Path(tmp) / "outside.tex"  # a .tex file, but not in the job search folder
+    outside.write_text(SAMPLE, encoding="utf-8")
+    f = jobs / "job_search_tracker.csv"
+    tracker = ("date,company,role,status,cover_letter_file\n"
+               "2026-12-14,Acme,Intern,drafted,cover_letters/cover_acme.tex\n"
+               "2026-12-14,Climb,Intern,drafted,../outside.tex\n"
+               f'2026-12-14,Abs,Intern,drafted,"{outside}"\n'
+               "2026-12-14,Text,Intern,drafted,notes.txt\n"
+               "2026-12-14,Gone,Intern,drafted,cover_letters/missing.tex\n"
+               "2026-12-14,Bare,Intern,drafted,\n")
+    f.write_text(tracker, encoding="utf-8")
+    key = lambda company: row_key({"company": company, "role": "Intern"})  # noqa: E731
+    got = read_letter(key("Acme"), path=f)
+    assert got == {"ok": True, "title": "Acme: Intern", "text": LETTER, "note": "Read cover_letters/cover_acme.tex"}, got
+    # only a .tex file inside the tracker's folder is ever read, whatever the tracker says
+    for company in ("Climb", "Abs", "Text"):
+        got = read_letter(key(company), path=f)
+        assert not got["ok"] and "wasn't read" in got["error"] and "Dear" not in str(got), (company, got)
+    assert "Can't find cover_letters/missing.tex" in read_letter(key("Gone"), path=f)["error"]
+    assert read_letter(key("Bare"), path=f)["error"] == "The tracker names no cover letter for Bare."
+    assert read_letter("0123456789abcdef", path=f)["error"] == "That application isn't in the tracker any more."
+    assert read_letter("../../etc/passwd", path=f)["error"] == "Unknown application."
+    assert "Can't find the job tracker" in read_letter(key("Acme"), path=jobs / "nope.csv")["error"]
+    assert f.read_text(encoding="utf-8") == tracker, "it only reads"
+    # the same rule for anything else that needs the letter's file (Ask for a change): its path inside the folder
+    where = letter_file(key("Acme"), path=f)
+    assert where["ok"] and where["rel"] == "cover_letters/cover_acme.tex" and where["file"] == (jobs / "cover_letters" / "cover_acme.tex").resolve()
+    assert where["base"] == jobs.resolve() and where["row"]["company"] == "Acme"
+    assert not letter_file(key("Climb"), path=f)["ok"] and not letter_file(key("Abs"), path=f)["ok"]
 print("job deadlines test passed")

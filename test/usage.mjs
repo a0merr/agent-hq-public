@@ -122,7 +122,12 @@ assert.equal((await botReview(env)).bots.find((b) => b.id === "old-bot").label, 
 assert.ok(rv.trackingSince <= rv.today);
 
 // Friday's morning summary carries the review
-const friday = new Date("2026-12-18T14:00:00Z").getTime(); // 9 AM Friday, Eastern time
+// 9 AM Friday, Eastern time: the coming Friday (today, on a Friday). A fixed date (Dec 18 2026) broke this test on
+// Dec 24: Ghost is last seen 20 days before the real today, which by then fell inside that Friday's 14 days.
+const fridayAt = new Date();
+fridayAt.setUTCHours(14, 0, 0, 0);
+fridayAt.setUTCDate(fridayAt.getUTCDate() + ((5 - fridayAt.getUTCDay() + 7) % 7));
+const friday = fridayAt.getTime();
 const fri = await buildSummary(env, friday);
 const sec = fri.sections.find((x) => x.heading === "Weekly bot review");
 assert.ok(sec && /quiet/.test(sec.lines.join("\n")) && sec.lines.some((l) => l.includes("**Ghost**")));

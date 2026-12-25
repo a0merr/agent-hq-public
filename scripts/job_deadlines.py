@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime
@@ -126,6 +127,123 @@ def mark_applied(key: str, today: date | None = None, path: Path | None = None) 
         return {"ok": True, "note": f"Marked {r.get('company')} applied in the tracker."}
     return {"ok": False, "error": "That application isn't in the tracker any more."}
 
+
+# ---- Read it: a drafted application's cover letter, as text, for the HQ and Discord (Dec 24 2026) ----
+# Reading each letter on the PC was the slow step before submitting. The PowerShell helper calls read_letter when you
+# press Read it; the text goes to your screen and isn't kept in the HQ.
+LETTER_MAX = 12_000        # characters of a letter the HQ shows
+LETTER_FILE_MAX = 200_000  # a .tex file bigger than this isn't a cover letter
+
+
+def _group(s: str, i: int) -> tuple[str, int]:
+    """The text inside the {...} that opens at s[i], and where it ends. Braces inside it are counted; \{ and \} aren't."""
+    depth, k = 0, i
+    while k < len(s):
+        c = s[k]
+        if c == "\\":
+            k += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return s[i + 1:k], k + 1
+        k += 1
+    return s[i + 1:], len(s)
+
+
+def _plain(tex: str) -> str:
+    """One paragraph's LaTeX as words: a link keeps its text, bold stays **bold**, layout commands go."""
+    t = " ".join(tex.split())
+    for _ in range(8):  # commands inside commands, innermost first
+        before = t
+        t = re.sub(r"\\href\{[^{}]*\}\{([^{}]*)\}", r"\1", t)
+        t = re.sub(r"\\textbf\{([^{}]*)\}", r"**\1**", t)
+        t = re.sub(r"\\(?:textit|emph)\{([^{}]*)\}", r"*\1*", t)
+        t = re.sub(r"\\(?:fontspec|fontsize|vspace|hspace|urlstyle)\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})+", "", t)  # layout and its arguments
+        t = re.sub(r"\\[A-Za-z]+\*?\{([^{}]*)\}", r"\1", t)
+        if t == before:
+            break
+    t = t.replace("\\\\", "\n")
+    t = re.sub(r"\\([&%$#_{}])", r"\1", t)
+    t = re.sub(r"\\[A-Za-z]+\*?", "", t)  # \today, \par and the like
+    t = t.replace("~", " ").replace("---", "\u2014").replace("--", "\u2013").replace("``", "\u201c").replace("''", "\u201d")
+    t = t.replace("{", "").replace("}", "")
+    return "\n".join(" ".join(line.split()) for line in t.split("\n")).strip()
+
+
+def letter_text(tex: str) -> str:
+    """A cover letter's words from its LaTeX source (ai-job-search's cover.cls layout): its paragraphs, its bullet
+    list and its sign-off, as Markdown. The header (name and contacts), the date and the layout are left out."""
+    body = re.sub(r"(?<!\\)%.*", "", tex)  # comments
+    start, end = body.find("\\begin{document}"), body.find("\\end{document}")
+    if start >= 0:
+        body = body[start + len("\\begin{document}"):end if end > start else len(body)]
+    marks = re.compile(r"\\(?:lettercontent|closing|signature)\s*\{|\\item\b")
+    item_end = re.compile(r"\\item\b|\\end\{(?:itemize|enumerate)\}")
+    blocks, i = [], 0  # (is a bullet, text)
+    while True:
+        m = marks.search(body, i)
+        if not m:
+            break
+        if m.group(0).endswith("{"):
+            text, i = _group(body, m.end() - 1)
+            bullet = False
+        else:
+            nxt = item_end.search(body, m.end())
+            i = nxt.start() if nxt else len(body)
+            text, bullet = body[m.end():i], True
+        text = _plain(text)
+        if text:
+            blocks.append((bullet, text))
+    out = ""
+    for n, (bullet, text) in enumerate(blocks):
+        if n:
+            out += "\n" if bullet and blocks[n - 1][0] else "\n\n"  # a list's items stay together
+        out += f"- {text}" if bullet else text
+    return out
+
+
+def letter_file(key: str, path: Path | None = None) -> dict:
+    """Which cover letter belongs to one application in the tracker: {"ok": True, "row", "rel", "file", "base"}, or
+    {"ok": False, "error"}. Only ever a .tex file inside the tracker's own folder, whatever its cover_letter_file says."""
+    path = path or tracker_path()
+    if not (isinstance(key, str) and len(key) == 16 and all(c in "0123456789abcdef" for c in key)):
+        return {"ok": False, "error": "Unknown application."}
+    try:
+        rows = load(path)
+    except OSError:
+        return {"ok": False, "error": f"Can't find the job tracker at {path}."}
+    r = next((r for r in rows if row_key(r) == key), None)
+    if not r:
+        return {"ok": False, "error": "That application isn't in the tracker any more."}
+    if not r.get("cover_letter_file", ""):
+        return {"ok": False, "error": f"The tracker names no cover letter for {r.get('company')}."}
+    base = path.parent.resolve()
+    file = (base / r["cover_letter_file"]).resolve()
+    if file.suffix.lower() != ".tex" or base not in file.parents:
+        return {"ok": False, "error": "The tracker's cover letter isn't a .tex file inside the job search folder, so it wasn't read."}
+    return {"ok": True, "row": r, "rel": file.relative_to(base).as_posix(), "file": file, "base": base}
+
+
+def read_letter(key: str, path: Path | None = None) -> dict:
+    """The cover letter drafted for one application in the tracker, as text. It only reads: the file the tracker
+    names for that row (letter_file above)."""
+    found = letter_file(key, path)
+    if not found["ok"]:
+        return found
+    r, rel, file = found["row"], found["rel"], found["file"]
+    try:
+        if file.stat().st_size > LETTER_FILE_MAX:
+            return {"ok": False, "error": f"{rel} is too big to be a cover letter."}
+        text = letter_text(file.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return {"ok": False, "error": f"Can't find {rel}. Has it been drafted yet?"}
+    if not text:
+        return {"ok": False, "error": f"{rel} has no letter text I can read."}
+    return {"ok": True, "title": f"{r.get('company', '')}: {r.get('role', '')}".strip(": "), "text": text[:LETTER_MAX],
+            "note": f"Read {rel}"}
 
 def plan(rows: list[dict], today: date, due_days: int = DEFAULT_DUE_DAYS) -> dict:
     """What the desk should say: status, message, and the report of applications still to submit."""

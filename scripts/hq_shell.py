@@ -604,6 +604,112 @@ class Tasks:
 
 
 # ---------------------------------------------------------------------------------------------
+# Why the PC went off (Dec 24 2026). Once the PC is back, the HQ asks what Windows logged while it was gone: a shut
+# down or restart and who asked for it, going down without warning, sleep, and when Windows started again.
+# It only reads. The HQ gets a kind and a "by" from the fixed lists below, the asking program's file name when it is
+# none of those, and the account name: never the event's own text, which a program can write into
+# (shutdown /c "any words").
+# ---------------------------------------------------------------------------------------------
+
+WHY_HOURS_MAX = 240
+
+
+def wall() -> float:
+    """The wall clock, in seconds: only for a time the HQ compares with its own (when this helper started and
+    connected, how far back to read Windows' log). Never for a timer: those use the monotonic clock, which a
+    clock resync can't move (test/hq_shell_clock.py)."""
+    return datetime.now().timestamp()
+
+
+WHY_EVENTS = (
+    "Get-WinEvent -FilterHashtable @{{LogName='System'; Id=1074,6008,41,42,12; StartTime=(Get-Date).AddHours(-{hours})}} "
+    "-ErrorAction SilentlyContinue | ForEach-Object {{ [pscustomobject]@{{ "
+    "t = ([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds(); id = $_.Id; src = [string]$_.ProviderName; "
+    "m = $(if ($_.Message) {{ $_.Message.Substring(0, [Math]::Min(1200, $_.Message.Length)) }} else {{ '' }}) }} }} "
+    "| ConvertTo-Json -Compress"
+)
+# the program that asked Windows to shut down or restart -> who that is (src/index.js has the sentence for each)
+WHY_BY = {
+    "startmenuexperiencehost.exe": "start_menu",
+    "explorer.exe": "desktop",
+    "shutdown.exe": "command",
+    "winlogon.exe": "sign_in_screen",
+    "logonui.exe": "sign_in_screen",
+    "mdsched.exe": "memory_test",
+    "monotificationux.exe": "update",
+    "mousocoreworker.exe": "update",
+    "musnotificationux.exe": "update",
+    "musnotifyicon.exe": "update",
+    "trustedinstaller.exe": "update",
+    "tiworker.exe": "update",
+    "usoclient.exe": "update",
+    "wuauclt.exe": "update",
+}
+# Windows' own wording for event 1074 (English): the process, the account, the reason code and the shutdown type
+SHUTDOWN_TEXT = re.compile(
+    r"The process (?P<proc>.+?) \([^()]*\) has initiated the .+? of computer .+? on behalf of user (?P<user>.+?) "
+    r"for the following reason:.*?Reason Code:\s*(?P<code>0x[0-9A-Fa-f]+).*?Shutdown Type:\s*(?P<type>[A-Za-z ]+)", re.S)
+OS_UPDATE_MINOR = {0x03, 0x10, 0x11, 0x12, 0x15, 0x16, 0x17}  # upgrade, service pack, hotfix, security fix (and uninstalls)
+
+
+def why_event(row: dict) -> dict | None:
+    """One System event as the HQ gets it: {t (ms), kind: off|restart|crash|sleep|start, by, user, exe}, or None."""
+    try:
+        t, eid = int(row.get("t")), int(row.get("id"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    src, text = str(row.get("src") or ""), str(row.get("m") or "")
+    if eid == 1074:
+        m = SHUTDOWN_TEXT.search(text)
+        if not m:
+            return {"t": t, "kind": "off", "by": "unknown"} if src == "User32" else None
+        exe = re.split(r"[\\/]", m["proc"].strip())[-1]
+        code = int(m["code"], 16)
+        by = WHY_BY.get(exe.lower(), "other")
+        if (code & 0x00FF0000) == 0x00020000 and (code & 0xFFFF) in OS_UPDATE_MINOR:
+            by = "update"  # "Operating System: Service pack (Planned)" and the like, whichever program asked
+        ev = {"t": t, "kind": "restart" if m["type"].strip().lower() == "restart" else "off", "by": by,
+              "user": re.sub(r"[^A-Za-z0-9 ._-]", "", m["user"].strip().split("\\")[-1])[:40]}
+        if by == "other":
+            ev["exe"] = re.sub(r"[^A-Za-z0-9._-]", "", exe)[:40]
+        return ev
+    if (eid == 41 and src == "Microsoft-Windows-Kernel-Power") or (eid == 6008 and src == "EventLog"):
+        return {"t": t, "kind": "crash"}  # went down without a clean shutdown; Windows writes this at the next start
+    if eid == 42 and src == "Microsoft-Windows-Kernel-Power":
+        return {"t": t, "kind": "sleep"}
+    if eid == 12 and src == "Microsoft-Windows-Kernel-General":
+        return {"t": t, "kind": "start"}
+    return None
+
+
+def why_off(since_ms: float, run=_run, now: float | None = None) -> dict:
+    """What Windows logged from `since_ms` on, oldest first: {"ok": True, "events": [...]}."""
+    if os.name != "nt" and run is _run:
+        return {"ok": False, "error": "The Windows event log is only on Windows."}
+    now = wall() if now is None else now
+    try:
+        back = (now - float(since_ms) / 1000) / 3600
+    except (TypeError, ValueError):
+        back = 24
+    hours = int(min(WHY_HOURS_MAX, max(1, back + 1)))
+    out = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WHY_EVENTS.format(hours=hours)])
+    try:
+        data = json.loads(out.stdout or "[]")
+    except ValueError:
+        data = []
+    if isinstance(data, dict):
+        data = [data]
+    events = sorted((e for e in (why_event(r) for r in data if isinstance(r, dict)) if e), key=lambda e: e["t"])
+    kept: list = []
+    for e in events:
+        # Windows writes two events (41 and 6008) for one unclean shutdown: keep one
+        if e["kind"] == "crash" and kept and kept[-1]["kind"] == "crash" and e["t"] - kept[-1]["t"] < 180_000:
+            continue
+        kept.append(e)
+    return {"ok": True, "events": kept[-40:]}
+
+
+# ---------------------------------------------------------------------------------------------
 # Open / Show in folder: a file a bot listed on its card (a video to watch, a thumbnail), on this PC
 # ---------------------------------------------------------------------------------------------
 
@@ -669,6 +775,8 @@ class Helper:
         self.lock = threading.Lock()
         self.tasks = Tasks()
         self.files = Files()
+        self.started = wall()  # when this helper started: at log-on, so about when you signed in
+        self.linked = 0.0           # when its connection to the HQ last opened
         threading.Thread(target=self._reaper, daemon=True).start()
 
     def send(self, msg: dict) -> None:
@@ -722,6 +830,12 @@ class Helper:
             elif action == "draft":
                 name = str(msg.get("key", ""))
                 answer = self.draft(name)
+            elif action == "letter":
+                name = str(msg.get("key", ""))
+                answer = self.letter(name)
+            elif action == "revise":
+                name = str(msg.get("key", ""))
+                answer = self.revise(name, str(msg.get("note", "")))
             elif action == "pick":
                 name = str(msg.get("key", ""))
                 # no scheduler restart here: it could cut off a running job. The Worker takes the pick
@@ -731,11 +845,16 @@ class Helper:
                 bet = msg.get("bet") if isinstance(msg.get("bet"), dict) else {}
                 name = str(bet.get("ticker", ""))[:60]
                 answer = self.log_bet(bet)
+            elif action == "why":
+                # what Windows logged while this PC was away from the HQ (why_off); it reads, nothing more
+                answer = why_off(float(msg.get("since") or 0))
+                if answer.get("ok"):
+                    answer.update(started=int(self.started * 1000), linked=int(self.linked * 1000))
             else:
                 answer = self.tasks.act(action, name)
         except Exception as exc:  # Task Scheduler not available, timeout, ...
             answer = {"ok": False, "error": f"Couldn't reach Task Scheduler: {exc}"}
-        if action in ("run", "restart", "stop", "open", "reveal", "applied", "draft", "bet", "pick"):
+        if action in ("run", "restart", "stop", "open", "reveal", "applied", "draft", "letter", "revise", "bet", "pick"):
             log(f"{action} {name} for {msg.get('email') or 'the HQ'}: {answer.get('note') or answer.get('error')}")
         self.send({"t": "task", "id": str(msg.get("id", ""))[:32], **answer})
 
@@ -757,6 +876,18 @@ class Helper:
         workflow for that posting (job_drafts.py). It drafts only; you submit it yourself."""
         import job_drafts  # next to this file
         return job_drafts.start(key)
+
+    def letter(self, key: str) -> dict:
+        """Read it, next to an application waiting for you to submit: its cover letter as text
+        (job_deadlines.read_letter). It reads that one file and changes nothing."""
+        import job_deadlines  # next to this file
+        return job_deadlines.read_letter(key)
+
+    def revise(self, key: str, note: str) -> dict:
+        """Ask for a change, under a drafted cover letter you've just read: the Career agent makes that one change to
+        that one letter and rebuilds its PDF (job_drafts.revise). It never submits anything."""
+        import job_drafts  # next to this file
+        return job_drafts.revise(key, note)
 
     def log_bet(self, bet: dict) -> dict:
         """Log a Kalshi bet in your P&L ledger (the Money bot's code), then refresh the Money tab."""
@@ -830,6 +961,7 @@ class Helper:
                 continue
             wait = 2
             self.link = link
+            self.linked = wall()
             with self.lock:
                 still_open = list(self.shells)
             self.send({"t": "hello", "sids": still_open})

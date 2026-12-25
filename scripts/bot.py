@@ -44,10 +44,11 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from agent_hq import checkin, log_lines, post_report
+from agent_hq import checkin, limit_stop, log_lines, post_report
 
 HQ = Path(__file__).resolve().parent.parent
 BOTS = HQ / "bots"
+BEAT_S = 60  # how often a running bot says it is still working, and asks whether it has passed its spending limit
 REPORT = re.compile(r"^\s*\**\s*HQ-REPORT:\s*(review|done|error)\s*\|\s*(.+?)\s*\**\s*$", re.I | re.M)
 STATUS = {"review": "needs_approval", "done": "answered", "error": "error"}
 
@@ -245,11 +246,14 @@ class Terminal:
             self._flush()
 
 
-def stream(cmd: list, prompt: str, folder: Path, limit_s: int, term: Terminal, on_session=None) -> tuple[str, str, int]:
+def stream(cmd: list, prompt: str, folder: Path, limit_s: int, term: Terminal, on_session=None, on_start=None) -> tuple[str, str, int]:
     """Run Claude Code, turning its stream-json output into terminal lines. Returns (answer, stderr, exit code).
-    on_session(id) is called once with the session id from Claude Code's first ("init") event."""
+    on_session(id) is called once with the session id from Claude Code's first ("init") event.
+    on_start(process) is called once it is running, so the caller can end it (a bot past its spending limit)."""
     proc = subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace")
+    if on_start:
+        on_start(proc)
     errors: list[str] = []
     threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True).start()
     fired = threading.Event()  # set when the time limit stops Claude Code
@@ -328,6 +332,15 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
     if not has_work(bot):
         print(f"{name}: nothing to do ({' '.join(map(str, bot['run_if']))} said no); skipped.")
         return 0
+    # past today's spending limit, with "Stop it at the limit" ticked on its card: it doesn't start (the HQ told you
+    # the day it passed). Its desk says why, and this counts as the run, so the HQ doesn't call it missed.
+    why = limit_stop(name)
+    if why:
+        checkin(name, "idle", group=room, system="Claude Code", message=why[:140], detail=why,
+                next_run=sched.next(datetime.now()).timestamp() if sched else None,
+                schedule=sched.text() if sched else "")
+        print(f"{name}: not started. {why}")
+        return 0
     claude = claude or find_claude()
     settings = {"disableAllHooks": True, "permissions": {"allow": list(bot.get("allow", [])), "deny": list(bot.get("deny", []))}}
     cmd = [claude, "-p", "--output-format", "stream-json", "--verbose"]
@@ -348,11 +361,22 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
     tmp.write_text(json.dumps(settings), encoding="utf-8")
     working = bot.get("working_message") or "Running"
     checkin(name, "working", group=room, system="Claude Code", message=working)
-    # heartbeat: keeps the desk fresh during long runs (Agent HQ marks "No update" after 15 quiet minutes)
+    # heartbeat: keeps the desk fresh during long runs (Agent HQ marks "No update" after 15 quiet minutes), and
+    # asks whether the run has passed today's spending limit with "Stop it at the limit" on: then Claude Code is ended
     done = threading.Event()
+    procs: list = []   # Claude Code's process, once it is running
+    halted: list = []  # why the run was stopped at its limit
 
     def beat():
-        while not done.wait(60):
+        while not done.wait(BEAT_S):
+            why = limit_stop(name)
+            if why and procs:
+                halted.append(why)
+                try:
+                    procs[0].kill()
+                except OSError:
+                    pass
+                return
             checkin(name, "working", group=room, system="Claude Code", log=False,
                     message=f"{working} ({(time.time() - started) / 60:.0f} min so far)")
 
@@ -363,21 +387,25 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
         # hooks are off for the run, so the session id goes with a check-in: its token counts land on this desk
         link = lambda sid: checkin(name, "working", group=room, system="Claude Code", log=False, message=working, session=sid)
         out, err, code = stream([*cmd, "--settings", str(tmp)], bot["prompt"], folder, 60 * int(bot.get("timeout_minutes", 45)), term,
-                                on_session=link)
+                                on_session=link, on_start=procs.append)
     except OSError as exc:
         out, err, code = "", f"couldn't start Claude Code: {exc}", 127
     finally:
         done.set()
         tmp.unlink(missing_ok=True)
         held.unlink(missing_ok=True)
-    if code != 0:
+    if halted:
+        term.add({"k": "stop", "t": halted[0][:400]})
+    elif code != 0:
         term.add({"k": "error", "t": (err.strip().splitlines() or [f"Claude Code stopped (exit {code})"])[-1][:400]})
 
     minutes = (time.time() - started) / 60
     report_text = f"# {name}, {stamp}\n\n{out}\n" + (f"\n---\nerrors:\n```\n{err.strip()[-2000:]}\n```\n" if err.strip() else "")
     report_path.write_text(report_text, encoding="utf-8")
     status, summary = parse_report(out)
-    if code != 0 and status != "error":
+    if halted:  # stopped on purpose, part-way: not an error, and not a finished report
+        status, summary = "idle", halted[0]
+    elif code != 0 and status != "error":
         status, summary = "error", f"Claude Code stopped (exit {code}): {last_line(err) or last_line(out) or 'no output'}"
     if not status:
         status, summary = "answered", last_line(out) or "Finished with no summary"
@@ -392,7 +420,8 @@ def run(bot: dict, *, claude: str | None = None, dry: bool = False, sched: Sched
             detail=f"{summary}\nFull report: {shown} ({minutes:.0f} min)",
             next_run=sched.next(datetime.now()).timestamp() if sched else None,
             schedule=sched.text() if sched else "")
-    post_report(name, f"{name}, {stamp}", report_text)  # after the check-in, so the card's Report button points at it
+    if not halted:  # half a report isn't posted (a brief cut short would go to Discord as if it were whole)
+        post_report(name, f"{name}, {stamp}", report_text)  # after the check-in, so the card's Report button points at it
     print(f"{name}: {summary}\nReport: {report_path}")
     return 0 if status != "error" else 1
 

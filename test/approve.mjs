@@ -11,8 +11,10 @@ const ISS = `https://${TEAM}.cloudflareaccess.com`;
 const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
 const real = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
 const jwk = await crypto.subtle.exportKey("jwk", real.publicKey);
-globalThis.fetch = async (url) => {
+const discordPosts = []; // what reached Discord (its webhook, below)
+globalThis.fetch = async (url, init) => {
   if (String(url) === `${ISS}/cdn-cgi/access/certs`) return new Response(JSON.stringify({ keys: [{ kid: "k1", kty: "RSA", alg: "RS256", n: jwk.n, e: jwk.e }] }));
+  if (String(url).startsWith("https://discord.com/api/webhooks/")) { discordPosts.push(JSON.parse(init.body)); return new Response(null, { status: 204 }); }
   return new Response("", { status: 201 }); // push services
 };
 async function jwt() {
@@ -170,8 +172,12 @@ assert.deepEqual(await r.json(), { pc: true, ok: false, error: "That pick is alr
 assert.equal((await (await call("/api/waiting", as(phone))).json()).waiting.find((x) => x.name === "GoodPicks scheduler").ask.items.length, 2);
 
 reply = { ok: true, note: "Approved: Flemings U12.5 points. Publish it in the GoodPicks review queue." };
+env.DISCORD_WEBHOOK = "https://discord.com/api/webhooks/9/x";
+discordPosts.length = 0;
 r = await item({ action: "pick", key: K1, decision: "approve" });
 assert.equal((await r.json()).ok, true);
+assert.equal(discordPosts.length, 1, "an approved pick goes to Discord");
+assert.match(discordPosts[0].content, /Approved:\*\* NBA: Flemings U12\.5 points \(DK -115, A, 17\.6%\)/);
 assert.deepEqual(tasks.at(-1), { action: "pick", key: K1, decision: "approve", email: "owner@example.com" });
 w = await (await call("/api/waiting", as(phone))).json();
 let desk = w.waiting.find((x) => x.name === "GoodPicks scheduler");
@@ -179,8 +185,11 @@ assert.deepEqual(desk.ask.items.map((it) => it.k), [K2], "the decided pick leave
 assert.equal(desk.status, "needs_approval");
 
 reply = { ok: true, note: "Declined: Jenner O1.5 shots." };
+discordPosts.length = 0;
 await item({ action: "pick", key: K2, decision: "decline" });
 assert.equal(tasks.at(-1).decision, "decline");
+assert.equal(discordPosts.filter((m) => /Jenner/.test(m.content)).length, 0, "a declined pick doesn't");
+delete env.DISCORD_WEBHOOK;
 w = await (await call("/api/waiting", as(phone))).json();
 assert.equal(w.waiting.some((x) => x.name === "GoodPicks scheduler"), false, "nothing left: the desk is done");
 const row = env.DB.db.prepare("SELECT status, message FROM agents WHERE id = 'goodpicks-scheduler'").get();

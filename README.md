@@ -35,6 +35,9 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - A public demo mode (`wrangler.demo.jsonc`): the same page as a second Worker that runs simulated work only, with no login, database or secrets, for a link anyone can open.
 - Signing in with your Cloudflare Access login (its signed token checked by the Worker) instead of the viewer password, with the password kept as the backup.
 - A board on every room's wall: each project's own numbers (applications, a scanner's track record, a video pipeline, the inbox), taking turns when a room has two.
+- The office in Discord: a channel per room with each bot posting under its own name, alerts with buttons (Mark seen, Snooze, Restart, Why did it fail?), and `/status`, `/ask`, `/run` and `/next` from your phone. Every request is checked against Discord's Ed25519 signature, and only your account can press anything.
+- It says why the PC went off: once the PC is back, the HQ reads Windows' own event log and says what shut it down (the Start menu, Windows Update, a command, a crash). It writes every sentence itself from a fixed list, so no text from the log reaches Discord, the page or an agent.
+- Daily spending limits from each agent's token cost, with an opt-in that ends a bot's run once it passes its limit, and one button that stops every bot that is running.
 
 ## Set up (about 15 minutes)
 
@@ -79,9 +82,14 @@ Open your URL, enter the viewer password, and choose **Menu > Simulate work** to
 
 - **Top bar:** **Needs you** counts everything waiting on you (bots waiting, errors, missed runs, bots making nothing)
   and opens the Inbox. Next to it, a count for each status (zeros hidden; click one to show only those bots).
-  **Menu** has the lighting (Night, Day, Office), List view, What got done, Simulate work, Approvals and Log out.
+  **Menu** has the lighting (Night, Day, Office), List view, What got done, Simulate work, Stop all bots, Approvals
+  and Log out.
 - **The office:** on the whole-office view only the bots that need you have name tags; point at any robot to see
-  its name, or zoom in to see every busy one. Click a robot for its card.
+  its name, or zoom in to see every busy one. Click a robot for its card. Along the bottom, a legend names each
+  light colour (point at one for what it means); the counts in the top bar show only their dots on a narrow window
+  or a phone. Beside the legend, **List view** shows every bot in one table by room (the same list as in the Menu),
+  and **3D office** at the top of the list goes back. A terminal you open covers the legend until you close it. On
+  a phone the Team tab is the list.
 - **Side panel, four tabs:** **Inbox** (what needs you first, then Chief's latest brief, the morning summary, the
   weekly bot review and the phone alert settings), **Team** (every bot by room), **Chief**, and **Stats** (Usage,
   Activity and Money behind one switch). It opens on the tab you last used.
@@ -241,6 +249,12 @@ starts and ends tasks named `AgentHQ - ...`, never its own. **Run now** starts a
 if it already ran today. Each press is written to `logs\shell.log` with the Access email. After
 updating Agent HQ, restart the helper so it knows the new commands (if `-Status` doesn't list it, set it up first with `autostart.ps1 -Only "PowerShell helper"`):
 
+**Stop all bots** (Menu, Dec 24 2026) shows what is running on your PC right now and, if you say so, stops each one
+with the same Stop its card has. Nothing is turned off: a bot on a schedule starts again at its next time, and one
+that starts when you sign in (the GoodPicks scheduler, the scanner) stays stopped until you sign in again or press
+**Run now** on its card. The PowerShell helper is left running. It is in the HQ only, not in Discord, behind the same
+login checks as Stop, and each stop is written to `logs\shell.log`.
+
 ```powershell
 Stop-ScheduledTask "AgentHQ - PowerShell helper"; Start-ScheduledTask "AgentHQ - PowerShell helper"
 ```
@@ -358,9 +372,25 @@ you, what it ran or restarted, each room's state, handoffs and work ready to shi
 needs you. The latest brief is in the Chief tab, its "Needs you" lines head the Inbox, and the Break Room TV shows it
 every other 15 seconds.
 
+**One thing, one line in the Inbox.** A brief lists everything that needs you, including what another desk is already
+waiting on you for. When that is the only thing in it ("1 thing needs you: 19 new Job Hunter matches", while Job
+Hunter is waiting on you), Chief's desk turns teal and says "Brief ready. The one thing that needs you is already in
+your Inbox: Job Hunter." instead of turning yellow: no second Inbox line, phone alert or Discord ping for the same
+matches. The brief itself is posted as before, and Chief's own line stays in its card's note. Chief still turns yellow
+when the brief has two or more things, when its one thing names no desk that is waiting on you, and when the desk it
+names stopped with an error (the brief says why). The HQ decides this from the brief's last line and the desks'
+status when Chief checks in (`sameAsk` in `src/index.js`); nothing in Chief's instructions changed.
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\schedule-bot.ps1 -Bot chief -At "08:40,21:10" -Days Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday
 ```
+
+**Old asks don't repeat.** A thing with no date on it that has sat under Needs you for 3 days moves to a one-line
+**Still waiting** list, and Chief asks once: do it, drop it, or snooze it to a date? Tell Chief ("drop the test
+video", "snooze the applications to Jan 2") and it notes that in `chief\notes.md`; a snoozed thing comes back on its
+date. Things under Still waiting stop alerting you, and Sunday's evening brief lists them in full again. Anything
+with a date in the next 7 days, a bot in Error and GoodPicks's go-live calls never move there. (`chief.py asked`
+shows what the last brief of each day asked you for.)
 
 **Handoffs:** `chief.py delegate <project> "<task>"` starts a one-off `bot.py` run in that project's folder with only
 the tools listed for it in the roster. Each project agent (GoodPicks agent, Scanner agent, Acme agent, Career
@@ -463,17 +493,72 @@ Authorization: Bearer <HQ_TOKEN>
 Agent HQ can post to a Discord channel of yours, and you can answer it there:
 
 - **Alerts** when a bot starts waiting on you or stops with an error, with an **Open** button for its card (the
-  approval page when it's waiting). Under a waiting desk: **Mark seen** and **Snooze 1 hr**; under an error: **Why did
-  it fail?**, which asks Chief and posts its answer in the channel. A desk that lists picks or applications gets
-  **Open to approve** instead of Mark seen, since approving stays in the HQ.
-- **Chief's briefs** (morning, evening and the weekly review), with a button to read the rest in the HQ.
-- **/status**: what's waiting on you, what stopped and what's working (only you see the reply).
-- **/ask**: a question for Chief. Its answer comes back in the channel. From Discord, Chief only answers: it doesn't
-  run, restart or hand off anything, and says what you'd do from the HQ instead.
+  approval page when it's waiting). Under a waiting desk: **Mark seen**, **Snooze 1 hr** and **Snooze to morning**
+  (it comes back with the morning summary); under an error: **Why did it fail?**, which asks Chief and posts its
+  answer in the channel. A desk that lists picks or applications gets **Open to approve** instead of Mark seen,
+  since approving stays in the HQ.
+- **A channel per room, each bot under its own name.** The HQ makes a channel for each room of the office (#career,
+  #goodpicks, #office, #money, #trading, ...) and a webhook in each, so Job Hunter's alerts and reports come from
+  "Job Hunter" in #career, Chief's from "Chief" in #office. It checks every 15 minutes, so a new room gets its channel.
+  #general keeps /status and the after-quiet-hours message. (This needs the bot's Manage Channels and Manage
+  Webhooks permissions; without them everything comes from the bot in your main channel.)
+- **Results:** every report goes to its room's channel (Chief's briefs and weekly review, Job Hunter, the Inbox,
+  the scanners, GoodPicks's model record and prop tuning), except GoodPicks's pick lists, which stay in the HQ until
+  you review them. A pick you **approve** in the HQ is posted in #goodpicks. Money's P&L line comes once a day at
+  half past `SUMMARY_HOUR`. Chief's question runs aren't posted (its answers go back where you asked).
+- **/status**: what's waiting on you, what stopped and what's working (only you see the reply). It also says when
+  your PC is offline (or only its helper is), and which bots missed a run or are running but producing nothing.
+- **/bots**: every bot by room with what it's doing. **/report** and **/log**: a bot's latest report or last terminal
+  lines; start typing its name and pick it. Only you see these, so /report shows pick lists too.
+- **/spend**: what each bot used today at API prices, most first, and who is past a daily limit (`days:` for up to
+  the last 30). The Usage tab's cost column; only you see it. A bot that passes its daily limit says so in the main
+  channel as well, once a day (in quiet hours without the buzz).
+- **/ask**: a question for Chief, or for one of your bots (`bot:`; start typing its name). Asked to a bot, Chief
+  answers as that bot, from its desk, latest report, log and project files, and the answer comes under the bot's
+  name ("Chief answered for Job Hunter" at the bottom). Asked in a room's channel with no bot named, it's about that
+  room's bots. The answer comes back in the channel you asked in. From Discord, Chief only answers: it doesn't run,
+  restart or hand off anything, and says what you'd do from the HQ instead.
+- **It only buzzes when a bot needs you.** Alerts for "waiting on you" and errors mention you (so your phone
+  notifies), and so do the answers to what you asked and the after-quiet-hours message. Reports, briefs, approved
+  picks and the daily lines post silently: they're in the channel, but don't buzz. Nothing else can mention anyone.
+- **A morning digest** in the main channel at half past `SUMMARY_HOUR`: the HQ's morning summary (what's waiting,
+  what ran overnight, reports). It mentions you only when something waits on you. A bot with several new reports
+  gets one line there: its newest, and how many (the HQ's summary page still lists each).
+- **Answers in threads.** An `/ask` answer, and the answer to an alert's "Why did it fail?", go in a thread under the
+  question (or the alert), so the room channels stay readable. (Needs the bot's Create Public Threads and Send
+  Messages in Threads permissions; without them answers go in the channel.)
+- **/run**: Run now or Restart for a short list of scheduled bots (`DISCORD_TASKS`; by default Job Hunter, Job
+  deadlines, Inbox, Money and Boards; `"off"` for none). It asks first, on a card only you see. Not on the list by
+  default: anything that spends credits (the GoodPicks scheduler), Chief and the PowerShell helper.
+  **Run** on a task that's already running (Boards never stops) offers **Restart** instead of stopping there.
+- **/next**: the next thing on your lists that one press can finish, one at a time: **Mark applied** for an
+  application you've submitted, **Draft application** for a match, **Skip** for the one after. Each asks first.
+  An application waiting to be submitted also has **Read it**: its cover letter, on a card only you see, with
+  **Ask for a change** under it (a box to type what to fix; the Career agent on your PC makes the change).
+  After each of Chief's briefs, the first one is posted under the brief on a card with the same buttons, so you
+  don't have to ask. The card from the brief before gives way to it. Nothing on your lists: no card.
+- **Follow-up questions.** Every answer has an **Ask a follow-up** button: it opens a box to type in, and what you
+  type goes to Chief (or to the bot you asked) with the question and answer it follows, so you don't retype them.
+  Asked in the answer's thread, its answer comes in that thread.
 - **Quiet hours** (the HQ's, 11 PM to 7 AM by default) hold alerts. When they end, one message lists what still needs you.
+- **When your PC is back**, one quiet line says how long it was off and why (see *Why it went off* under Phone alerts).
+- **When your PC is off, or a bot stops.** The HQ's own "Your PC has been offline" alert (after `PC_OFFLINE_HOURS`),
+  its "missed its run" alert and its "running but producing nothing" alert post in the main channel too, and mention
+  you: a stopped or blocked bot says nothing itself, so Discord would otherwise just go quiet. `/ask` and **Why did it fail?** say when your PC is offline (Chief runs on
+  it) instead of "within a few minutes"; the question is kept, and answered once it's back.
+  The "missed its run" alert has **Restart** on it when it's one bot whose task is on the `/run` list. It asks first, like `/run`.
+- **A post Discord refuses** (its rate limit, a hiccup on its side) is tried once more, after the wait Discord asks
+  for (5 seconds at most). If it still doesn't go through, `/status` says so for a day. It's still in the HQ.
+- **An alert you've dealt with says so.** Approve its last pick, mark it seen or snooze it in the HQ, or let the bot
+  move on, and its alert in Discord gets a line ("It isn't waiting on you any more") and keeps only its Open button,
+  as it does when you press a button in Discord. At once for what you do in the HQ; within 15 minutes (the cron) when
+  the bot moves on by itself. A new alert for the same desk does the same to the one before it.
+- **A long report or brief** shows its first part, then the rest in a thread under it, so all of it can be read in
+  Discord. (Needs Create Public Threads, as answers do; without it the report ends with "…" and the HQ button.)
 
-What Discord can't do: approve or decline picks, Draft application, Mark applied, Run now, Restart or PowerShell.
-Those stay behind the HQ login. Every request from Discord must carry Discord's signature for your application
+What Discord can't do: approve or decline picks, bets, Stop, PowerShell, and Run now or Restart for any task not in
+`DISCORD_TASKS`. Those stay behind the HQ login. What it can do (`/run`, `/next`) is checked in the Worker's code for
+every press, not left to Chief's prompt, and only after you confirm. Every request from Discord must carry Discord's signature for your application
 (checked with `DISCORD_PUBLIC_KEY`, and refused if over 5 minutes old) and come from your Discord account
 (`DISCORD_USER_ID`). Anyone else gets "This bot only answers its owner". Bot text is posted with its markdown escaped,
 so a message can't hide a link. No message ever pings anyone, and links don't unfurl.
@@ -497,8 +582,13 @@ so a message can't hide a link. No message ever pings anyone, and links don't un
    from stdin, never a file. Then it adds /status and /ask to the server, points the application's
    **Interactions Endpoint URL** at `<HQ_URL>/api/checkin?type=discord` and posts a test message.
 
-That address is on `/api/checkin`, the path Cloudflare Access already lets through for your bots, so Access needs no
-change. To stop it all: `npx wrangler secret delete DISCORD_BOT_TOKEN`.
+5. For a channel per room: let the bot make channels and webhooks. Open
+   `https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot+applications.commands&permissions=309774519312`,
+   pick your server and authorize (it adds Manage Channels, Manage Webhooks, Create Public Threads and Send Messages
+   in Threads to what it has). The next cron run (within 15 minutes) makes the channels.
+
+New slash commands need no setup run: the HQ registers them itself when they change. That address is on
+`/api/checkin`, the path Cloudflare Access already lets through for your bots, so Access needs no change. To stop it all: `npx wrangler secret delete DISCORD_BOT_TOKEN`.
 
 **Just a webhook (alerts only, no buttons):** Edit Channel > Integrations > Webhooks > New Webhook > Copy Webhook URL,
 then `npx wrangler secret put DISCORD_WEBHOOK`. The bot is used when both are set.
@@ -549,7 +639,8 @@ Cloudflare Access email code for a month too, set the Access application's **Ses
 1 month in the Zero Trust dashboard (Access > Applications > your app > Edit).
 
 **Morning summary**: at 8:30 AM your time, phones with alerts on also get one summary: what needs
-you, missed runs, what each bot did since yesterday afternoon, and new reports. Tap it, or go to
+you, missed runs (one line when more than two bots missed at once, as after a night with the PC off), what each
+bot did since yesterday afternoon, and new reports. Tap it, or go to
 **Inbox** and press **Read today's summary**, to read it with buttons for each new report. Change
 the hour (`SUMMARY_HOUR`, or `"off"`) and time zone (`HQ_TZ`) in `wrangler.jsonc`. A Cloudflare
 cron runs every 15 minutes (it also ends snoozes) and sends the summary once a day, at half past that hour. Each alert is encrypted for your phone, so the push
@@ -571,6 +662,25 @@ never in quiet hours (it comes after them). Change the wait with `PC_OFFLINE_HOU
 (`"off"` for no alert, for example if you turn the PC off every night). This needs PowerShell in the HQ
 set up; without it the HQ can't tell.
 
+**Why it went off** (Dec 24 2026): once the PC is back, the HQ asks its helper what Windows logged while
+it was gone and says so: "Off from 9:35 PM to 10:44 PM (1 hour 9 minutes). It was shut down from the
+Start menu, signed in as sam." It tells apart a shut down or restart from the Start menu, the desktop
+or the sign-in screen, Windows Update, a `shutdown` command, Windows Memory Diagnostic, another program
+(by its file name), going down without warning (a crash, a power cut, the power button held), and sleep.
+When Windows logged none of those, the PC stayed on and only lost its connection, unless the log shows
+Windows starting again in that time: then it was off, and the HQ says Windows didn't log how. When
+Windows was running long before the bots, it says so: they start when you sign in. You get one quiet line in
+Discord's main channel (no ping), a grey line in the Inbox for 12 hours, and the last 8 go to Chief with
+`chief.py status`, so a brief can give the reason instead of guessing. The helper only reads the System
+log (`why_off` in `scripts\hq_shell.py`), and reads Windows' English wording of those events. The HQ
+writes every sentence itself from a fixed list: no text from the log reaches Discord, the page or Chief.
+It looks every 15 minutes, so a gap shorter than that can go unnoticed, and one under 5 minutes is
+never reported. To see the raw events yourself:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074,6008,41; StartTime=(Get-Date).AddDays(-3)} | Format-List TimeCreated, Id, Message
+```
+
 **Missed runs while the PC is on**: scheduled bots say when they'll check in next (`next_run`): the
 GoodPicks scheduler, Job deadlines, Money, Inbox and Calendar, Job Hunter, and the prediction edge
 scanner. If that time passes by
@@ -580,6 +690,14 @@ ended), and your phone gets one alert per missed run ("Money missed its 2:00 PM 
 minutes, so bots catching up after it wakes aren't flagged, and quiet hours hold it like other alerts.
 A PC that's off or asleep is the PC offline alert's job instead. The bot's card and the morning
 summary show the missed run too.
+
+Before it alerts, the HQ asks your PC whether the bot's scheduled task is still running (Dec 24 2026; it asks
+once a run is 5 minutes late). If it is, the bot hasn't stopped: there's no alert, and the Inbox, the morning summary, `/status` and Chief stop calling the
+run missed. Some bots run quiet jobs between reports. The GoodPicks scheduler named one as its next run until that day, and that sent
+a false "missed its run" alert most hours. A bot that's still running but has said nothing for 3 hours past its run
+time gets the alert then, worded as probably stuck. If your PC doesn't answer the question, the alert goes out as
+before. In the Inbox, a missed run says what it looks like: the PC off, the bot stopped, or running but silent. A ship
+desk ("goodpicks ships") only reports when you ship, so the Inbox asks "Retired?" about it after a month, not 3 days.
 
 **Running but producing nothing**: a bot can say what each run produced, `output: {"count": 3, "what": "picks",
 "days": 2}` in its check-in (Python: `checkin(..., output={...})`). If it keeps running and checking in but the
@@ -625,6 +743,18 @@ adds "Applied Dec 17 (marked in Agent HQ)" to its notes, and the desk checks aga
 the file changes (if the file's format wouldn't come back exactly as it was, it isn't touched and
 the button says so). It goes through the same login checks as PowerShell. The bot never applies or
 contacts anyone.
+
+**Read it** (Dec 24 2026), next to each one: the cover letter drafted for it, as text, in the HQ's reader, in
+Discord's `/next` and on the card under Chief's brief, so you can read it before you submit without going to the PC.
+The PowerShell helper reads it when you press: only the `.tex` file that row of the tracker names
+(`cover_letter_file`), and only if it is inside the job search folder; the header, date and layout are left out.
+The HQ keeps no copy, so it needs your PC on, like Mark applied. In Discord only you see it.
+
+**Ask for a change** (Dec 24 2026), under the letter you've just read, in the HQ's reader and in Discord: type what
+to fix ("say where I study, not where I live", up to 500 characters). The Career agent makes that one change to that
+one letter, rebuilds its PDF and checks it is still one page, then reports on its desk; Read it again shows the
+result. For that run it may edit that one `.tex` file and run the build and check tools: no other file, no web, not
+the tracker (`scripts/job_drafts.py` `revise`). It won't touch a letter already marked applied, and it never submits.
 
 ```powershell
 python scripts\job_deadlines.py --once        # check now and print what the desk will show
@@ -797,9 +927,19 @@ shows as *Sessions not matched to a desk* (runs from before Dec 21, 2026 stay th
 Open a bot's card and use **Set a limit** next to *Daily limit*. The limit is dollars a day at API
 prices, counted per desk in your time zone (`HQ_TZ`), and it needs the token tracking above. The day
 a bot passes it, you get one phone alert, a line in its terminal, an Inbox item, an amber row in
-the Usage table and a line in the next morning summary. Passing a limit never stops the bot: stop
-it from its session if you want. Changing a limit starts that day fresh, so passing the new one
-alerts again.
+the Usage table and a line in the next morning summary. Passing a limit doesn't stop the bot unless
+you tick the box below: stop it from its session if you want. Changing a limit starts that day fresh,
+so passing the new one alerts again.
+
+**Stop it at the limit** (Dec 24 2026) is a tick box under the amount, on the card of a bot that
+`scripts\bot.py` runs (Chief, Job Hunter, the project agents Chief hands work to). It is off unless you
+tick it. With it on, the bot asks the HQ before each run and every minute of one. Once it has passed
+its limit it ends Claude Code part-way, and it doesn't start again that day; its desk says "Stopped
+at today's $5.00 limit: $5.12 so far at API prices", and what it had written stays in its report
+folder on the PC (a report cut short isn't posted). Spending reaches the HQ about once a minute, so a
+run can go a little past the limit before it ends. To let it run again the same day, raise the limit
+or untick the box. If the HQ can't be reached the bot carries on: a limit never stops a bot by
+mistake. It can't stop a Claude Code session you are typing in, so those cards don't have the box.
 
 Limits are kept by desk id, so a Claude Code folder keeps its limit after the session closes. Only
 someone logged in to the page can set one; the agent token can't, so a bot can't raise its own.
@@ -819,6 +959,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "PowerShe
 ```
 
 It covers the price scanner, the GoodPicks scheduler, the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks, the Money desk and the room boards. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
+
+Right after the PC starts or wakes, the network can lag behind your bots. So each bot waits until the HQ's address
+resolves, 2 minutes at most, before it starts (`scripts\net_wait.py`, called by `run_hidden.py`). Without the wait
+its first check-in is lost and its desk shows a missed run until the next one. `setx HQ_WAIT_FOR_NET 0` turns it off.
 
 ## Statuses
 
@@ -947,20 +1091,23 @@ scripts/enable_usage.py      sends Claude Code's token counts to the Usage tab (
 src/shell.js                 PowerShell relay (Durable Object) and Access login check
 src/discord.js               Discord: alert and brief messages, signature checks, /status and /ask
 scripts/discord_setup.py     connects the HQ to your Discord (secrets, commands, the endpoint)
-test/discord.mjs             Discord: signatures, only you, buttons, quiet hours, the webhook
+test/discord.mjs             Discord: signatures, only you, buttons, quiet hours, the webhook, retries, the PC off,
+                             alerts you dealt with, long reports
 test/discord_setup.py        the setup script with a fake Discord
 test/shell.mjs               PowerShell relay and login tests
 scripts/checkin.py           check-in helper for any bot
 test/smoke.mjs               API test with an in-memory database
 test/push.mjs                reports and phone alert tests
 test/usage.mjs               usage, token metrics and bot review tests
-test/limits.mjs              daily spending limits tests
+test/limits.mjs              daily spending limits tests, and Stop it at the limit
+test/pc.mjs                  PC offline, and why it went off once it is back
+test/bot_session.py          a bot run's session link, and stopping at its spending limit
 test/sessions.mjs            closed sessions, the sweep and the App label
 test/job_deadlines.py        application deadlines desk test
 test/job_drafts.py           New matches and Draft application (fake roster and spawn)
 test/picture.mjs             a picture on a card, and step progress
 test/inbox_bot.py            Inbox and Calendar desks test (fake Google answers)
-test/seen.mjs                waiting on you: hold and Mark seen
+test/seen.mjs                waiting on you: hold and Mark seen; Chief doesn't wait on you for another desk's one thing
 test/money.mjs               the Money tab's API
 test/money.py                the Money bot (a throwaway ledger, a fake Kalshi)
 wrangler.jsonc               Cloudflare config

@@ -8,6 +8,8 @@
 //   POST   /api/checkin      ... a bot that's waiting on you can add "ask": {do, items: [{t, s, u}], link: {t, u}, more}:
 //                            what to do, the things waiting (picks, applications, emails) and a link; the desk's card
 //                            and the Inbox show it until the bot reports something else
+//   POST   /api/checkin      ... "publish": {video, at, title}: a YouTube video set to go public at `at` (ms). The cron
+//                            pings you in Discord when it's live (publishWatch), as the bot, in its room
 //   POST   /api/agents/:id/seen  you've seen what it's waiting on: the desk goes idle, and the same
 //                            "needs approval" message from that bot doesn't bring it back (viewer login only)
 //   POST   /api/agents/:id/snooze  {for: "hour" | "tonight" | "morning" | "now"}: hides what it's waiting on until
@@ -38,6 +40,7 @@
 //                            only token and cost counters are kept, by session (scripts/enable-usage.ps1)
 //   GET    /api/usage?days=1 runs, tokens and estimated cost per bot (today in HQ_TZ, or the last N days)
 //   POST   /api/limits/:id   {daily_usd: 5} sets a desk's daily spending limit (API prices); {daily_usd: null} removes it.
+//                            {stop: true|false}: whether a bot.py bot stops itself at that limit ("Stop it at the limit")
 //                            Viewer login only: the agent token can't change a limit. Passing one never stops a bot.
 //   POST   /api/checkin?type=money  your P&L ledger's summary, from scripts/money.py (Bearer HQ_TOKEN)
 //   POST   /api/checkin?type=read&what=status|waiting|summary|review|done|reports&id=..|report&n=..
@@ -47,8 +50,11 @@
 //   GET    /api/review       each bot's last 14 days: active days, runs, reports; Active / Light use / Quiet / New
 //   GET    /api/summary      the morning summary: what needs you, missed runs, what ran overnight, new reports
 //   POST   /api/summary/send sends it to your phone now (it also goes out by itself at SUMMARY_HOUR, see wrangler.jsonc)
-//   GET    /api/tasks        your PC's "AgentHQ - ..." scheduled tasks; POST {action: run|restart|stop|log, name}
+//   GET    /api/tasks        your PC's "AgentHQ - ..." scheduled tasks; POST {action: run|restart|stop|log, name},
+//                            or {action: "stopall"}: Stop for every bot running right now
 //                            runs, restarts or stops one, or reads the end of its log (secrets hidden on the PC)
+//   POST   /api/letter       {key}: Read it on a listed application: its cover letter's text, read from the PC
+//   POST   /api/revise       {key, note}: Ask for a change to that letter: the Career agent on the PC makes it
 //   POST   /api/item         {action: "applied", key}: Mark applied on a listed application (same login checks as
 //                            PowerShell; the PC sets that one tracker row's status to "applied", nothing else)
 //                            {action: "pick", key, decision: "approve" | "decline"}: a GoodPicks draft pick. The PC has
@@ -91,7 +97,8 @@
 // Talking back from Discord (/status, /ask, the buttons): POST /api/checkin?type=discord, src/discord.js.
 
 import { accessLogin } from "./shell.js";
-import { alertPost, answerPost, briefPost, discordOn, doneUpdate, option, postDiscord, reply, talkOn, userOf, verifyDiscord } from "./discord.js";
+import { alertPost, answerPost, botReady, briefPost, defang, digestPost, discordOn, doneUpdate, editOriginal, editPost, followCard, lastFail, modal, option, originalId, pieces, plain, postAs, postDiscord, provision,
+  registerCommands, reply, reportPost, roomChannel, startThread, talkOn, typed, userOf, verifyDiscord } from "./discord.js";
 export { ShellRelay } from "./shell.js";
 
 export const STATUSES = ["working", "needs_approval", "answered", "error", "idle"];
@@ -145,6 +152,8 @@ export default {
       if (pathname === "/api/tasks" && (method === "GET" || method === "POST")) return await pcTasks(request, env, url);
       if (pathname === "/api/open" && method === "POST") return await pcOpen(request, env, url);
       if (pathname === "/api/item" && method === "POST") return await pcItem(request, env, url);
+      if (pathname === "/api/letter" && method === "POST") return await pcLetter(request, env, url);
+      if (pathname === "/api/revise" && method === "POST") return await pcRevise(request, env, url);
       if (pathname === "/api/bet" && method === "POST") return await pcBet(request, env, url);
       if (!pathname.startsWith("/api/")) return json({ error: "Not found" }, 404);
       if (!env.DB) return json({ error: "D1 binding DB is missing. Check wrangler.jsonc." }, 500);
@@ -215,8 +224,12 @@ export default {
       const summary = await morningSummary(env, event.scheduledTime).catch((err) => console.error("morning summary", err));
       await quietCatchup(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("quiet hours", err));
       await pcWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc watch", err));
+      await pcBackWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc back", err));
       await missedWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("missed runs", err));
       await outputWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("empty output", err));
+      await discordCron(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("discord", err));
+      await publishWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("publish watch", err));
+      await alertSweep(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("alert sweep", err));
       return summary;
     })());
   },
@@ -608,18 +621,23 @@ async function checkin(request, env, url, ctx) {
   }
 
   // Plain check-in from any bot or script
-  const state = String(body.status ?? "").toLowerCase().trim();
+  let state = String(body.status ?? "").toLowerCase().trim();
   if (!STATUSES.includes(state)) return json({ error: `status must be one of: ${STATUSES.join(", ")}` }, 400);
   const name = clean(body.name ?? body.agent, 60);
   if (!name) return json({ error: "name is required." }, 400);
+  const id = slug(body.id || name);
+  let message = clean(body.message, 140);
+  // the one thing in Chief's brief is what another desk is already waiting on you for: Chief doesn't wait too
+  const same = id === "chief" && state === "needs_approval" ? sameAsk(message, await waitingDesks(env, id, now)) : null;
+  if (same) [state, message] = ["answered", same.message];
 
   const rec = {
-    id: slug(body.id || name),
+    id,
     name,
     grp: clean(body.group, 40) || "General",
     system: clean(body.system, 24) || "Bot",
     status: state,
-    message: clean(body.message, 140),
+    message,
     info: { note: body.detail ? redact(clean(body.detail, 500), 500) : undefined },
     // "hold": true keeps a needs_approval desk waiting until you mark it seen or the bot reports
     // something else, instead of going idle after STICKY_HOURS (for work that waits on you for days)
@@ -643,6 +661,12 @@ async function checkin(request, env, url, ctx) {
   }
   const res = await upsert(env.DB, rec, now, false, alertStates(env));
   if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), alertPush(env, rec, url.origin, now)]));
+  const pub = cleanPublish(body.publish, now);
+  if (pub) {
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
+      .bind(`yt_publish:${pub.video}`, JSON.stringify({ ...pub, id: rec.id, name: rec.name, grp: rec.grp })).run();
+    background(ctx, publishScheduledPost(env, rec, pub));
+  }
   // "session": the Claude Code session a bot run is using (scripts/bot.py reads it from Claude Code's output;
   // its hooks are off, so nothing else links it). Its token counts then land on this desk, not "not matched".
   const session = typeof body.session === "string" && /^[A-Za-z0-9-]{8,64}$/.test(body.session) ? body.session : "";
@@ -664,6 +688,32 @@ async function checkin(request, env, url, ctx) {
 }
 
 const CHECKIN_KIND = { working: "say", needs_approval: "ask", answered: "stop", error: "error", idle: "end" };
+
+// ---------- one thing, one line in the Inbox (Dec 24 2026) ----------
+// Chief's brief lists everything that needs you, and its check-in says so: "1 thing needs you: 19 new Job Hunter
+// matches to look over". But Job Hunter was already waiting on you for those matches, so the Inbox counted them twice
+// and Discord pinged twice. So when the one thing in a brief names a desk that is itself waiting on you right now,
+// Chief's desk says the brief is ready and doesn't wait on you as well: no second Inbox line, phone alert or ping.
+// The brief is posted as before, all of it, and the desk's note keeps Chief's own line.
+// Chief waits on you as before when the brief has two or more things (its line names only the first), when the
+// thing names no desk that is waiting, and when the desk it names stopped with an error (the brief says why).
+const ONE_THING = /^1\s+thing(?:\(s\)|s)?\s+needs?\s+you\s*:\s*(\S.*)$/i;
+const namesDesk = (text, name) => new RegExp(`(?:^|[^A-Za-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9])`, "i").test(text);
+// message: a check-in's line. waiting: the other desks waiting on you now ([{name}]). Null, or the desks it names
+// and the line Chief's desk shows instead.
+export function sameAsk(message, waiting) {
+  const thing = ONE_THING.exec(String(message ?? "").trim())?.[1];
+  if (!thing) return null;
+  const names = [...new Set((waiting || []).map((w) => String(w?.name || "").trim()).filter((n) => n && namesDesk(thing, n)))];
+  if (!names.length) return null;
+  return { names, message: clean(`Brief ready. The one thing that needs you is already in your Inbox: ${names.join(", ")}.`, 140) };
+}
+// The desks waiting on you now, as the office shows them (not one that went idle after STICKY_HOURS, not a subagent).
+async function waitingDesks(env, except, now) {
+  const rows = (await env.DB.prepare("SELECT id, name, status, updated_at, detail FROM agents WHERE status = 'needs_approval' AND id != ?")
+    .bind(except).all()).results;
+  return rows.filter((a) => liveState(a, now, env) === "needs_approval" && parseDetail(a.detail).kind !== "subagent");
+}
 const STATUS_TEXT = { working: "Working", needs_approval: "Waiting on you", answered: "Done", error: "Error", idle: "Idle" };
 
 // Read-only views for Chief (scripts/chief.py) and other scripts on the PC, behind the agent token. Each one is
@@ -679,19 +729,23 @@ async function readRoute(request, env, url) {
   if (what === "done") return doneRoute(request, env, url);
   if (what === "reports" && /^[a-z0-9-]{1,64}$/.test(id)) return listReports(request, env, id);
   if (what === "report" && /^\d{1,12}$/.test(n)) return readReport(request, env, Number(n));
-  return json({ error: "what= status, waiting, summary, review, done, reports (with id=) or report (with n=)" }, 400);
+  // a bot asks whether it is to stop at today's spending limit (scripts/bot.py, before a run and every minute of it)
+  const who = clean(url.searchParams.get("name"), 60) || id;
+  if (what === "limit" && who) return json({ ok: true, ...(await limitState(env, slug(who), Date.now())) });
+  return json({ error: "what= status, waiting, summary, review, done, reports (with id=), report (with n=) or limit (with name=)" }, 400);
 }
 
 async function status(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   const now = Date.now();
   if (Math.random() < 0.05) await cleanupSessions(env.DB, now, env);
-  const [agents, events, limRows, overRows, boardRows] = await env.DB.batch([
+  const [agents, events, limRows, overRows, boardRows, stopRows] = await env.DB.batch([
     env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents ORDER BY grp, name"),
     env.DB.prepare("SELECT agent_id, name, status, message, ts FROM events ORDER BY id DESC LIMIT 60"),
     env.DB.prepare("SELECT agent_id, daily_usd FROM limits"),
     env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE ?").bind(limitKey("%", dayKey(now))),
     env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'board:%'"),
+    env.DB.prepare("SELECT k FROM meta WHERE k LIKE 'limitstop:%'"),
   ]);
   const overLimit = {};
   for (const r of overRows.results) {
@@ -722,6 +776,8 @@ async function status(request, env) {
     limits: Object.fromEntries(limRows.results.map((l) => [l.agent_id, l.daily_usd])),
     defaultLimit: defaultLimit(env) || null,
     overLimit,
+    limitStops: stopRows.results.map((r) => r.k.slice(LIMIT_STOP.length)), // desks with "Stop it at the limit" on
+    outages: await pcOutages(env), // the PC's last few times offline and why (pcBackWatch)
     boards: Object.fromEntries(boardRows.results.map((r) => [r.k.slice(6), parseDetail(r.v)])),
   });
 }
@@ -967,6 +1023,7 @@ export async function dropItem(env, key, note, done = "All picks reviewed", now 
           .bind(done, now, JSON.stringify(detail), a.id),
         env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(a.id, a.name, done, now),
       ]);
+      await settleAlert(env, a.id, now).catch(() => "none");
     }
     await addLog(env.DB, [{ a: a.id, k: "note", t: clean(note, 200) }], now);
   }
@@ -1295,11 +1352,33 @@ async function writeReport(request, env, url, ctx) {
     env.DB.prepare("DELETE FROM reports WHERE agent_id = ? AND id < (SELECT id FROM reports WHERE agent_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)")
       .bind(a, a, REPORTS_KEPT - 1),
   ]);
-  // Chief's briefs (and its weekly review) go to Discord too
-  if (a === "chief" && discordOn(env)) {
-    background(ctx, postDiscord(env, briefPost(title, briefText(text), `${env.HQ_URL || url.origin}/?tab=chief`)));
+  // to Discord, in the desk's room as the desk (Chief's briefs and weekly review too; not GoodPicks's pick lists)
+  if (discordOn(env)) {
+    const desk = await env.DB.prepare("SELECT name, grp FROM agents WHERE id = ?").bind(a).first();
+    if (desk && reportToDiscord(a, desk.grp)) {
+      const base = env.HQ_URL || url.origin;
+      const msg = a === "chief" ? briefPost(title, briefText(text), `${base}/?tab=chief`)
+        : reportPost(title, briefText(text), `${base}/?agent=${encodeURIComponent(a)}`);
+      const where = { room: desk.grp, as: desk.name };
+      // under Chief's brief: the next thing on your lists that one press can finish (nextAfterBrief)
+      background(ctx, longPost(env, msg, title, where).then((sent) => (sent && a === "chief" ? nextAfterBrief(env, base, where) : sent)));
+    }
   }
   return json({ ok: true, id: row.id });
+}
+
+// A report or a brief too long for one Discord message (Dec 24 2026): its first part as before, then the rest in a
+// thread under it (msg.more, src/discord.js), under the same name, so all of it can be read in Discord: the HQ link
+// needs your login. Without the bot's Create Public Threads permission, or through a plain webhook, it ends with "…"
+// as before.
+async function longPost(env, msg, title, where) {
+  const res = await discordSend(env, msg, where);
+  if (!res.ok || !res.id || !msg.more?.length) return res.ok;
+  const thread = await startThread(env, res.channel, res.id, title);
+  for (const part of thread ? msg.more : []) {
+    if (!(await discordSend(env, { content: part, silent: true }, { ...where, channel: res.channel, thread })).ok) break;
+  }
+  return res.ok;
 }
 
 // ---------- pictures on a desk's card ----------
@@ -1509,8 +1588,16 @@ async function chiefBot(request, env, url, ctx) {
     const row = await env.DB.prepare("SELECT id, q, device FROM chief_asks WHERE id = ?").bind(id).first();
     if (!row) return json({ error: "No question with that number." }, 404);
     await env.DB.prepare("UPDATE chief_asks SET status = 'answered', answer = ?, updated = ? WHERE id = ?").bind(text, now, id).run();
-    if (row.device === DISCORD_DEVICE) { // asked from Discord: the answer goes back there
-      background(ctx, postDiscord(env, answerPost(row.q.replace(DISCORD_NOTE, ""), text, `${env.HQ_URL || url.origin}/?tab=chief`)));
+    if (row.device === DISCORD_DEVICE) { // asked from Discord: the answer goes back to that channel, from Chief or the bot
+      const k = `discord_ask:${id}`;
+      const v = (await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first())?.v || "";
+      let at = {};
+      try { at = v.startsWith("{") ? JSON.parse(v) : { c: v }; } catch { at = {}; }
+      const q = at.q || row.q.replace(DISCORD_NOTE, "");
+      const post = answerPost(q, text, `${env.HQ_URL || url.origin}/?tab=chief`, at.as || "", `more:${id}${at.desk ? `:${at.desk}` : ""}`);
+      if (me(env)) { post.content = `<@${me(env)}> ${post.content}`; post.ping = me(env); } // you asked: it buzzes
+      background(ctx, discordPost(env, post, { channel: at.c || "", thread: at.t || "", room: at.room || "Office", as: at.as || "Chief" })
+        .finally(() => env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(k).run()));
     }
     if (!isQuiet(await quietSettings(env), now, zone)) {
       const first = text.split("\n").find((l) => l.trim()) || "";
@@ -1738,7 +1825,7 @@ export async function quietCatchup(env, now = Date.now()) {
   ].filter(Boolean).join(" ");
   const base = env.HQ_URL || "https://agent-hq.example";
   if (discordOn(env)) { // Discord gets no morning summary, so it always gets this
-    await postDiscord(env, { content: `\u{1F319} **While alerts were quiet: ${plural(n, "thing")} ${n === 1 ? "needs" : "need"} you**\n${body}`,
+    await postDiscord(env, { ping: me(env), content: `${me(env) ? `<@${me(env)}> ` : ""}\u{1F319} **While alerts were quiet: ${plural(n, "thing")} ${n === 1 ? "needs" : "need"} you**\n${body}`,
       url: `${base}/?tab=checkup`, components: [{ type: 1, components: [{ type: 2, style: 5, label: "Open the Inbox", url: `${base}/?tab=checkup` }] }] }).catch(() => false);
   }
   const summary = await env.DB.prepare("SELECT 1 FROM push_msgs WHERE tag LIKE 'summary-%' AND ts >= ? LIMIT 1").bind(first).first();
@@ -1791,11 +1878,52 @@ async function pcRoute(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   if (!shellOn(env)) return json({ on: false });
   try {
-    return json({ on: true, ...(await pcPresence(env)), bots: await pcBots(env) });
+    const last = (await pcOutages(env))[0];
+    return json({ on: true, ...(await pcPresence(env)), bots: await pcBots(env),
+      ...(last && Date.now() - last.on < OUTAGE_SHOWN_MS ? { last } : {}) });
   } catch {
     return json({ on: true, online: false, seen: null, bots: null, error: "The relay isn't reachable right now." });
   }
 }
+
+// "2:14 PM" for today, "Wed 9:00 PM" for another day
+function sinceWhen(t, now, tz) {
+  const day = (x) => localTime(x, tz, { year: "numeric", month: "numeric", day: "numeric" });
+  return localTime(t, tz, day(t) === day(now) ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+}
+
+// The HQ's own watches (your PC offline, a bot that missed a run) say so in Discord's main channel too, and mention
+// you (Dec 24 2026): they mean bots have stopped, and a stopped bot posts nothing, so Discord would just go quiet.
+// The watch has already waited out quiet hours, and says it once.
+async function watchToDiscord(env, icon, title, body, path, label, hush = false, extra = []) {
+  if (!discordOn(env)) return false;
+  const url = `${env.HQ_URL || "https://agent-hq.example"}${path}`;
+  const ping = hush ? "" : me(env); // hush: it's there to read, but doesn't buzz (quiet hours)
+  return postDiscord(env, { ping, silent: hush, content: `${ping ? `<@${ping}> ` : ""}${icon} **${plain(title, 120)}**\n${plain(body, 400)}`, url,
+    components: [{ type: 1, components: [{ type: 2, style: 5, label, url }, ...extra] }] }).catch(() => false);
+}
+
+// Is your PC there to answer? {since, helper} when the HQ can't reach it (helper: its bots still check in, so it's on
+// and only the PowerShell helper is disconnected, as in pcWatch); null when it can, when it never connected, or when
+// that can't be told within `ms` (Discord wants its reply within 3 seconds).
+async function pcAway(env, now = Date.now(), ms = 1000) {
+  if (!shellOn(env)) return null;
+  let timer;
+  try {
+    const p = await Promise.race([pcPresence(env), new Promise((_, no) => { timer = setTimeout(() => no(new Error("slow")), ms); })]);
+    if (p.online || !p.seen) return null;
+    const bots = await pcBots(env);
+    return { since: sinceWhen(p.seen, now, env.HQ_TZ || "America/New_York"), helper: !!bots && now - bots < PC_BOTS_FRESH_MS && bots > p.seen };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// What a question asked from Discord is told then, instead of "within a few minutes": Chief runs on your PC.
+const pcAwayNote = (away, what) => (away.helper
+  ? `The HQ can't reach your PC right now, though its bots are checking in. ${what} comes here at Chief's next check (every 15 minutes).`
+  : `Your PC has been offline since ${away.since}, so nothing can answer yet. ${what} comes here once it's back on.`);
 
 // Called by the cron: one phone alert when your PC has been offline for PC_OFFLINE_HOURS (3 by default,
 // "off" for none), once per time it goes offline, and not in quiet hours (it comes after them instead).
@@ -1819,9 +1947,7 @@ export async function pcWatch(env, now = Date.now()) {
   if (Number(told?.v) === p.seen) return "already told";
   const tz = env.HQ_TZ || "America/New_York";
   if (isQuiet(await quietSettings(env), now, tz)) return "quiet";
-  const day = (t) => localTime(t, tz, { year: "numeric", month: "numeric", day: "numeric" });
-  const since = localTime(p.seen, tz, day(p.seen) === day(now)
-    ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
+  const since = sinceWhen(p.seen, now, tz);
   const gone = Math.floor((now - p.seen) / 3600_000);
   const bots = await pcBots(env);
   const helperOnly = bots && now - bots < PC_BOTS_FRESH_MS && bots > p.seen; // the PC is on; its helper isn't
@@ -1834,16 +1960,173 @@ export async function pcWatch(env, now = Date.now()) {
     body: `Not connected since ${since}, so the bots on it aren't running. It may be asleep, off or without internet.`,
   };
   const sent = await pushMessage(env, { ...msg, url: "/?tab=checkup", tag: "pc" }, env.HQ_URL || "https://agent-hq.example");
+  await watchToDiscord(env, "\u{1F5A5}\uFE0F", msg.title, msg.body, "/?tab=checkup", "Open the Inbox");
   await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('pc_alerted', ?)").bind(String(p.seen)).run();
   return `sent to ${sent}`;
+}
+
+// ---------- why the PC went off (Dec 24 2026) ----------
+// "PC offline" said that it was gone, never why, and three outages in two days went unexplained (they were shut downs
+// from the Start menu). Once the PC is back, the cron asks its helper what Windows logged in between (scripts/hq_shell.py
+// why_off: it reads the System log) and says so: one quiet line in Discord, a line in the Inbox for 12 hours, and Chief
+// reads the last few (GET /api/status, outages), so a brief no longer has to guess.
+// The helper sends a kind and a "by" from fixed lists, a program's file name and an account name; this checks them
+// again and writes every sentence itself, so no words from the PC's log reach Discord, the page or Chief.
+const PC_GONE = "pc_gone"; // meta: {seen: the PC's last ping, back: when the cron first saw it online again}
+const PC_OUTAGES = "pc_outages"; // meta: the last few, newest first: [{off, on, why}]
+const OUTAGES_KEPT = 8;
+export const OUTAGE_MIN_MS = 5 * 60_000; // shorter than this isn't worth a line
+export const OUTAGE_ASK_MS = 45 * 60_000; // how long the cron keeps asking a PC that is back but doesn't answer
+export const OUTAGE_SHOWN_MS = 12 * 3600_000; // how long the Inbox shows the last one
+const OUTAGE_LEAD_MS = 90_000; // how long before the PC's last ping an event can be and still be why it left
+const WHY_KINDS = ["off", "restart", "crash", "sleep", "start"];
+const WHY_BY = ["start_menu", "desktop", "command", "sign_in_screen", "memory_test", "update", "other", "unknown"];
+const SYSTEM_ACCOUNT = /^(system|local service|network service)$/i;
+
+async function pcOutages(env) {
+  if (!env.DB) return [];
+  try {
+    const list = JSON.parse((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(PC_OUTAGES).first())?.v || "[]");
+    return Array.isArray(list) ? list.filter((o) => o && Number(o.off) > 0 && Number(o.on) > 0).map((o) => ({ off: Number(o.off), on: Number(o.on), why: clean(o.why, 500) })) : [];
+  } catch {
+    return [];
+  }
+}
+// What the helper said Windows logged, checked: only known kinds and whos, and names made of plain characters.
+export function whyEvents(raw) {
+  return (Array.isArray(raw) ? raw : []).slice(-60).map((e) => {
+    const t = Number(e?.t);
+    if (!(t > 0) || !WHY_KINDS.includes(e.kind)) return null;
+    const ev = { t, kind: e.kind };
+    if (e.kind === "off" || e.kind === "restart") {
+      ev.by = WHY_BY.includes(e.by) ? e.by : "unknown";
+      if (/^[A-Za-z0-9 ._-]{1,40}$/.test(String(e.user ?? ""))) ev.user = String(e.user);
+      if (ev.by === "other" && /^[A-Za-z0-9._-]{1,40}$/.test(String(e.exe ?? ""))) ev.exe = String(e.exe);
+    }
+    return ev;
+  }).filter(Boolean).sort((a, b) => a.t - b.t);
+}
+function downSentence(ev) {
+  if (ev.kind === "crash") return "It went down without warning: a crash, a power cut or the power button held down.";
+  if (ev.kind === "sleep") return "It went to sleep.";
+  const again = ev.kind === "restart";
+  const done = again ? "restarted" : "shut down";
+  const who = ev.user && !SYSTEM_ACCOUNT.test(ev.user) ? `, signed in as ${ev.user}` : "";
+  switch (ev.by) {
+    case "start_menu": return `It was ${done} from the Start menu${who}.`;
+    case "desktop": return `It was ${done} from the desktop${who}.`;
+    case "sign_in_screen": return `It was ${done} from the sign-in screen.`;
+    case "update": return again ? "Windows Update restarted it." : "Windows Update shut it down.";
+    case "command": return `A shutdown command ${again ? "restarted it" : "shut it down"}${who} (a script, or typed in a terminal).`;
+    case "memory_test": return "Windows Memory Diagnostic restarted it to test the memory.";
+    case "other": return `${ev.exe || "A program"} ${again ? "restarted it" : "shut it down"}${who}.`;
+    default: return `It was ${done}, and Windows' log doesn't say by what.`;
+  }
+}
+const spanText = (ms) => {
+  const min = Math.max(1, Math.round(ms / 60_000));
+  if (min < 60) return plural(min, "minute");
+  if (min >= 48 * 60) return plural(Math.round(min / 1440), "day");
+  return `${plural(Math.floor(min / 60), "hour")}${min % 60 ? ` ${plural(min % 60, "minute")}` : ""}`;
+};
+// Why it was gone from `off` to `on`. answer: the helper's {events, started}, or null when the PC didn't say.
+export function outageWhy(off, on, answer, now, tz) {
+  if (!answer) return "The HQ couldn't read Windows' log on your PC, so it can't say why.";
+  // From just before its last ping: Windows logs a shutdown, and the helper can still ping once more before it is
+  // closed. No earlier: a restart a few minutes before, which the PC came back from, isn't what took it away
+  // (your own log, Dec 23 2026: an update restart at 9:26 PM, back by 9:27, then shut down at 9:29).
+  const evs = whyEvents(answer.events).filter((e) => e.t >= off - OUTAGE_LEAD_MS && e.t <= on + 60_000);
+  const downs = evs.filter((e) => e.kind !== "start");
+  const start = evs.filter((e) => e.kind === "start").pop();
+  const out = [];
+  if (downs.length) {
+    out.push(downSentence(downs[0]));
+    if (downs.length > 1) out.push(`It went off or restarted ${downs.length - 1} more ${downs.length === 2 ? "time" : "times"} before it stayed up.`);
+  } else if (start && start.t > off + 30_000) {
+    // Windows started again after the PC's last ping, so it did go off: in a way these events don't record. (Your
+    // own log, Dec 24 2026: it started at 2:28 AM and again at 4:41 PM with no shutdown, crash or sleep between.)
+    out.push("It went off, but Windows' log doesn't say how: there is no shutdown, crash or sleep in it, only Windows starting again.");
+  } else {
+    return "Windows logged no shutdown, restart or sleep in that time, so the PC stayed on and lost its connection to the HQ: the internet dropped, or the helper stopped.";
+  }
+  // Windows started long before the helper did: the bots' tasks start when you sign in
+  const lastDown = downs.length ? downs[downs.length - 1].t : off;
+  const started = Number(answer.started);
+  if (start && start.t >= lastDown - 60_000 && started - start.t > 10 * 60_000 && started <= on + 60_000) {
+    out.push(`Windows was running again at ${sinceWhen(start.t, now, tz)}, but the bots start when you sign in, and that was ${sinceWhen(started, now, tz)}.`);
+  }
+  return out.join(" ");
+}
+async function pcWhy(env, since) {
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "why", since: since - 10 * 60_000, email: "HQ" }) });
+    const data = await res.json();
+    return data?.ok && Array.isArray(data.events) ? data : null;
+  } catch {
+    return null;
+  }
+}
+// Called by the cron. While the PC is offline it notes since when; once it is back it asks why, keeps the answer,
+// and says it in Discord without a ping (nothing needs you: it's there to read).
+export async function pcBackWatch(env, now = Date.now()) {
+  if (!shellOn(env) || !env.DB) return "off";
+  let p;
+  try {
+    p = await pcPresence(env);
+  } catch {
+    return "relay unreachable";
+  }
+  await ensureSchema(env.DB);
+  const gone = parseDetail((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(PC_GONE).first())?.v);
+  const keep = (v) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_GONE, JSON.stringify(v)).run();
+  if (!p.online) {
+    if (p.seen && Number(gone.seen) !== p.seen) await keep({ seen: p.seen });
+    return "offline";
+  }
+  const off = Number(gone.seen);
+  if (!off) return "online";
+  const sawBack = Number(gone.back) || now;
+  if (!gone.back) await keep({ seen: off, back: now });
+  const answer = await pcWhy(env, off);
+  if (!answer && now - sawBack < OUTAGE_ASK_MS) return "back, no answer yet";
+  await env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(PC_GONE).run();
+  const linked = Number(answer?.linked);
+  const on = linked > off && linked <= now ? linked : sawBack; // when its helper reconnected, if it says
+  if (on - off < OUTAGE_MIN_MS) return "too short";
+  const tz = env.HQ_TZ || "America/New_York";
+  const why = outageWhy(off, on, answer, now, tz);
+  const list = [{ off, on, why }, ...(await pcOutages(env)).filter((o) => o.off !== off)].slice(0, OUTAGES_KEPT);
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_OUTAGES, JSON.stringify(list)).run();
+  await watchToDiscord(env, "\u{1F5A5}\uFE0F", "Your PC is back",
+    `Off from ${sinceWhen(off, now, tz)} to ${sinceWhen(on, now, tz)} (${spanText(on - off)}). ${why}`, "/?tab=checkup", "Open the Inbox", true);
+  return "told";
 }
 
 // The run a scheduled bot said was next (its check-in's next_run), if it came and went with no
 // check-in: 30 minutes' grace, and never while the bot is working. The page uses the same rule.
 const MISSED_GRACE_MS = 30 * 60_000;
-export function missedRun(a, detail, now, env = {}) {
+// A bot whose scheduled task was still running on the PC when its run came due hasn't stopped (missedWatch asks the
+// PC, and notes it on the desk as detail.alive). Some bots run quiet jobs between reports: the GoodPicks scheduler
+// does, and that sent a false "missed its run" alert most hours (Dec 19 to 24 2026). Such a bot counts as missed only
+// once it has stayed silent this long past its run time.
+export const RUNNING_GRACE_MS = 3 * 3600_000;
+// How late a run is when missedWatch first asks the PC about it: early enough (the cron comes every 15 minutes) that a
+// bot whose task is running is noted before MISSED_GRACE_MS is up, so no screen calls its run missed in between.
+const LATE_ASK_MS = 5 * 60_000;
+export function missedRun(a, detail, now, env = {}, grace = MISSED_GRACE_MS) {
   const next = Number(detail?.nextRun);
-  return next > 0 && now > next + MISSED_GRACE_MS && a.updated_at < next && liveState(a, now, env) !== "working" ? next : 0;
+  if (!(next > 0 && now > next + grace && a.updated_at < next && liveState(a, now, env) !== "working")) return 0;
+  return Number(detail.alive) === next && now < next + RUNNING_GRACE_MS ? 0 : next;
+}
+// The PC's "AgentHQ - ..." scheduled tasks as it lists them ({name, bots, state, ...}); null when it can't be asked.
+async function pcTaskList(env) {
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "list", email: "HQ" }) });
+    const data = await res.json();
+    return data?.ok && Array.isArray(data.tasks) ? data.tasks : null;
+  } catch {
+    return null;
+  }
 }
 
 // A scheduled bot missed a run while your PC is on, so the bot itself probably stopped (pcWatch covers
@@ -1870,20 +2153,41 @@ export async function missedWatch(env, now = Date.now()) {
     env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'missed:%'"),
   ]);
   const told = new Map(toldRows.results.map((r) => [r.k.slice(7), Number(r.v)]));
-  const missed = agentRows.results.map((a) => ({ a, next: missedRun(a, parseDetail(a.detail), now, env) }))
-    .filter((m) => m.next && parseDetail(m.a.detail).kind !== "subagent" && told.get(m.a.id) !== m.next);
-  if (!missed.length) return "none";
+  // runs that look missed, and runs a few minutes late that soon will
+  const cand = agentRows.results.map((a) => ({ a, d: parseDetail(a.detail) }))
+    .map((m) => ({ ...m, next: missedRun(m.a, m.d, now, env, LATE_ASK_MS) }))
+    .filter((m) => m.next && m.d.kind !== "subagent" && told.get(m.a.id) !== m.next);
+  if (!cand.length) return "none";
+  // Before saying a bot stopped, ask the PC. A task that's still running hasn't: that's noted on the desk
+  // (detail.alive), so no screen calls the run missed, and there's no alert unless it then stays silent for
+  // RUNNING_GRACE_MS. A PC that doesn't answer, or an older helper: the alert goes out, as it always did.
+  const tasks = await pcTaskList(env);
+  const taskOf = (m) => tasks?.find((t) => (Array.isArray(t.bots) ? t.bots : [t.bot]).includes(m.a.name)) || null;
+  const running = (m) => taskOf(m)?.state === "Running";
+  const alive = cand.filter((m) => Number(m.d.alive) !== m.next && running(m));
+  if (alive.length) {
+    await env.DB.batch(alive.map((m) => env.DB.prepare("UPDATE agents SET detail = json_set(detail, '$.alive', ?) WHERE id = ? AND json_valid(detail)")
+      .bind(m.next, m.a.id)));
+  }
+  const missed = cand.filter((m) => !alive.includes(m) && missedRun(m.a, m.d, now, env)); // the 30 minutes are up
+  if (!missed.length) return alive.length ? "running" : "none";
   const tz = env.HQ_TZ || "America/New_York";
   if (isQuiet(await quietSettings(env), now, tz)) return "quiet";
   const at = (t) => localTime(t, tz, { hour: "numeric", minute: "2-digit" });
   const one = missed.length === 1 ? missed[0] : null;
-  const sent = await pushMessage(env, {
-    title: one ? `${one.a.name} missed its ${at(one.next)} run` : `${missed.length} bots missed a run`,
-    body: (one ? "" : `${missed.map((m) => m.a.name).join(", ")}. `)
-      + "Your PC is on, so it has probably stopped. Tap to restart it from your phone.",
-    url: one ? `/approve.html?agent=${encodeURIComponent(one.a.id)}` : "/approve.html", // Restart from the approval page
-    tag: "missed",
-  }, env.HQ_URL || "https://agent-hq.example");
+  const stuck = missed.filter(running); // still running, and silent past RUNNING_GRACE_MS
+  const title = one ? `${one.a.name} missed its ${at(one.next)} run` : `${missed.length} bots missed a run`;
+  const names = one ? "" : `${missed.map((m) => m.a.name).join(", ")}. `;
+  const why = one && stuck.length ? "It's still running on your PC but hasn't reported for hours, so it's probably stuck."
+    : `Your PC is on, so ${one ? "it has" : "they have"} probably stopped${stuck.length ? " or got stuck" : ""}.`;
+  const path = one ? `/approve.html?agent=${encodeURIComponent(one.a.id)}` : "/approve.html"; // Restart from the approval page
+  const sent = await pushMessage(env, { title, body: `${names}${why} Tap to restart ${one ? "it" : "them"} from your phone.`, url: path, tag: "missed" },
+    env.HQ_URL || "https://agent-hq.example");
+  // In Discord, Restart is on the alert too when it's one bot whose task is on the /run list. It asks first, like /run.
+  const task = one ? taskOf(one)?.name : "";
+  const extra = task && discordTasks(env).includes(task) ? [pressable("Restart", `ask:restart:${task}`)] : [];
+  await watchToDiscord(env, "\u23F0", title, `${names}${why} Restart ${one ? "it" : "them"} ${extra.length ? "here or " : ""}from the HQ.`,
+    path, "Open to restart", false, extra);
   await env.DB.batch(missed.map((m) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(`missed:${m.a.id}`, String(m.next))));
   return `sent to ${sent}`;
 }
@@ -1945,6 +2249,10 @@ export async function outputWatch(env, now = Date.now()) {
     url: "/?tab=checkup",
     tag: "output",
   }, env.HQ_URL || "https://agent-hq.example");
+  const which = one ? "" : `${empty.map((m) => `${m.a.name} (no ${m.n.what} in ${m.n.days} days)`).join(", ")}. `;
+  await watchToDiscord(env, "\u{1F4ED}", one ? `${one.a.name} has made no ${one.n.what} in ${one.n.days} days` : `${empty.length} bots are running but producing nothing`,
+    `${which}${one ? "It keeps" : "They keep"} running and checking in, so something upstream is probably blocking ${one ? "it" : "them"}.`,
+    "/?tab=checkup", "Open the Inbox");
   await env.DB.batch(empty.map((m) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(`nooutput:${m.a.id}`, String(m.n.from))));
   return `sent to ${sent}`;
 }
@@ -2143,9 +2451,13 @@ async function usageRoute(request, env, url) {
 
 // ---------- daily spending limits ----------
 // A limit is US dollars a day at API prices (Claude Code's cost counter), per desk, per day in HQ_TZ.
-// It is kept by desk id, so it outlives the desk. Passing it never stops a bot: you get one phone alert
-// per bot per day, a line in its terminal, an Inbox item and a line in the next morning summary.
+// It is kept by desk id, so it outlives the desk. Passing it gets you one phone alert per bot per day, a line in
+// its terminal, an Inbox item and a line in the next morning summary.
 // DAILY_LIMIT_USD (off unless set) is the limit for desks that have none of their own.
+// Passing it doesn't stop a bot unless you tick "Stop it at the limit" on its card (Dec 24 2026; meta limitstop:<id>).
+// Then a bot that scripts/bot.py runs asks the HQ before each run and every minute of it (limitState, through the
+// read route), doesn't start once it is past the limit, and ends Claude Code part-way when a run passes it. The bot
+// stops itself: the HQ only answers. It can't stop a Claude Code session you are typing in.
 
 const ASK_ITEMS = 25;
 const askUrl = (u) => {
@@ -2218,6 +2530,7 @@ async function seenDesk(env, id, now, why) {
     env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(id, a.name, message, now),
   ]);
   await addLog(env.DB, [{ a: id, k: "end", t: why }], now);
+  await settleAlert(env, id, now).catch(() => "none");
   return { ok: true, status: "idle", message };
 }
 
@@ -2301,6 +2614,7 @@ async function snoozeDesk(env, a, choice, now, why) {
     env.DB.prepare("INSERT INTO events (agent_id, name, status, message, ts) VALUES (?, ?, 'idle', ?, ?)").bind(id, a.name, message, now),
   ]);
   await addLog(env.DB, [{ a: id, k: "end", t: `${why} ${message}` }], now);
+  await settleAlert(env, id, now).catch(() => "none");
   return { ok: true, status: "idle", message, snooze: detail.snooze };
 }
 
@@ -2352,6 +2666,22 @@ export function defaultLimit(env) {
 }
 const usd = (v) => `$${Number(v).toFixed(2)}`;
 const limitKey = (id, day) => `limit:${id}:${day}`;
+const LIMIT_STOP = "limitstop:"; // meta limitstop:<desk id>: "Stop it at the limit" is on for that desk
+const limitStopOn = async (env, id) => !!(await env.DB.prepare("SELECT 1 AS x FROM meta WHERE k = ?").bind(LIMIT_STOP + id).first());
+// Where a desk stands today: {limit, spent, stop, reason}. stop: it has passed its limit and is set to stop there.
+export async function limitState(env, id, now = Date.now()) {
+  const [limRow, spentRow, stopRow] = await env.DB.batch([
+    env.DB.prepare("SELECT daily_usd FROM limits WHERE agent_id = ?").bind(id),
+    env.DB.prepare("SELECT SUM(t.amount) AS spent FROM token_usage t JOIN sessions s ON s.session_id = t.session_id WHERE t.day = ? AND t.kind = 'cost' AND s.agent_id = ?")
+      .bind(dayKey(now), id),
+    env.DB.prepare("SELECT 1 AS x FROM meta WHERE k = ?").bind(LIMIT_STOP + id),
+  ]);
+  const limit = Number(limRow.results[0]?.daily_usd ?? defaultLimit(env)) || null;
+  const spent = Math.round((Number(spentRow.results[0]?.spent) || 0) * 100) / 100;
+  const stop = !!limit && spent >= limit && stopRow.results.length > 0;
+  return { limit, spent, stop,
+    reason: stop ? `Stopped at today's ${usd(limit)} limit: ${usd(spent)} so far at API prices. It runs again tomorrow, or raise the limit on its card.` : "" };
+}
 
 // POST /api/limits/:id  {daily_usd: 5 | null}
 async function setLimit(request, env, url, id) {
@@ -2367,8 +2697,19 @@ async function setLimit(request, env, url, id) {
   const raw = body?.daily_usd;
   const now = Date.now();
   const clearToday = env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(limitKey(id, dayKey(now)));
+  // "stop": true | false turns "Stop it at the limit" on or off for this desk, with or without a new amount
+  const hasStop = typeof body?.stop === "boolean";
+  const setStop = () => (body.stop
+    ? env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, '1')").bind(LIMIT_STOP + id)
+    : env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(LIMIT_STOP + id));
+  if (hasStop && !(body && "daily_usd" in body)) {
+    await setStop().run();
+    return json({ ok: true, stop: body.stop });
+  }
   if (raw === null || raw === "" || raw === undefined) {
-    await env.DB.batch([env.DB.prepare("DELETE FROM limits WHERE agent_id = ?").bind(id), clearToday]);
+    // no limit of its own: nothing of its own to stop at either
+    await env.DB.batch([env.DB.prepare("DELETE FROM limits WHERE agent_id = ?").bind(id), clearToday,
+      env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(LIMIT_STOP + id)]);
     return json({ ok: true, limit: null });
   }
   const value = Math.round(Number(raw) * 100) / 100;
@@ -2381,8 +2722,9 @@ async function setLimit(request, env, url, id) {
       "INSERT INTO limits (agent_id, daily_usd, updated) VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET daily_usd = excluded.daily_usd, updated = excluded.updated"
     ).bind(id, value, now),
     clearToday,
+    ...(hasStop ? [setStop()] : []),
   ]);
-  return json({ ok: true, limit: value });
+  return json({ ok: true, limit: value, ...(hasStop ? { stop: body.stop } : {}) });
 }
 
 // After an OTLP export: the desks behind these sessions that are now at or over today's limit.
@@ -2411,14 +2753,23 @@ export async function checkLimits(env, sessionIds, now = Date.now(), origin = ""
     const res = await env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)")
       .bind(limitKey(r.id, day), JSON.stringify({ spent, limit, ts: now, name })).run();
     if (!res.meta?.changes) continue; // already reported today
-    passed.push({ id: r.id, name, spent, limit });
-    await addLog(env.DB, [{ a: r.id, k: "note", t: `Passed today's ${usd(limit)} limit: ${usd(spent)} at API prices. It keeps running.` }], now);
+    // with "Stop it at the limit" on, the bot ends its own run at its next look (within a minute or two)
+    const stops = await limitStopOn(env, r.id);
+    const then = stops ? "Stop it at the limit is on: its run ends within a minute or two, and it won't start again today."
+      : "It keeps running: stop it from its session if you want.";
+    passed.push({ id: r.id, name, spent, limit, ...(stops ? { stop: true } : {}) });
+    await addLog(env.DB, [{ a: r.id, k: "note", t: `Passed today's ${usd(limit)} limit: ${usd(spent)} at API prices. ${stops ? "It stops at the limit." : "It keeps running."}` }], now);
     await pushMessage(env, {
       title: clean(`${name} passed its daily limit`, 80),
-      body: clean(`${usd(spent)} today at API prices (limit ${usd(limit)}). It keeps running: stop it from its session if you want.`, 180),
+      body: clean(`${usd(spent)} today at API prices (limit ${usd(limit)}). ${then}`, 180),
       url: `/?agent=${encodeURIComponent(r.id)}`,
       tag: `limit-${r.id}`,
     }, origin).catch((err) => console.error("limit push", err));
+    // in Discord too (Dec 24 2026), without the buzz in quiet hours: the phone's push isn't held either
+    const hush = isQuiet(await quietSettings(env), now, env.HQ_TZ || "America/New_York");
+    await watchToDiscord(env, "\u{1F4B8}", `${name} passed its daily limit`,
+      `${usd(spent)} today at API prices (limit ${usd(limit)}). ${then}`,
+      `/?agent=${encodeURIComponent(r.id)}`, "Open", hush).catch(() => false);
   }
   return passed;
 }
@@ -2512,7 +2863,7 @@ export async function buildSummary(env, now = Date.now()) {
   const [agentRows, eventRows, reportRows] = await env.DB.batch([
     env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents ORDER BY grp, name"),
     env.DB.prepare("SELECT agent_id, status, message, ts FROM events WHERE ts >= ? ORDER BY id DESC LIMIT 500").bind(since),
-    env.DB.prepare("SELECT id, agent_id, ts, title FROM reports WHERE ts >= ? ORDER BY id DESC LIMIT 20").bind(since),
+    env.DB.prepare("SELECT id, agent_id, ts, title FROM reports WHERE ts >= ? ORDER BY id DESC LIMIT 100").bind(since),
   ]);
   const agents = agentRows.results
     .map((a) => ({ ...a, detail: parseDetail(a.detail), state: liveState(a, now, env) }))
@@ -2525,7 +2876,11 @@ export async function buildSummary(env, now = Date.now()) {
   const needs = needy.map((a) => `- **${a.name}** ${a.state === "error" ? "stopped with an error" : "is waiting on you"}${msg(a.message)}`);
 
   // same rule as the page: the next run came and went (30 min grace) with no check-in
-  const missed = agents.filter((a) => missedRun(a, a.detail, now, env)).map((a) => `- **${a.name}** missed its ${when(Number(a.detail.nextRun))} run. It catches up the next time you log on.`);
+  // several bots missing a run at once is one event (the PC was off, usually): one line, not one a bot (Dec 24 2026)
+  const missedBots = agents.filter((a) => missedRun(a, a.detail, now, env));
+  const missed = missedBots.length > 2
+    ? [`- **${missedBots.length} bots missed a run** since ${when(Math.min(...missedBots.map((a) => Number(a.detail.nextRun))))}: ${missedBots.map((a) => a.name).join(", ")}. They catch up the next time you log on.`]
+    : missedBots.map((a) => `- **${a.name}** missed its ${when(Number(a.detail.nextRun))} run. It catches up the next time you log on.`);
   // same rule as the page: still running, nothing produced for its "days"
   const empty = agents.map((a) => ({ a, n: noOutput(a, a.detail, now) })).filter((m) => m.n)
     .map((m) => `- **${m.a.name}** has made no ${m.n.what} in ${m.n.days} days (last ${when(m.n.from)}). It keeps running, so something upstream is probably blocking it.`);
@@ -2559,9 +2914,10 @@ export async function buildSummary(env, now = Date.now()) {
     return `- **${name}** passed its ${usd(v.limit || 0)} daily limit ${when} (${usd(v.spent || 0)} at API prices).`;
   });
 
-  const reports = reportRows.results.filter((r) => byId.has(r.agent_id)).map((r) => ({
+  const allReports = reportRows.results.filter((r) => byId.has(r.agent_id)).map((r) => ({
     id: r.id, agentId: r.agent_id, name: byId.get(r.agent_id).name, title: r.title, ts: r.ts,
   }));
+  const reports = allReports.slice(0, 20); // the page lists these, each with its link
 
   const day = localTime(now, tz, { weekday: "long", month: "long", day: "numeric" });
   const sinceText = localTime(since, tz, { weekday: "short", hour: "numeric", minute: "2-digit" });
@@ -2572,7 +2928,11 @@ export async function buildSummary(env, now = Date.now()) {
   if (overLimit.length) sections.push({ heading: "Spending limits", lines: overLimit });
   sections.push({ heading: `Since ${sinceText}`, lines: overnight.length ? overnight : ["- No bot finished a run."] });
   if (reports.length) {
-    sections.push({ heading: "New reports", lines: reports.map((r) => `- **${r.name}**: ${clean(r.title, 120)} (${when(r.ts)})`) });
+    // one line a bot (Dec 24 2026: a scanner files ten a night): its newest report, and how many there were
+    const per = new Map();
+    for (const r of allReports) per.set(r.agentId, [...(per.get(r.agentId) || []), r]); // newest first
+    sections.push({ heading: "New reports", lines: [...per.values()].map((rs) =>
+      `- **${rs[0].name}**: ${rs.length > 1 ? `${rs.length} reports. Latest: ` : ""}${clean(rs[0].title, 120)} (${when(rs[0].ts)})`) });
   }
   // once a week (REVIEW_DAY, Friday by default): the 14-day bot review
   if (localTime(now, tz, { weekday: "long" }) === (env.REVIEW_DAY || "Friday")) {
@@ -2605,15 +2965,15 @@ export async function buildSummary(env, now = Date.now()) {
   }
   const healthy = agents.length - needs.length;
   const headline = needs.length || missed.length || empty.length
-    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missed.length, "missed run") : "",
+    ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missedBots.length, "missed run") : "",
       empty.length ? `${empty.length} producing nothing` : ""].filter(Boolean).join(", ")
     : `All quiet: ${plural(healthy, "bot")} healthy`;
-  const counts = { needs: needs.length, missed: missed.length, empty: empty.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length };
+  const counts = { needs: needs.length, missed: missedBots.length, empty: empty.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length };
   // names for the phone: who's waiting, who broke, who missed a run
   const names = {
     waiting: needy.filter((a) => a.state === "needs_approval").map((a) => a.name),
     errors: needy.filter((a) => a.state === "error").map((a) => a.name),
-    missed: missed.map((l) => (l.match(/\*\*(.+?)\*\*/) || [])[1]).filter(Boolean),
+    missed: missedBots.map((a) => a.name),
     empty: empty.map((l) => (l.match(/\*\*(.+?)\*\*/) || [])[1]).filter(Boolean),
   };
   const markdown = [`# Morning summary, ${day}`, "", `${headline}.`, ""]
@@ -2752,7 +3112,205 @@ export async function sendAlert(env, rec, origin, now = Date.now()) {
     if (isQuiet(await quietSettings(env), now, env.HQ_TZ || "America/New_York")) return false;
   }
   const acts = [...(rec.ask?.items || []), ...(rec.list?.items || [])].some((it) => it?.a); // picks, applications
-  return postDiscord(env, alertPost(rec, `${env.HQ_URL || origin}${deskPath(rec)}`, { canSeen: !acts }));
+  const msg = alertPost(rec, `${env.HQ_URL || origin}${deskPath(rec)}`, { canSeen: !acts, ping: me(env) });
+  const track = !!rec.id && !!env.DB;
+  if (track) await settleAlert(env, rec.id, now, true).catch(() => "none"); // this desk's last alert gives way to this one
+  const res = await discordSend(env, msg, { room: rec.grp, as: rec.name });
+  if (track && res.ok && res.id) {
+    await keepAlert(env, rec.id, { m: res.id, c: res.channel, h: res.hook || "", s: rec.status, x: msg.content, b: msg.components, t: now }).catch(() => {});
+  }
+  return res.ok;
+}
+
+// ---------- an alert that's been dealt with says so in Discord (Dec 24 2026) ----------
+// The HQ keeps where each desk's latest alert is (meta, discord_alert:<desk>: {m: the message, c: its channel, h: the
+// webhook that posted it, s: the status it told you of, x: its text, b: its buttons, t: when}). Once the desk is no
+// longer in that state (you approved its last pick, marked it seen or snoozed it in the HQ, the bot moved on, it went
+// idle after STICKY_HOURS, the desk left), the message gets a line saying so and keeps only its link buttons, as a
+// button pressed in Discord does. Looked at when you act in the HQ, when a new alert goes out, and by the cron for
+// the rest. Only for alerts from the bot or its webhooks: a plain webhook can't say which message it made.
+const ALERT_KEPT_MS = 3 * 86400_000; // how long the cron keeps trying a message Discord won't let it change
+const alertKey = (id) => `discord_alert:${id}`;
+async function alertAt(env, id) {
+  try {
+    return JSON.parse((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(alertKey(id)).first())?.v || "null");
+  } catch {
+    return null;
+  }
+}
+const keepAlert = (env, id, at) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(alertKey(id), JSON.stringify(at)).run();
+const forgetAlert = (env, id) => env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(alertKey(id)).run();
+
+// What the alert's message says now, or "" while the desk is still as the alert said.
+function settledNote(a, at, now, env) {
+  if (!a) return "That desk isn't in the office any more";
+  if (liveState(a, now, env) === at.s) return "";
+  const until = Number(parseDetail(a.detail).snooze?.until);
+  if (at.s === "needs_approval" && until > now) {
+    return `Snoozed: it comes back at ${localTime(until, env.HQ_TZ || "America/New_York", { hour: "numeric", minute: "2-digit" })}`;
+  }
+  return at.s === "needs_approval" ? "It isn't waiting on you any more" : at.s === "error" ? "It isn't stopped any more" : "It has moved on";
+}
+
+// "none" (no alert kept for this desk), "same" (the desk is still as it said), "changed", "gone" (the message can't
+// be changed any more) or "later" (Discord didn't take it: the cron asks again). replaced: a new alert for this desk
+// is about to go out, so this one steps back whatever the desk's state.
+export async function settleAlert(env, id, now = Date.now(), replaced = false) {
+  if (!env.DB || !botReady(env)) return "none";
+  const at = await alertAt(env, id);
+  if (!at) return "none";
+  const a = await env.DB.prepare("SELECT status, updated_at, detail FROM agents WHERE id = ?").bind(id).first();
+  const note = settledNote(a, at, now, env) || (replaced ? "A newer alert follows" : "");
+  if (!note) return "same";
+  const res = await editPost(env, await discordMap(env), at, doneUpdate({ content: at.x, components: at.b }, note).data);
+  if (res === "later" && !replaced && now - Number(at.t) < ALERT_KEPT_MS) return "later";
+  await forgetAlert(env, id);
+  return res === "ok" ? "changed" : "gone";
+}
+
+// Called by the cron: the alerts nothing above got to (the bot itself moved on, the desk went idle or left).
+export async function alertSweep(env, now = Date.now()) {
+  if (!env.DB || !botReady(env)) return "off";
+  await ensureSchema(env.DB);
+  const rows = (await env.DB.prepare("SELECT k FROM meta WHERE k LIKE 'discord_alert:%' LIMIT 50").all()).results;
+  let changed = 0;
+  for (const r of rows) if ((await settleAlert(env, r.k.slice(alertKey("").length), now)) === "changed") changed++;
+  return `${changed} of ${rows.length} changed`;
+}
+
+// ---------- Discord rooms ----------
+const me = (env) => (/^\d{15,22}$/.test(String(env.DISCORD_USER_ID || "")) ? String(env.DISCORD_USER_ID) : ""); // who gets pinged
+// Where things go in Discord (src/discord.js has the how): each room's channel, as the bot that wrote it.
+async function discordMap(env) {
+  if (!env.DB || !botReady(env)) return {};
+  try {
+    const m = JSON.parse((await env.DB.prepare("SELECT v FROM meta WHERE k = 'discord_map'").first())?.v || "{}");
+    return m && typeof m === "object" ? m : {};
+  } catch {
+    return {};
+  }
+}
+const saveDiscordMap = (env, m) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('discord_map', ?)").bind(JSON.stringify(m)).run();
+
+export async function discordPost(env, msg, where = {}) {
+  return (await discordSend(env, msg, where)).ok;
+}
+// The same, with where it landed: {ok, id: the message, channel, hook: the webhook that posted it}. For a message that's
+// changed later (an alert) or gets a thread (a long report).
+async function discordSend(env, msg, where = {}) {
+  if (!discordOn(env)) return { ok: false };
+  const m = await discordMap(env);
+  const res = await postAs(env, m, msg, where);
+  if (res.stale && m.t) await saveDiscordMap(env, { ...m, t: 0, hooks: {} }).catch(() => {}); // the cron looks again
+  return res;
+}
+
+// GoodPicks's desks list picks before you've reviewed them, so only these of its reports go to Discord (a pick you
+// approve goes there from Approve). Chief's question runs aren't news: its answers go where they were asked.
+export const GOODPICKS_TO_DISCORD = new Set(["goodpicks-model", "team-models", "odds-budget"]);
+export const reportToDiscord = (id, room) => id !== "chief-asks" && (String(room) !== "GoodPicks" || GOODPICKS_TO_DISCORD.has(id));
+
+// once a day (half past SUMMARY_HOUR): these desks' own line in their room, as a result (Money's P&L)
+export const DAILY_TO_DISCORD = ["money"];
+
+// Every 15 minutes: a channel and a webhook for each room, the slash commands, and the daily lines.
+export async function discordCron(env, now = Date.now()) {
+  if (!env.DB || !botReady(env)) return "off";
+  await ensureSchema(env.DB);
+  const rooms = (await env.DB.prepare(
+    "SELECT grp, MIN(id) AS id FROM agents WHERE json_extract(detail, '$.kind') IS NOT 'subagent' GROUP BY grp ORDER BY grp"
+  ).all()).results.map((r) => r.grp);
+  let m = await discordMap(env);
+  const before = JSON.stringify(m);
+  m = await provision(env, rooms, m, now);
+  m = await registerCommands(env, m);
+  if (JSON.stringify(m) !== before) await saveDiscordMap(env, m);
+  // the daily lines
+  const tz = env.HQ_TZ || "America/New_York";
+  const p = localParts(now, tz);
+  const day = `${p.year}-${p.month}-${p.day}`;
+  if (Number(p.hour) % 24 === num(env.SUMMARY_HOUR, 8) && Number(p.minute) >= 30) {
+    const done = (await env.DB.prepare("SELECT v FROM meta WHERE k = 'discord_daily'").first())?.v;
+    if (done !== day) {
+      await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('discord_daily', ?)").bind(day).run();
+      const base = env.HQ_URL || "https://agent-hq.example";
+      // the morning digest (the HQ's morning summary) in the main channel; it buzzes only when something waits on you
+      const sum = await buildSummary(env, now).catch(() => null);
+      if (sum) {
+        await discordPost(env, digestPost(sum.title, briefText(sum.markdown), `${base}/?summary=1`, sum.counts?.needs ? me(env) : ""),
+          { as: "Morning summary" });
+      }
+      for (const id of DAILY_TO_DISCORD) {
+        const a = await env.DB.prepare("SELECT id, name, grp, message FROM agents WHERE id = ?").bind(id).first();
+        if (!a?.message) continue;
+        await discordPost(env, { content: `\u{1F4C8} **${plain(a.name, 60)}** today\n${plain(a.message, 300)}`, url: `${base}/?agent=${id}`, silent: true,
+          components: [{ type: 1, components: [{ type: 2, style: 5, label: "Open", url: `${base}/?agent=${id}` }] }] }, { room: a.grp, as: a.name });
+      }
+    }
+  }
+  return `${Object.keys(m.channels || {}).length} room channels, ${Object.keys(m.hooks || {}).length} webhooks`;
+}
+
+// ---------- a video set to go public (My Channel's schedule command) ----------
+// A check-in's "publish": {video, at, title} says YouTube will make that video public at `at`. From then, every 15
+// minutes, the cron asks YouTube's oEmbed (it answers only for a video anyone can watch) and pings you in Discord when
+// it's live, in the bot's room as the bot. Still not public 3 hours later: one ping to check YouTube Studio. After two
+// days it stops watching. Nothing here changes anything on YouTube.
+const PUBLISH_LATE_MS = 3 * 3600_000;
+const PUBLISH_GIVE_UP_MS = 2 * 86400_000;
+const studioLink = (video) => ({ type: 2, style: 5, label: "YouTube Studio", url: `https://studio.youtube.com/video/${video}/edit` });
+
+export function cleanPublish(p, now = Date.now()) {
+  if (!p || typeof p !== "object") return null;
+  const video = String(p.video || "");
+  const at = Number(p.at);
+  if (!/^[A-Za-z0-9_-]{11}$/.test(video) || !Number.isFinite(at) || at < now - 86400_000 || at > now + 60 * 86400_000) return null;
+  return { video, at: Math.round(at), title: clean(p.title, 120) || "A video" };
+}
+
+function publishScheduledPost(env, rec, pub) {
+  const when = localTime(pub.at, env.HQ_TZ || "America/New_York",
+    { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+  return discordPost(env, {
+    content: `\u{1F4C5} **${plain(rec.name, 60)}** scheduled ${plain(pub.title, 150)}\nIt goes public ${when}. You'll get a ping here when it's live.`,
+    silent: true, components: [{ type: 1, components: [studioLink(pub.video)] }],
+  }, { room: rec.grp, as: rec.name });
+}
+
+export async function publishWatch(env, now = Date.now()) {
+  if (!env.DB) return 0;
+  await ensureSchema(env.DB);
+  const rows = (await env.DB.prepare("SELECT k, v FROM meta WHERE k LIKE 'yt_publish:%'").all()).results;
+  const drop = (k) => env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(k).run();
+  let live = 0;
+  for (const r of rows) {
+    let w = null;
+    try { w = JSON.parse(r.v); } catch { /* a bad row goes */ }
+    if (!w?.video || !Number.isFinite(w.at)) { await drop(r.k); continue; }
+    if (now < w.at) continue;
+    const watch = `https://www.youtube.com/watch?v=${w.video}`;
+    const res = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(watch)}`).catch(() => null);
+    const ping = isQuiet(await quietSettings(env), now, env.HQ_TZ || "America/New_York") ? "" : me(env);
+    const say = (content, button) => discordPost(env, {
+      content: `${ping ? `<@${ping}> ` : ""}${content}`, ...(ping ? { ping } : { silent: true }),
+      components: [{ type: 1, components: [button] }],
+    }, { room: w.grp, as: w.name });
+    if (res?.ok) {
+      live++;
+      await drop(r.k);
+      await upsert(env.DB, { id: w.id, name: w.name, grp: w.grp, system: "Python", status: "answered",
+        message: `Live on YouTube: ${w.title}`.slice(0, 140), info: {} }, now, false);
+      await say(`\u{1F3AC} **${plain(w.name, 60)}**: ${plain(w.title, 150)} is live on YouTube\nhttps://youtu.be/${w.video}`,
+        { type: 2, style: 5, label: "Watch on YouTube", url: `https://youtu.be/${w.video}` });
+    } else if (now > w.at + PUBLISH_GIVE_UP_MS) {
+      await drop(r.k);
+    } else if (now > w.at + PUBLISH_LATE_MS && !w.late) {
+      await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(r.k, JSON.stringify({ ...w, late: true })).run();
+      await say(`\u26A0\uFE0F **${plain(w.name, 60)}**: ${plain(w.title, 150)} was set to go public ${Math.round((now - w.at) / 3600_000)} hours ago, `
+        + "but YouTube still doesn't show it to everyone. Check it in YouTube Studio.", studioLink(w.video));
+    }
+  }
+  return live;
 }
 
 // ---------- Discord: what you can do from there ----------
@@ -2773,48 +3331,336 @@ async function discordRoute(request, env, url, ctx) {
   let i;
   try { i = JSON.parse(raw); } catch { return json({ error: "Body must be JSON." }, 400); }
   if (i?.type === 1) return json({ type: 1 }); // Discord checking the endpoint
-  if (userOf(i) !== String(env.DISCORD_USER_ID)) return json(reply("This bot only answers its owner."));
+  if (userOf(i) !== String(env.DISCORD_USER_ID)) {
+    return json(i?.type === 4 ? { type: 8, data: { choices: [] } } : reply("This bot only answers its owner."));
+  }
   await ensureSchema(env.DB);
   const now = Date.now();
   const base = env.HQ_URL || url.origin;
+  const where = /^\d{15,22}$/.test(String(i.channel_id || "")) ? String(i.channel_id) : "";
+  // where the answer goes, and under whose name: {c: channel, as: the bot asked (else Chief), room, q: as you typed it}
+  const remember = (askId, extra = {}) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
+    .bind(`discord_ask:${askId}`, JSON.stringify({ c: where, ...extra })).run();
+  // the answer goes in a thread under the question (or the alert), so the channel stays readable: made in the background,
+  // since Discord wants a reply within 3 seconds; without Create Public Threads the answer just goes in the channel
+  const threadFor = (askId, messageId, name) => background(ctx, (async () => {
+    if (!where) return;
+    let mid = /^\d{15,22}$/.test(String(messageId || "")) ? String(messageId) : "";
+    for (let tries = 0; !mid && i.token && tries < 3; tries++) {
+      await new Promise((r) => setTimeout(r, 1500)); // the reply is posted once this request has answered
+      mid = await originalId(i.application_id, i.token);
+    }
+    const t = await startThread(env, where, mid, name);
+    if (!t) return;
+    const k = `discord_ask:${askId}`;
+    const cur = (await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first())?.v;
+    if (!cur) return; // already answered
+    let o = {};
+    try { o = JSON.parse(cur); } catch { o = { c: where }; }
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(k, JSON.stringify({ ...o, t })).run();
+  })());
+  if (i.type === 4 && i.data?.name === "run") return json({ type: 8, data: { choices: taskChoices(env, String(option(i, "task") ?? "")) } });
+  if (i.type === 4) return json({ type: 8, data: { choices: await botChoices(env, String(option(i, "bot") ?? "")) } }); // the bot names, as you type
   if (i.type === 2) {
     const cmd = String(i.data?.name || "");
     if (cmd === "status") return json(reply(await statusText(env, now, base)));
+    if (cmd === "bots") return json(reply(await botsText(env, now, base)));
+    if (cmd === "spend") return json(reply(await spendText(env, Math.min(30, Math.max(1, Math.round(Number(option(i, "days")) || 1))), now, base)));
+    if (cmd === "run") return json(card(runCard(env, String(option(i, "task") ?? ""), option(i, "action") === "restart" ? "restart" : "run")));
+    if (cmd === "next") return json(card(nextCard(await nextItems(env), 0, base)));
+    if (cmd === "report" || cmd === "log") {
+      const a = await findDesk(env, String(option(i, "bot") ?? ""));
+      if (!a) return json(reply("No bot by that name. Start typing and pick one from the list."));
+      if (cmd === "report") return json(reply(await reportText(env, a, base)));
+      return json(reply(await logText(env, a, Math.min(40, Math.max(1, Number(option(i, "lines")) || 15)), base)));
+    }
     if (cmd === "ask") {
       const q = hideSecrets(String(option(i, "question") ?? "").replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")).trim().slice(0, ASK_MAX);
       if (!q) return json(reply("Type a question after /ask."));
-      const queued = await queueAsk(env, DISCORD_NOTE + q, DISCORD_DEVICE, "", now);
+      // asked to a bot: Chief answers as that bot, from its desk, report, log and files; asked in a room's channel
+      // without one: about that room's bots
+      const typed = String(option(i, "bot") ?? "").trim();
+      const bot = typed ? await findDesk(env, typed) : null;
+      if (typed && !bot) return json(reply("No bot by that name. Start typing and pick one from the list, or leave bot empty to ask Chief."));
+      const room = bot ? "" : await roomOfChannel(env, where);
+      const about = bot ? askToBot(bot) : room ? await askInRoom(env, room) : "";
+      const queued = await queueAsk(env, DISCORD_NOTE + about + q, DISCORD_DEVICE, "", now);
       if (queued.error) return json(reply(queued.error));
+      await remember(queued.row.id, bot ? { as: bot.name, room: bot.grp, q, desk: bot.id } : { q });
+      threadFor(queued.row.id, "", bot ? `${bot.name}: ${q}` : q);
       background(ctx, startChief(env)); // Discord wants an answer within 3 seconds; the PC can take one or two
-      return json(reply(`\u{1F4AC} Asked Chief: ${q.slice(0, 300)}\n-# Its answer comes here, usually within a few minutes while your PC is on.`, { only: false }));
+      const who = bot ? plainLine(bot.name, 60) : "Chief";
+      const away = await pcAway(env, now);
+      return json(reply(`\u{1F4AC} Asked ${who}: ${plainLine(q, 300)}\n-# ${away ? pcAwayNote(away, "The answer") : "The answer comes here, usually within a few minutes while your PC is on."}`, { only: false }));
     }
     return json(reply("I don't know that command."));
   }
   if (i.type === 3) {
-    const m = /^(seen|snooze|why):([a-z0-9][a-z0-9-]{0,63})$/.exec(String(i.data?.custom_id || ""));
+    const acted = await discordAct(i, env, ctx, base); // a press on a /run or /next card
+    if (acted) return acted;
+    // Ask a follow-up, under one of Chief's answers: a box to type it in (what's typed comes back as type 5, below)
+    if (FOLLOW_UP.test(String(i.data?.custom_id || ""))) {
+      return json(modal(String(i.data.custom_id), "Ask a follow-up", "Your follow-up question", "It goes to Chief with the question and answer above"));
+    }
+    const m = /^(seen|snooze|morning|why):([a-z0-9][a-z0-9-]{0,63})$/.exec(String(i.data?.custom_id || ""));
     if (!m) return json(reply("That button doesn't do anything any more."));
     const [, act, id] = m;
     const a = await env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents WHERE id = ?").bind(id).first();
     if (!a) return json(reply("That desk isn't in the office any more."));
     const detail = parseDetail(a.detail);
+    // the alert the HQ keeps for this desk, when this button is on it: the press changes that message itself (doneUpdate),
+    // so settleAlert has nothing left to do; after Why did it fail? it has a new text to start from
+    const kept = await alertAt(env, id);
+    const onIt = !!kept && kept.m === String(i.message?.id || "");
+    const said = async (upd) => {
+      if (onIt) await keepAlert(env, id, { ...kept, x: upd.data.content, b: upd.data.components }).catch(() => {});
+      return json(upd);
+    };
     if (act === "seen") {
       if ([...(detail.ask?.items || []), ...(detail.list?.items || [])].some((it) => it?.a)) return json(reply("It lists things to approve or mark: open it in the HQ."));
+      if (onIt) await forgetAlert(env, id).catch(() => {});
       const res = await seenDesk(env, id, now, "You marked this seen from Discord");
+      if (res.error && onIt) await keepAlert(env, id, kept).catch(() => {});
       return json(res.error ? reply(res.error) : doneUpdate(i.message, res.status === "idle" ? "Marked seen" : "It isn't waiting on you any more"));
     }
-    if (act === "snooze") {
-      const res = await snoozeDesk(env, { ...a, detail }, "hour", now, "You snoozed this from Discord.");
-      return json(res.error ? reply(res.error) : doneUpdate(i.message, `Snoozed for an hour: it comes back at ${localTime(res.snooze.until, env.HQ_TZ || zone, { hour: "numeric", minute: "2-digit" })}`));
+    if (act === "snooze" || act === "morning") { // an hour, or until the next morning summary
+      if (onIt) await forgetAlert(env, id).catch(() => {});
+      const res = await snoozeDesk(env, { ...a, detail }, act === "morning" ? "morning" : "hour", now, "You snoozed this from Discord.");
+      if (res.error && onIt) await keepAlert(env, id, kept).catch(() => {});
+      return json(res.error ? reply(res.error) : doneUpdate(i.message, `${act === "morning" ? "Snoozed to morning" : "Snoozed for an hour"}: it comes back at ${localTime(res.snooze.until, env.HQ_TZ || zone, { hour: "numeric", minute: "2-digit" })}`));
     }
     // why: the same question as the card's "Why did it fail?" (the HQ writes it); one open question a bot
     const mine = await env.DB.prepare("SELECT id FROM chief_asks WHERE agent_id = ? AND status IN ('waiting', 'working')").bind(id).first();
-    if (mine) return json(doneUpdate(i.message, "Chief is already looking into it"));
+    if (mine) return said(doneUpdate(i.message, "Chief is already looking into it"));
     const queued = await queueAsk(env, whyQuestion(a, "error", now), DISCORD_DEVICE, id, now);
     if (queued.error) return json(reply(queued.error));
+    await remember(queued.row.id);
+    threadFor(queued.row.id, i.message?.id, `Why did ${a.name} fail?`);
     background(ctx, startChief(env));
-    return json(doneUpdate(i.message, "Asked Chief why. Its answer comes here."));
+    const away = await pcAway(env, now);
+    return said(doneUpdate(i.message, away ? `Asked Chief why. ${pcAwayNote(away, "Its answer")}` : "Asked Chief why. Its answer comes here."));
+  }
+  if (i.type === 5) { // typed into a box: a follow-up to one of Chief's answers (more:<the question it follows>[:<the bot asked>])
+    // Ask for a change, typed under a cover letter: to the Career agent on your PC, which changes that one letter
+    const fix = /^fix:([a-f0-9]{16})$/.exec(String(i.data?.custom_id || ""));
+    if (fix) {
+      const note = changeText(typed(i));
+      if (note.length < 3) return json(reply("Say what to change first."));
+      background(ctx, (async () => {
+        const answer = reviseAnswer(await pcTask(env, { action: "revise", key: fix[1], note }));
+        await editOriginal(i.application_id, i.token, { content: answer.ok ? `\u2713 ${plainLine(answer.note, 300)}\n-# You asked: ${plainLine(note, 300)}`
+          : `\u2717 ${plainLine(answer.error, 300)}` });
+      })());
+      return json(reply("\u23F3 Asking the Career agent on your PC\u2026"));
+    }
+    const fu = FOLLOW_UP.exec(String(i.data?.custom_id || ""));
+    const q = hideSecrets(typed(i).replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")).trim().slice(0, ASK_MAX);
+    if (!fu || !q) return json(reply("Type a question first."));
+    const before = await env.DB.prepare("SELECT q, answer FROM chief_asks WHERE id = ? AND device = ?").bind(Number(fu[1]), DISCORD_DEVICE).first();
+    const bot = fu[2] ? await findDesk(env, fu[2]) : null;
+    // asked in the answer's thread: its answer comes there too (the room's channel is the thread's parent)
+    const inThread = [10, 11, 12].includes(Number(i.channel?.type)) && /^\d{15,22}$/.test(String(i.channel?.parent_id || ""));
+    const home = inThread ? String(i.channel.parent_id) : where;
+    const room = bot ? "" : await roomOfChannel(env, home);
+    const about = bot ? askToBot(bot) : room ? await askInRoom(env, room) : "";
+    const queued = await queueAsk(env, DISCORD_NOTE + about + followUp(before) + q, DISCORD_DEVICE, "", now);
+    if (queued.error) return json(reply(queued.error));
+    await remember(queued.row.id, { ...(bot ? { as: bot.name, room: bot.grp, desk: bot.id } : {}), q, c: home, ...(inThread ? { t: where } : {}) });
+    if (!inThread) threadFor(queued.row.id, "", bot ? `${bot.name}: ${q}` : q);
+    background(ctx, startChief(env));
+    const away = await pcAway(env, now);
+    return json(reply(`\u{1F4AC} Asked ${bot ? plainLine(bot.name, 60) : "Chief"} a follow-up: ${plainLine(q, 300)}\n`
+      + `-# ${away ? pcAwayNote(away, "The answer") : "The answer comes here, usually within a few minutes while your PC is on."}`, { only: false }));
   }
   return json(reply("Nothing to do."));
+}
+
+// ---------- acting from Discord, within limits (Dec 24 2026) ----------
+// Discord could read, mark seen, snooze and ask. Now also, each for DISCORD_USER_ID only, each after a Confirm press,
+// and each checked here in code (never left to a prompt):
+//   /run   Run now or Restart, for the scheduled tasks in DISCORD_TASKS only (a short default list; "off" for none)
+//   /next  the next listed thing you can finish with one press: Mark applied (an application you submitted) or
+//          Draft application (a match). One at a time, with Skip.
+// Still only in the HQ: approving or declining picks, bets, Stop, PowerShell, and every task not on that list.
+export const DISCORD_TASKS_DEFAULT = ["AgentHQ - Job Hunter", "AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards"];
+export function discordTasks(env) {
+  const v = String(env.DISCORD_TASKS ?? "").trim();
+  if (v.toLowerCase() === "off") return [];
+  return (v ? v.split(",").map((x) => x.trim()) : DISCORD_TASKS_DEFAULT)
+    .filter((n) => /^AgentHQ - [\w .&()'-]{1,70}$/.test(n) && n !== ASK_TASK).slice(0, 25);
+}
+const taskLabel = (name) => name.replace(/^AgentHQ - /, "");
+const taskChoices = (env, typed) => discordTasks(env).filter((n) => taskLabel(n).toLowerCase().includes(typed.toLowerCase().trim()))
+  .map((n) => ({ name: taskLabel(n), value: n }));
+// a card only you see (type 4), or the same card changed in place after a press (type 7). A changed card keeps the
+// way it was posted: one only you see stays so, and the card under Chief's brief, which anyone in the room sees, isn't
+// asked to turn into one
+const card = (c, type = 4) => ({ type, data: { ...reply(c.content, { only: type !== 7 }).data, components: c.components || [] } });
+const pressable = (label, id, style = 2) => ({ type: 2, style, label, custom_id: id });
+
+function runCard(env, name, action) {
+  const can = discordTasks(env);
+  if (!can.includes(name)) {
+    return { content: `That one can't be started from Discord. ${can.length ? `These can: ${can.map(taskLabel).join(", ")}.` : "None can: DISCORD_TASKS is off."} The rest stay in the HQ.` };
+  }
+  const verb = action === "restart" ? "Restart" : "Run";
+  return { content: `${verb} **${plainLine(taskLabel(name), 70)}** on your PC now?`,
+    components: [{ type: 1, components: [pressable(`Yes, ${verb.toLowerCase()} it`, `go:${action}:${name}`, 3), pressable("Cancel", "cancel")] }] };
+}
+
+// What's listed on desks that one press can finish: applications to submit (Mark applied) first, then matches to
+// draft (Draft application). Picks are never here: approving stays in the HQ.
+export async function nextItems(env) {
+  const rows = (await env.DB.prepare("SELECT id, name, detail FROM agents ORDER BY name").all()).results;
+  const out = [];
+  for (const a of rows) {
+    const d = parseDetail(a.detail);
+    if (d.kind === "subagent") continue;
+    for (const list of [d.list, d.ask, d.side]) {
+      for (const it of Array.isArray(list?.items) ? list.items : []) {
+        if ((it?.a === "applied" || it?.a === "draft") && /^[a-f0-9]{16}$/.test(String(it.k || "")) && !out.some((x) => x.k === it.k)) {
+          out.push({ k: it.k, a: it.a, t: it.t, s: it.s || "", u: it.u || "", desk: a.name, deskId: a.id });
+        }
+      }
+    }
+  }
+  return out.sort((x, y) => (x.a === y.a ? 0 : x.a === "applied" ? -1 : 1));
+}
+function nextCard(items, n, base, done = "") {
+  const it = items[n];
+  if (!it) return { content: `${done ? `${done}\n` : ""}Nothing left on your lists.` };
+  const lines = done ? [done] : [];
+  lines.push(`**Next (${n + 1} of ${items.length}):** ${plainLine(it.t, 140)}${it.s ? ` (${plainLine(it.s, 120)})` : ""}`);
+  lines.push(`-# ${plainLine(it.desk, 40)} \u00b7 ${it.a === "applied" ? "submit it, then mark it applied" : "have its application drafted"}`);
+  const row = [{ type: 2, style: 5, label: "Open", url: /^https:\/\//.test(it.u) ? it.u : `${base}/?agent=${encodeURIComponent(it.deskId)}` },
+    pressable(it.a === "applied" ? "Mark applied" : "Draft application", `item:${it.a}:${it.k}`, 3)];
+  if (it.a === "applied") row.splice(1, 0, pressable("Read it", `read:${it.k}`)); // its cover letter, before you submit
+  if (items.length > 1) row.push(pressable("Skip", `next:${(n + 1) % items.length}`));
+  return { content: lines.join("\n"), components: [{ type: 1, components: row }] };
+}
+
+// Asks the PC, through the relay and as "Discord", to do one of those things. {ok, note?, error?}; never throws.
+async function pcTask(env, task) {
+  if (!shellOn(env)) return { ok: false, error: "The link to your PC is off, so Discord can't reach it." };
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ ...task, email: "Discord" }) });
+    return (await res.json()) || { ok: false };
+  } catch {
+    return { ok: false, error: "Your PC isn't reachable right now, so nothing changed." };
+  }
+}
+
+// After Chief's brief (Dec 24 2026): the first thing on your lists that one press can finish, on a card under the brief
+// with /next's buttons, so you don't have to ask for it. The buttons work as they do there (Mark applied asks first).
+// The card from the brief before gives way to the new one, so only the newest is live. Nothing on your lists: no card.
+const NEXT_CARD = "discord_next";
+export async function nextAfterBrief(env, base, where) {
+  try {
+    const items = await nextItems(env);
+    if (!items.length) return "nothing";
+    const c = nextCard(items, 0, base);
+    const res = await discordSend(env, { content: c.content, components: c.components, silent: true }, where);
+    if (!res.ok || !res.id) return "failed";
+    const old = parseDetail((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(NEXT_CARD).first())?.v);
+    if (old.m) await editPost(env, await discordMap(env), old, { content: "-# A newer card is under the latest brief." });
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
+      .bind(NEXT_CARD, JSON.stringify({ m: res.id, c: res.channel, h: res.hook || "" })).run();
+    return "posted";
+  } catch (err) {
+    console.error("next after brief", err);
+    return "failed";
+  }
+}
+
+// A press on one of those cards: the answer, or null when the button is something else's (an alert's, an answer's).
+// The PC can take longer than Discord's 3 seconds, so a press that acts answers "asking your PC" at once and the
+// card is changed again when the PC has answered.
+async function discordAct(i, env, ctx, base) {
+  const id = String(i.data?.custom_id || "");
+  if (id === "cancel") return json(card({ content: "Cancelled. Nothing was done." }, 7));
+  let m = /^next:(\d{1,3})$/.exec(id);
+  if (m) {
+    const items = await nextItems(env);
+    return json(card(nextCard(items, items.length ? Number(m[1]) % items.length : 0, base), 7));
+  }
+  m = /^(item|yes):(applied|draft):([a-f0-9]{16})$/.exec(id);
+  if (m) {
+    const [, step, act, key] = m;
+    const items = await nextItems(env);
+    const n = items.findIndex((x) => x.k === key && x.a === act);
+    if (n < 0) return json(card(nextCard(items, 0, base, "That one is no longer on your lists."), 7));
+    const it = items[n];
+    if (step === "item") { // first press: ask
+      return json(card({ content: act === "applied" ? `Mark **${plainLine(it.t, 140)}** applied? Do this once you've submitted it.`
+        : `Have an application drafted for **${plainLine(it.t, 140)}**?`,
+      components: [{ type: 1, components: [pressable(act === "applied" ? "Yes, mark it applied" : "Yes, draft it", `yes:${act}:${key}`, 3), pressable("Back", `next:${n}`)] }] }, 7));
+    }
+    background(ctx, (async () => {
+      const answer = await pcTask(env, { action: act, key });
+      let done = `\u2717 ${plainLine(answer.error || "Your PC didn't answer, so nothing changed.", 200)}`;
+      if (answer.ok) {
+        await dropItem(env, key, answer.note || (act === "applied" ? "Marked applied from Discord" : "Draft started from Discord"),
+          act === "applied" ? "Nothing left to mark" : "Nothing left to draft");
+        done = `\u2713 ${act === "applied" ? "Marked applied" : "Draft started"}: ${plainLine(it.t, 140)}`;
+      }
+      const left = await nextItems(env);
+      await editOriginal(i.application_id, i.token, nextCard(left, left.length ? Math.min(n, left.length - 1) : 0, base, done));
+    })());
+    return json(card({ content: `\u23F3 Asking your PC to ${act === "applied" ? "mark it applied" : "start the draft"}: ${plainLine(it.t, 140)}` }, 7));
+  }
+  // Read it: the cover letter drafted for that application, read from the PC, on a card only you see (the card it was
+  // pressed on stays as it is). A letter longer than one message goes on in the next, also only for you.
+  m = /^read:([a-f0-9]{16})$/.exec(id);
+  if (m) {
+    background(ctx, (async () => {
+      const answer = letterAnswer(await pcTask(env, { action: "letter", key: m[1] }));
+      const all = answer.ok ? pieces(`**Cover letter: ${plainLine(answer.title, 140)}**\n\n${defang(answer.text)}`, 1900)
+        : [`\u2717 ${plainLine(answer.error, 300)}`];
+      const parts = all.slice(0, 3);
+      if (all.length > 3) parts.push("-# It's longer than this. The rest is in the HQ, under Read it.");
+      // under the letter: Ask for a change (a box to type it in; what's typed comes back as a modal, below)
+      await editOriginal(i.application_id, i.token, { content: parts[0],
+        components: answer.ok ? [{ type: 1, components: [pressable("Ask for a change", `fix:${m[1]}`)] }] : [] });
+      for (const part of parts.slice(1)) await followCard(i.application_id, i.token, part);
+    })());
+    return json(card({ content: "\u23F3 Getting the cover letter from your PC\u2026" }));
+  }
+  m = /^fix:([a-f0-9]{16})$/.exec(id);
+  if (m) return json(modal(id, "Ask for a change", "What should change in this letter?", "One change, in your words. The Career agent edits it; you still submit."));
+  // Restart on a "missed its run" alert: the question /run asks, on a card only you see (the alert stays as it is)
+  m = /^ask:(run|restart):(AgentHQ - [\w .&()'-]{1,70})$/.exec(id);
+  if (m) return json(card(runCard(env, m[2], m[1])));
+  m = /^go:(run|restart):(AgentHQ - [\w .&()'-]{1,70})$/.exec(id);
+  if (m) {
+    if (!discordTasks(env).includes(m[2])) return json(card({ content: "That one can't be started from Discord." }, 7));
+    background(ctx, (async () => {
+      const answer = await pcTask(env, { action: m[1], name: m[2] });
+      // Run on a task that's already running (one that never stops, like Boards): Restart is offered, not a dead end.
+      // Told by the PC helper's own words (scripts/hq_shell.py; test/hq_shell_tasks.py holds it to them).
+      const again = !answer.ok && m[1] === "run" && /already running\.?$/.test(String(answer.error || ""));
+      await editOriginal(i.application_id, i.token, { content: answer.ok ? `\u2713 ${m[1] === "restart" ? "Restarted" : "Started"} ${plainLine(taskLabel(m[2]), 70)}.`
+        : `\u2717 ${plainLine(answer.error || "Your PC didn't answer, so nothing was started.", 200)}${again ? " Restart it instead?" : ""}`,
+      components: again ? [{ type: 1, components: [pressable("Yes, restart it", `go:restart:${m[2]}`, 3), pressable("Cancel", "cancel")] }] : [] });
+    })());
+    return json(card({ content: `\u23F3 Asking your PC to ${m[1]} ${plainLine(taskLabel(m[2]), 70)}\u2026` }, 7));
+  }
+  return null;
+}
+
+// Follow-up questions (Dec 24 2026): each /ask used to start from nothing. An answer in Discord has an "Ask a follow-up"
+// button; the follow-up goes to Chief with the question and the answer it follows (the question as you typed it,
+// without the notes the HQ put in front of it for Chief).
+const FOLLOW_UP = /^more:(\d{1,12})(?::([a-z0-9][a-z0-9-]{0,63}))?$/;
+export function followUp(before) {
+  if (!before) return "";
+  let q0 = String(before.q || "");
+  if (q0.startsWith(DISCORD_NOTE)) q0 = q0.slice(DISCORD_NOTE.length);
+  for (let k = 0; k < 3 && q0.startsWith("("); k++) { // (Asked to a bot, or in a room ….) (A follow-up … ".)
+    const end = q0.startsWith("(A follow-up.") ? q0.lastIndexOf('".) ') + 1 : q0.indexOf(".) ");
+    if (end < 1) break;
+    q0 = q0.slice(end + 3);
+  }
+  return `(A follow-up. Before this you were asked: "${clean(q0, 300)}" and you answered: "${clean(before.answer, 1500)}".) `;
 }
 
 // Start Chief's question run on the PC now (a fixed task; nothing else can be run from Discord). False if the PC is off.
@@ -2828,6 +3674,105 @@ async function startChief(env) {
   }
 }
 
+// What Chief is told about a question asked to one bot (part of the question, so the HQ's Chief tab shows it too).
+export const askToBot = (a) => `(Asked to ${clean(a.name, 60)}, in the ${clean(a.grp, 40)} room: answer as ${clean(a.name, 60)} would, `
+  + `in the first person, from its desk, its latest report, its log (chief.py log "${clean(a.name, 60)}") and its project's `
+  + "files. Say so if they don't show the answer; don't guess.) ";
+
+async function askInRoom(env, room) {
+  const names = (await env.DB.prepare("SELECT name FROM agents WHERE grp = ? ORDER BY name LIMIT 15").bind(room).all()).results.map((r) => r.name);
+  return `(Asked in the ${clean(room, 40)} room's channel, so it's about that room's bots: ${names.map((n) => clean(n, 60)).join(", ")}.) `;
+}
+
+// the room a Discord channel belongs to (the cron made it), or "" for the main channel and any other
+async function roomOfChannel(env, channel) {
+  if (!channel || channel === String(env.DISCORD_CHANNEL_ID)) return ""; // the main channel: plain Chief
+  const m = await discordMap(env);
+  const slugName = Object.entries(m.channels || {}).find(([, id]) => id === channel)?.[0];
+  if (!slugName) return "";
+  const rooms = (await env.DB.prepare("SELECT DISTINCT grp FROM agents").all()).results.map((r) => r.grp);
+  return rooms.find((g) => roomChannel(g) === slugName) || "";
+}
+
+// ---------- /bots, /report, /log (only you see the replies) ----------
+const deskRows = async (env) => (await env.DB.prepare("SELECT id, name, grp, system, status, message, updated_at, detail FROM agents ORDER BY grp, name").all())
+  .results.filter((a) => parseDetail(a.detail).kind !== "subagent");
+
+async function botChoices(env, typed) {
+  const t = typed.toLowerCase().trim();
+  return (await deskRows(env)).filter((a) => !t || a.name.toLowerCase().includes(t)).slice(0, 25)
+    .map((a) => ({ name: clean(`${a.name} (${a.grp})`, 100), value: a.id.slice(0, 100) }));
+}
+
+async function findDesk(env, v) {
+  const id = clean(v, 100);
+  if (!id) return null;
+  return (await env.DB.prepare("SELECT id, name, grp, status, message, updated_at, detail FROM agents WHERE id = ? OR lower(name) = lower(?) LIMIT 1")
+    .bind(id, id).first()) || null;
+}
+
+const STATE_ICON = { needs_approval: "\u{1F7E0}", error: "\u{1F534}", working: "\u{1F535}", answered: "\u{1F7E2}", idle: "\u26AA", no_update: "\u26AB" };
+
+async function botsText(env, now, base) {
+  const rooms = new Map();
+  for (const a of await deskRows(env)) {
+    if (!rooms.has(a.grp)) rooms.set(a.grp, []);
+    rooms.get(a.grp).push(a);
+  }
+  const out = [];
+  for (const [room, desks] of rooms) {
+    out.push(`**${plainLine(room, 40)}**`);
+    for (const a of desks.slice(0, 15)) {
+      const st = liveState(a, now, env);
+      out.push(`${STATE_ICON[st] || "\u2022"} ${plainLine(a.name, 50)}${a.message ? ` \u00b7 ${plainLine(a.message, 90)}` : ""}`);
+    }
+  }
+  out.push(`[Open the HQ](<${base}/>)`);
+  let text = out.join("\n");
+  if (text.length > 1950) text = `${text.slice(0, 1900).replace(/\n[^\n]*$/, "")}\n\u2026 [the rest in the HQ](<${base}/>)`;
+  return text || "No bots yet.";
+}
+
+async function reportText(env, a, base) {
+  const r = await env.DB.prepare("SELECT ts, title, body FROM reports WHERE agent_id = ? ORDER BY id DESC LIMIT 1").bind(a.id).first();
+  if (!r) return `${plainLine(a.name, 60)} has no report yet.`;
+  const head = `\u{1F4C4} **${plainLine(r.title, 120)}** \u00b7 <t:${Math.floor(r.ts / 1000)}:R>\n`;
+  const tail = `\n[Read it all in the HQ](<${base}/?agent=${encodeURIComponent(a.id)}>)`;
+  let body = briefText(r.body).replace(/\[([^\]\n]{0,300})\]\(\s*<?([^)\s>]{1,500})>?\s*\)/g, (_, t, u) => `${t} (<${u}>)`);
+  const room = 1990 - head.length - tail.length;
+  if (body.length > room) body = `${body.slice(0, room - 2).replace(/\n[^\n]*$/, "")}\n\u2026`;
+  return head + body + tail;
+}
+
+async function logText(env, a, n, base) {
+  const rows = (await env.DB.prepare("SELECT ts, kind, text FROM log WHERE agent_id = ? ORDER BY id DESC LIMIT ?").bind(a.id, n).all()).results.reverse();
+  if (!rows.length) return `${plainLine(a.name, 60)} has no terminal lines yet.`;
+  const tz = env.HQ_TZ || zone;
+  const lines = rows.map((r) => `${localTime(r.ts, tz, { hour: "numeric", minute: "2-digit" })}  ${clean(r.text, 160).replace(/`/g, "\u02CB")}`);
+  let body = lines.join("\n");
+  const head = `\u{1F5A5}\uFE0F **${plainLine(a.name, 60)}**, last ${rows.length} lines\n\`\`\`\n`;
+  const tail = `\n\`\`\`[The whole terminal in the HQ](<${base}/?agent=${encodeURIComponent(a.id)}>)`;
+  while (head.length + body.length + tail.length > 1990 && body.includes("\n")) body = body.slice(body.indexOf("\n") + 1);
+  return head + body.slice(-(1990 - head.length - tail.length)) + tail;
+}
+
+// /spend (Dec 24 2026): what each bot used today (or over the last `days`), most first: the Usage tab's cost column.
+async function spendText(env, days, now, base) {
+  const u = await usageReport(env, days, now);
+  const span = days === 1 ? "today" : `the last ${days} days`;
+  const link = `[Usage in the HQ](<${base}/?tab=usage>)`;
+  if (!u.tokensOn) return `**Spend** \u00b7 Token counts aren't coming in yet, so there's nothing to add up. \`python scripts\\enable_usage.py\` turns them on.\n${link}`;
+  const rows = u.rows.filter((r) => r.cost > 0).sort((a, b) => b.cost - a.cost);
+  const out = [`**Spend ${span}** \u00b7 ${usd(u.total.cost)} at API prices`];
+  for (const r of rows.slice(0, 15)) {
+    out.push(`\u2022 ${plainLine(r.name, 50)}: ${usd(r.cost)}${r.runs ? ` (${plural(r.runs, "run")})` : ""}${r.over ? ` \u00b7 past its ${usd(r.limit)} daily limit` : ""}`);
+  }
+  if (rows.length > 15) out.push(`\u2026and ${rows.length - 15} more`);
+  if (!rows.length) out.push(`Nothing spent ${span}.`);
+  out.push("-# What the tokens would cost at API prices. A Claude plan charges its plan price instead.", link);
+  return out.join("\n");
+}
+
 // /status: what's waiting on you, what stopped with an error, what's working.
 async function statusText(env, now, base) {
   const rows = (await env.DB.prepare("SELECT id, name, system, status, message, updated_at, detail FROM agents ORDER BY name").all()).results;
@@ -2837,12 +3782,38 @@ async function statusText(env, now, base) {
     const st = liveState(a, now, env);
     if (by[st]) by[st].push(a);
   }
-  const line = (a) => `\u2022 ${plainLine(a.name, 60)}${a.message ? `: ${plainLine(a.message, 120)}` : ""}`;
+  // what the lists below can't show (Dec 24 2026): a PC that's off, bots that missed a run or produce nothing
+  const away = await pcAway(env, now);
+  const desks = rows.map((a) => ({ a, d: parseDetail(a.detail) })).filter((x) => x.d.kind !== "subagent");
+  const missed = desks.filter((x) => missedRun(x.a, x.d, now, env)).map((x) => plainLine(x.a.name, 40));
+  const empty = desks.map((x) => ({ x, n: noOutput(x.a, x.d, now) })).filter((m) => m.n)
+    .map((m) => `${plainLine(m.x.a.name, 40)} (no ${plainLine(m.n.what, 30)} in ${m.n.days} days)`);
+  const trouble = [];
+  if (away) {
+    trouble.push(away.helper ? `\u{1F5A5}\uFE0F **The HQ can't reach your PC** since ${away.since}, though its bots are checking in: Run now and PowerShell won't work.`
+      : `\u{1F5A5}\uFE0F **Your PC has been offline** since ${away.since}, so the bots on it aren't running.`);
+  }
+  if (missed.length) trouble.push(`\u23F0 **Missed a run:** ${missed.slice(0, 10).join(", ")}${missed.length > 10 ? ` and ${missed.length - 10} more` : ""}`);
+  if (empty.length) trouble.push(`\u{1F4ED} **Running but producing nothing:** ${empty.slice(0, 5).join(", ")}`);
+  // a long message stops at a word, with "…", not mid-word (Dec 24 2026: "Cyberdyne - Softwar")
+  const short = (s, n) => {
+    const t = clean(s, 4 * n);
+    return t.length <= n ? t : `${t.slice(0, n).replace(/\s+\S*$/, "").replace(/[\s,;:-]+$/, "")}\u2026`;
+  };
+  const line = (a) => `\u2022 ${plainLine(a.name, 60)}${a.message ? `: ${plainLine(short(a.message, 120), 130)}` : ""}`;
   const out = [`**Agent HQ** \u00b7 ${by.needs_approval.length} waiting on you \u00b7 ${by.error.length} stopped \u00b7 ${by.working.length} working`];
+  out.push(...trouble);
   if (by.needs_approval.length) out.push("\u{1F7E0} **Waiting on you**", ...by.needs_approval.slice(0, 10).map(line));
   if (by.error.length) out.push("\u{1F534} **Stopped with an error**", ...by.error.slice(0, 10).map(line));
   if (by.working.length) out.push(`\u{1F535} **Working:** ${by.working.slice(0, 15).map((a) => plainLine(a.name, 40)).join(", ")}`);
-  if (!by.needs_approval.length && !by.error.length) out.push("Nothing needs you right now.");
+  if (!by.needs_approval.length && !by.error.length && !trouble.length) out.push("Nothing needs you right now.");
+  const fail = await lastFail(env, now); // a post Discord didn't take, even after its retry (src/discord.js)
+  if (fail) {
+    const why = fail.status === 429 ? "Discord's rate limit" : Number(fail.status) ? `Discord answered ${Number(fail.status)}` : "no answer from Discord";
+    const at = localTime(Number(fail.t), env.HQ_TZ || "America/New_York", { hour: "numeric", minute: "2-digit" });
+    out.push(`-# \u26A0\uFE0F ${fail.n > 1 ? `${Number(fail.n)} Discord posts` : "A Discord post"} didn't go through in the last day (the latest at ${at}: ${why}). `
+      + `${fail.n > 1 ? "They're" : "It's"} still in the HQ.`);
+  }
   out.push(`[Open the HQ](<${base}/>)`);
   return out.join("\n");
 }
@@ -3034,6 +4005,44 @@ async function shellPage(request, env, url) {
   return relay(env, request, { "X-HQ-Role": "page", "X-HQ-Email": gate.email });
 }
 
+// Stop all (Dec 24 2026): one press in the HQ's Menu ends every bot running on your PC right now, each with the same
+// Stop its card has (Task Scheduler's End), through the same login checks. Nothing is turned off: each one starts
+// again at its next scheduled time, or with Run now. The PowerShell helper is left alone (it is the HQ's link to the
+// PC). From the HQ only, never from Discord.
+const listNames = (names) => (names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+export async function stopAll(env, email) {
+  const ask = async (body) => (await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ ...body, email }) })).json();
+  let listed;
+  try {
+    listed = await ask({ action: "list" });
+  } catch {
+    return { ok: false, pc: false, error: "The relay isn't reachable right now, so nothing was stopped." };
+  }
+  if (!listed?.ok || !Array.isArray(listed.tasks)) {
+    return { ok: false, ...(listed?.pc === false ? { pc: false } : {}), error: clean(listed?.error, 300) || "Your PC didn't answer, so nothing was stopped." };
+  }
+  const running = listed.tasks.filter((t) => t && t.state === "Running" && t.control === true && /^AgentHQ - [\w .&()'-]{1,80}$/.test(String(t.name))).slice(0, 40);
+  const label = (t) => clean(t.name.slice("AgentHQ - ".length), 80);
+  const stopped = [];
+  const failed = [];
+  let tasks = listed.tasks;
+  for (const t of running) {
+    let res = null;
+    try {
+      res = await ask({ action: "stop", name: t.name });
+    } catch { /* counted as not stopped */ }
+    if (res?.ok) stopped.push(label(t));
+    else failed.push({ name: label(t), error: clean(res?.error, 200) || "Your PC didn't answer." });
+    if (Array.isArray(res?.tasks)) tasks = res.tasks;
+  }
+  const note = [
+    !running.length ? "Nothing was running, so nothing was stopped."
+      : stopped.length ? `Stopped ${listNames(stopped)}. Each starts again at its next scheduled time, or with Run now on its card.` : "",
+    ...failed.map((f) => `Couldn't stop ${f.name}: ${f.error}`),
+  ].filter(Boolean).join(" ");
+  return { ok: failed.length === 0, stopped, failed, note, tasks };
+}
+
 // Run now / Stop for scheduled bots, through the same relay and login checks as PowerShell.
 async function pcTasks(request, env, url) {
   const gate = await shellGate(request, env, url);
@@ -3045,8 +4054,9 @@ async function pcTasks(request, env, url) {
     const body = await request.json().catch(() => ({}));
     action = body.action;
     name = String(body.name || "");
+    if (action === "stopall") return json(await stopAll(env, gate.email));
     if (!["run", "restart", "stop", "log"].includes(action) || !/^AgentHQ - [\w .&()'-]{1,80}$/.test(name)) {
-      return json({ ok: false, error: "Send {action: run|restart|stop|log, name: 'AgentHQ - ...'}." }, 400);
+      return json({ ok: false, error: "Send {action: run|restart|stop|log, name: 'AgentHQ - ...'}, or {action: 'stopall'}." }, 400);
     }
   }
   try {
@@ -3128,6 +4138,7 @@ async function pcItem(request, env, url) {
     const answer = await res.json();
     if (answer?.ok && env.DB) {
       await ensureSchema(env.DB);
+      if (action === "pick" && decision === "approve") await approvedToDiscord(env, key, answer.note, url).catch(() => false);
       if (action === "pick") await dropItem(env, key, answer.note || (decision === "approve" ? "Approved from the HQ" : "Declined from the HQ"));
       else if (action === "draft") await dropItem(env, key, answer.note || "Draft started from the HQ", "Nothing left to draft");
       else await dropItem(env, key, answer.note || "Marked applied from the HQ", "Nothing left to mark");
@@ -3136,6 +4147,80 @@ async function pcItem(request, env, url) {
   } catch {
     return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
   }
+}
+
+// POST /api/letter {key}: Read it, next to an application waiting for you to submit (Dec 24 2026). The PC reads the
+// cover letter drafted for it (scripts/job_deadlines.py read_letter: the one .tex file its tracker row names, inside
+// the job search folder) and sends its text. Same login checks as Mark applied. Nothing is kept in the HQ.
+export const LETTER_MAX = 12_000;
+function letterAnswer(answer) {
+  if (answer?.ok && typeof answer.text === "string" && answer.text.trim()) {
+    return { ok: true, title: clean(answer.title, 160) || "Cover letter", text: answer.text.slice(0, LETTER_MAX) };
+  }
+  // a helper from before this button hands the request to its task list, which doesn't know it
+  if (answer?.error === "Unknown request.") {
+    return { ok: false, error: "The helper on your PC is older than the HQ and can't read letters yet. Restart \"AgentHQ - PowerShell helper\" (npm run ship does)." };
+  }
+  return { ok: false, ...(answer?.pc === false ? { pc: false } : {}), error: clean(answer?.error, 300) || "Your PC didn't answer." };
+}
+async function pcLetter(request, env, url) {
+  const gate = await shellGate(request, env, url);
+  if (!gate.email) return json({ ok: false, error: gate.why }, gate.status === 401 ? 401 : gate.status === 404 ? 404 : 403);
+  if (request.headers.get("Origin") !== url.origin) return json({ ok: false, error: "That page isn't the HQ." }, 403);
+  const body = await request.json().catch(() => ({}));
+  const key = String(body.key || "");
+  if (!/^[a-f0-9]{16}$/.test(key)) return json({ ok: false, error: "Send {key}." }, 400);
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "letter", key, email: gate.email }) });
+    return json(letterAnswer(await res.json()));
+  } catch {
+    return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
+  }
+}
+
+// POST /api/revise {key, note}: Ask for a change, under a cover letter you've just read (Dec 24 2026). What you typed
+// goes to the Career agent on your PC, which makes that one change to that one letter and rebuilds its PDF
+// (scripts/job_drafts.py revise: for the run it may edit that file and build it, nothing else). It never submits.
+// Same login checks as Mark applied.
+export const CHANGE_MAX = 500;
+export const changeText = (note) => hideSecrets(String(note ?? "").replace(/[\u0000-\u001f\u007f]/g, " ")).replace(/\s+/g, " ").trim().slice(0, CHANGE_MAX);
+function reviseAnswer(answer) {
+  if (answer?.ok) return { ok: true, note: clean(answer.note, 300) || "The Career agent is on it." };
+  if (answer?.error === "Unknown request.") {
+    return { ok: false, error: "The helper on your PC is older than the HQ and can't pass on changes yet. Restart \"AgentHQ - PowerShell helper\" (npm run ship does)." };
+  }
+  return { ok: false, ...(answer?.pc === false ? { pc: false } : {}), error: clean(answer?.error, 300) || "Your PC didn't answer." };
+}
+async function pcRevise(request, env, url) {
+  const gate = await shellGate(request, env, url);
+  if (!gate.email) return json({ ok: false, error: gate.why }, gate.status === 401 ? 401 : gate.status === 404 ? 404 : 403);
+  if (request.headers.get("Origin") !== url.origin) return json({ ok: false, error: "That page isn't the HQ." }, 403);
+  const body = await request.json().catch(() => ({}));
+  const key = String(body.key || "");
+  const note = changeText(body.note);
+  if (!/^[a-f0-9]{16}$/.test(key) || note.length < 3) return json({ ok: false, error: "Send {key, note}: what to change, in a few words." }, 400);
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "revise", key, note, email: gate.email }) });
+    return json(reviseAnswer(await res.json()));
+  } catch {
+    return json({ ok: false, pc: false, error: "The relay isn't reachable right now." }, 502);
+  }
+}
+
+// A pick you approved goes to Discord, in its desk's room as that desk (picks you haven't reviewed never do).
+async function approvedToDiscord(env, key, note, url) {
+  if (!discordOn(env)) return false;
+  const desk = await env.DB.prepare("SELECT id, name, grp, detail FROM agents WHERE detail LIKE ?").bind(`%"k":"${key}"%`).first();
+  if (!desk) return false;
+  const d = parseDetail(desk.detail);
+  const it = [...(d.ask?.items || []), ...(d.list?.items || [])].find((x) => x?.k === key);
+  if (!it) return false;
+  const base = env.HQ_URL || url.origin;
+  const lines = [`\u2705 **Approved:** ${plain(it.t, 160)}${it.s ? ` (${plain(it.s, 100)})` : ""}`];
+  if (note) lines.push(`-# ${plain(note, 200)}`);
+  return discordPost(env, { content: lines.join("\n"), url: `${base}/?agent=${encodeURIComponent(desk.id)}`, silent: true,
+    components: [{ type: 1, components: [{ type: 2, style: 5, label: "Open", url: `${base}/?agent=${encodeURIComponent(desk.id)}` }] }] },
+  { room: desk.grp, as: desk.name });
 }
 
 function relay(env, request, extra) {

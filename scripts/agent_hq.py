@@ -3,7 +3,7 @@
 Does nothing unless HQ_URL and HQ_TOKEN are set in the environment, and never raises,
 so it can't break the bot it's in.
 
-    from agent_hq import checkin, log_lines, post_report
+    from agent_hq import checkin, log_lines, post_report, limit_stop
     checkin("Kalshi scanner", "working", group="Trading", message="Scanning markets")
     log_lines("Kalshi scanner", ["Fetched 42 markets", {"k": "tool", "t": "GET kalshi.com/markets"}])
     post_report("Kalshi scanner", "Daily pick", open("report.md").read())
@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -47,6 +48,31 @@ def _post(path: str, body: dict, timeout: float) -> bool:
     except Exception as exc:  # never let reporting break the bot
         print(f"agent-hq: {path} failed: {exc}", file=sys.stderr)
         return False
+
+
+def limit_stop(name: str, *, timeout: float = 5) -> str:
+    """Why this bot should stop now, or "". Agent HQ says to stop when the desk has passed today's spending limit and
+    "Stop it at the limit" is ticked on its card; the answer is the line to show (what it spent, and the limit).
+    "" on any doubt (no HQ set, no answer, an HQ from before this): a limit never stops a bot by mistake."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return ""
+    url = os.environ.get("HQ_URL", "").rstrip("/")
+    token = os.environ.get("HQ_TOKEN", "")
+    if not url or not token:
+        return ""
+    query = urllib.parse.urlencode({"type": "read", "what": "limit", "name": name})
+    req = urllib.request.Request(
+        f"{url}/api/checkin?{query}", data=b"{}", method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "agent-hq-checkin/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            data = json.loads(res.read().decode("utf-8"))
+    except Exception:  # never let a question to the HQ break the bot
+        return ""
+    if not isinstance(data, dict) or data.get("stop") is not True:
+        return ""
+    return str(data.get("reason") or "Stopped at today's spending limit.")[:300]
 
 
 def log_lines(name: str, lines: list, *, timeout: float = 5) -> bool:

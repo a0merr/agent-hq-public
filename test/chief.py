@@ -92,6 +92,22 @@ text = chief.format_status(st)
 assert text.index("Waiting on you") < text.index("Error") < text.index("Answered"), text
 assert "Backlund Over 2.5 SOG - +120" in text and "and 9 more" in text and "do: Approve or decline" in text
 assert "helper" not in text  # subagents come and go; not a desk to report
+assert "Your PC was offline" not in text, "no outage, no heading"
+# the PC's times offline and why, as the HQ worked them out: a brief says why instead of guessing
+import time as _time
+from datetime import datetime as _dt
+_now = _time.time() * 1000
+st["outages"] = [{"off": _now - 2 * 3600_000, "on": _now - 3600_000, "why": "It was shut down from the Start menu, signed in as sam."},
+                 {"off": _now - 30 * 86_400_000, "on": _now - 29 * 86_400_000, "why": "Windows Update restarted it."},
+                 {"off": "?", "on": 1, "why": "x"}, {"why": "no times"}]
+text = chief.format_status(st)
+assert text.count("\n- ", text.index("## Your PC was offline")) == 1, text
+assert text.rstrip().endswith(": It was shut down from the Start menu, signed in as sam."), text
+assert "Windows Update restarted it." not in text, "a month-old one isn't news"
+_a, _b = _dt.fromtimestamp((_now - 2 * 3600_000) / 1000), _dt.fromtimestamp((_now - 3600_000) / 1000)
+assert f"- {_a:%a %b %d, %I:%M %p} to " in text and (f" to {_b:%I:%M %p}: " in text or f" to {_b:%a %b %d, %I:%M %p}: " in text), text
+assert chief.format_outages({"outages": "nope"}) == "" and chief.format_outages({}) == ""
+st.pop("outages")
 assert chief.format_waiting({"waiting": [], "missed": []}).startswith("Nothing is waiting on you")
 assert "NO OUTPUT: GoodPicks scheduler has made no picks in 3 days, last " in chief.format_waiting(
     {"waiting": [], "missed": [], "empty": [{"name": "GoodPicks scheduler", "what": "picks", "days": 3, "last": 1797692400000}]})

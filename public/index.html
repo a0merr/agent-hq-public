@@ -49,6 +49,7 @@
           <button type="button" class="menu-item" id="done-btn" aria-pressed="false" title="What the bots finished, by day">What got done</button>
           <button type="button" class="menu-item" id="demo-btn" aria-pressed="false">Simulate work</button>
           <button type="button" class="menu-item phone-only" id="shell-menu" title="PowerShell on your PC">PowerShell</button>
+          <button type="button" class="menu-item" id="stopall-btn" title="Shows what is running on your PC right now, then stops all of it if you say so">Stop all bots</button>
           <a class="menu-item" href="/approve.html" title="What's waiting on you, with Approve / Decline, and your logged-in devices">Approvals</a>
           <button type="button" class="menu-item" id="logout-btn">Log out</button>
         </div>
@@ -66,13 +67,18 @@
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="11" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg>
         Boards &rsaquo;
       </button>
+      <!-- what each light colour means (app.js fills it from its list of statuses), and the switch to the list -->
+      <div class="legend" id="legend"></div>
       <div class="empty" id="empty" hidden>
         <h2>The office is empty</h2>
         <p>Agents get a desk after their first check-in. Add the Claude Code hooks or run <code>scripts/checkin.py</code>, then wait for the next refresh.</p>
         <button type="button" class="btn btn-solid" data-demo-on>Simulate work</button>
       </div>
     </section>
-    <section class="listview" id="listview" hidden aria-label="All agents"></section>
+    <section class="listview" id="listview" hidden aria-label="All agents">
+      <div class="list-top"><button type="button" class="btn" id="office-btn" title="Back to the 3D office">3D office</button></div>
+      <div id="list-rows"></div>
+    </section>
     <section class="doneview" id="doneview" hidden aria-label="What the bots finished"></section>
 
     <aside class="panel">

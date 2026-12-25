@@ -311,5 +311,21 @@ env.DB.db.prepare("DELETE FROM agents WHERE id IN ('grader', 'sched-bot')").run(
 sum = await buildSummary(env);
 assert.match(sum.headline, /^All quiet: \d+ bots? healthy$/);
 
+// New reports: one line a bot. One with several gets its newest and how many; the page still lists each (sum.reports)
+await call("/api/checkin", { method: "POST", headers: auth, body: JSON.stringify({ name: "Solo", status: "idle", message: "Done" }) });
+await call("/api/checkin?type=report", { method: "POST", headers: auth, body: JSON.stringify({ name: "Solo", title: "Only one", body: "x" }) });
+const hadReports = (await buildSummary(env)).reports.filter((x) => x.name === "Writer").length;
+for (const k of [1, 2, 3]) {
+  await call("/api/checkin?type=report", { method: "POST", headers: auth, body: JSON.stringify({ name: "Writer", title: `Scan ${k}`, body: "x" }) });
+}
+sum = await buildSummary(env);
+const news = sum.sections.find((x) => x.heading === "New reports").lines;
+assert.ok(hadReports >= 1);
+assert.deepEqual(news.filter((l) => /^- \*\*(Writer|Solo)\*\*/.test(l)).map((l) => l.replace(/ \([^)]*\)$/, "")),
+  [`- **Writer**: ${hadReports + 3} reports. Latest: Scan 3`, "- **Solo**: Only one"]);
+assert.equal(new Set(news.map((l) => l.split("**")[1])).size, news.length, "no bot twice");
+assert.equal(sum.reports.filter((x) => x.name === "Writer").length, hadReports + 3, "each one is still there for the page");
+assert.match(sum.markdown, /\n## New reports\n- \*\*Writer\*\*: \d+ reports\. Latest: Scan 3 \(\w{3} \d{1,2}:\d{2}\s(AM|PM)\)\n/);
+
 globalThis.fetch = realFetch;
 console.log("push test passed");

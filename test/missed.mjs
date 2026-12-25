@@ -2,7 +2,7 @@
 // Run:  node test/missed.mjs   (Node 22.13+)
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import worker, { _resetSchemaForTests, missedWatch, buildSummary } from "../src/index.js";
+import worker, { _resetSchemaForTests, missedWatch, buildSummary, RUNNING_GRACE_MS } from "../src/index.js";
 
 class Stmt {
   constructor(db, sql) { this.db = db; this.sql = sql; this.args = []; }
@@ -19,10 +19,17 @@ class D1 {
 }
 
 let presence = { pc: true, seen: Date.now() };
+let pcTasks = null; // the scheduled tasks the PC lists; null: it doesn't answer that (an older helper)
+const asked = [];
 const SHELL_RELAY = {
   idFromName: () => "pc",
-  get: () => ({ fetch: async (r) => {
-    if (new URL(r instanceof Request ? r.url : r).pathname === "/status") return Response.json(presence);
+  get: () => ({ fetch: async (r, init) => {
+    const path = new URL(r instanceof Request ? r.url : r).pathname;
+    if (path === "/status") return Response.json(presence);
+    if (path === "/task") {
+      asked.push(JSON.parse(init.body));
+      return Response.json(pcTasks ? { ok: true, tasks: pcTasks } : {});
+    }
     return Response.json({});
   } }),
 };
@@ -59,6 +66,7 @@ assert.equal(await missedWatch(env, next + 60 * MIN), "none", "once per missed r
 assert.equal(pushes().length, 1);
 const sum = await buildSummary(env, next + 60 * MIN);
 assert.ok(JSON.stringify(sum).includes("Money"), "the morning summary still lists it");
+assert.match(sum.sections.find((x) => x.heading === "Missed runs").lines[0], /^- \*\*Money\*\* missed its .+ run\. It catches up the next time you log on\.$/);
 
 // it checks in again: fine; then a new run is missed -> a new alert, two at once are one message
 const next2 = Date.now() + 60 * MIN;
@@ -95,6 +103,74 @@ await call("/api/quiet", { method: "POST", headers: viewer, body: JSON.stringify
 assert.equal(await missedWatch(env, next4 + 90 * MIN), "sent to 0");
 assert.equal(pushes().length, n + 1);
 assert.match(pushes().at(-1).title, /^Money missed its/);
+
+// ---- its task is still running on the PC, so it hasn't stopped (Dec 24 2026) ----
+// The GoodPicks scheduler names a quiet job as its next run and reports again an hour later: a false alert most hours.
+const HOUR = 60 * MIN;
+const task = (bot, state, bots = [bot]) => ({ name: `AgentHQ - ${bot}`, bot, bots, state, control: true });
+const detailOf = (id) => JSON.parse(db.prepare("SELECT detail FROM agents WHERE id = ?").get(id).detail);
+const missedLines = async (at) => ((await buildSummary(env, at)).sections.find((x) => x.heading === "Missed runs")?.lines || []).join("\n");
+const next5 = Date.now() + 5 * HOUR;
+await checkin({ name: "GoodPicks scheduler", status: "answered", message: "odds_grid_refresh finished", next_run: next5 });
+pcTasks = [task("GoodPicks scheduler", "Running"), task("Money", "Ready"), task("Job deadlines", "Ready", ["Applications"])];
+let count = pushes().length;
+asked.length = 0;
+assert.equal(await missedWatch(env, next5 + 4 * MIN), "none");
+assert.equal(asked.length, 0, "not late enough to ask the PC about");
+// 5 minutes late: the PC is asked, before the 30 minutes are up, so the run is never shown as missed in between
+assert.equal(await missedWatch(env, next5 + 6 * MIN), "running", "its task is running, so it hasn't stopped");
+assert.deepEqual(asked, [{ action: "list", email: "HQ" }], "the PC is asked, once");
+assert.equal(detailOf("goodpicks-scheduler").alive, next5, "noted on the desk, for every screen");
+assert.equal(await missedWatch(env, next5 + 31 * MIN), "none");
+assert.equal(pushes().length, count, "no alert");
+assert.ok(!(await missedLines(next5 + 45 * MIN)).includes("GoodPicks scheduler"), "the morning summary doesn't call it missed");
+assert.equal(await missedWatch(env, next5 + 46 * MIN), "none");
+assert.equal(asked.length, 1, "not asked again about the same run");
+// still running and silent for 3 hours: now it's said, once, as stuck
+assert.equal(RUNNING_GRACE_MS, 3 * HOUR);
+assert.equal(await missedWatch(env, next5 + 3 * HOUR - MIN), "none");
+assert.equal(await missedWatch(env, next5 + 3 * HOUR + MIN), "sent to 0");
+m = pushes().at(-1);
+assert.match(m.title, /^GoodPicks scheduler missed its \d{1,2}:\d{2} (AM|PM) run$/);
+assert.equal(m.body, "It's still running on your PC but hasn't reported for hours, so it's probably stuck. Tap to restart it from your phone.");
+assert.ok((await missedLines(next5 + 4 * HOUR)).includes("GoodPicks scheduler"), "now the summary has it too");
+assert.equal(await missedWatch(env, next5 + 4 * HOUR), "none", "once");
+
+// a task that isn't running did stop: the alert, as before
+const next6 = Date.now() + 10 * HOUR;
+await checkin({ name: "Money", status: "idle", message: "All settled", next_run: next6 });
+count = pushes().length;
+assert.equal(await missedWatch(env, next6 + 6 * MIN), "none", "late and not running, but it still has its 30 minutes");
+assert.equal(pushes().length, count);
+assert.equal(await missedWatch(env, next6 + 31 * MIN), "sent to 0");
+assert.match(pushes().at(-1).title, /^Money missed its/);
+assert.equal(pushes().at(-1).body, "Your PC is on, so it has probably stopped. Tap to restart it from your phone.");
+
+// a desk is matched to its task by the PC's own list (Applications is run by "AgentHQ - Job deadlines")
+const next7 = Date.now() + 14 * HOUR;
+await checkin({ name: "Applications", status: "idle", message: "7 to submit", next_run: next7 });
+pcTasks = [task("Job deadlines", "Running", ["Applications"])];
+count = pushes().length;
+assert.equal(await missedWatch(env, next7 + 31 * MIN), "running");
+assert.equal(pushes().length, count);
+// two at once, one stuck and one stopped: one message that says both
+const next8 = Date.now() + 20 * HOUR;
+await checkin({ name: "Money", status: "idle", message: "All settled", next_run: next8 });
+assert.equal(await missedWatch(env, next8 + 31 * MIN), "sent to 0");
+m = pushes().at(-1);
+assert.equal(m.title, "2 bots missed a run");
+assert.equal(m.body, "Applications, Money. Your PC is on, so they have probably stopped or got stuck. Tap to restart them from your phone.");
+
+// the morning summary: several missed runs at once is one event (the PC was off, usually), so one line, not one a bot.
+// The count, the headline and the phone's names still go by the bots.
+const many = await buildSummary(env, next8 + 40 * MIN);
+const ml = many.sections.find((x) => x.heading === "Missed runs").lines;
+assert.equal(ml.length, 1);
+assert.match(ml[0], /^- \*\*4 bots missed a run\*\* since .+ (AM|PM): Applications, GoodPicks scheduler, Job deadlines, Money\. They catch up the next time you log on\.$/);
+assert.equal(many.counts.missed, 4);
+assert.match(many.headline, /4 missed runs/);
+assert.deepEqual(many.names.missed, ["Applications", "GoodPicks scheduler", "Job deadlines", "Money"]);
+pcTasks = null;
 
 // no PowerShell relay: no way to know the PC is on, so no alert
 assert.equal(await missedWatch({ ...env, SHELL: "off" }, next4 + 120 * MIN), "off");

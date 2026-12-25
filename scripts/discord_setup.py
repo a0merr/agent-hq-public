@@ -37,15 +37,36 @@ UA = "DiscordBot (https://github.com/a0merr/agent-hq-public, 1.0)"
 HQ = Path(__file__).resolve().parent.parent
 SNOWFLAKE = re.compile(r"\d{15,22}")
 PASTE_MARKS = re.compile(r"\x1b\[20[01]~")
-PERMISSIONS = 1024 + 2048  # View Channel, Send Messages: all the bot needs
+# View Channel, Send Messages, Manage Channels + Manage Webhooks so each room gets a channel and each bot posts under
+# its own name (src/discord.js provision), and Create Public Threads + Send Messages in Threads for answers in threads
+PERMISSIONS = 1024 + 2048 + 16 + 536870912 + 34359738368 + 274877906944
 
-# the same commands as COMMANDS in src/discord.js
+# the same commands as COMMANDS in src/discord.js (the Worker's cron registers them too; test/discord_setup.py checks
+# the two lists match, so running this again never drops one)
+_BOT = {"type": 3, "name": "bot", "description": "Which bot (start typing its name)", "required": True, "autocomplete": True, "max_length": 64}
 COMMANDS = [
     {"name": "status", "type": 1, "description": "What's waiting on you, what stopped with an error, what's working",
      "default_member_permissions": "0", "contexts": [0]},
-    {"name": "ask", "type": 1, "description": "Ask Chief a question. It answers here (it doesn't act on it from Discord)",
+    {"name": "ask", "type": 1, "description": "Ask Chief, or one of your bots, a question. It answers here (it doesn't act on it)",
      "default_member_permissions": "0", "contexts": [0],
-     "options": [{"type": 3, "name": "question", "description": "Your question", "required": True, "max_length": 1000}]},
+     "options": [{"type": 3, "name": "question", "description": "Your question", "required": True, "max_length": 1000},
+                 {**_BOT, "required": False, "description": "Ask this bot instead of Chief (start typing its name)"}]},
+    {"name": "bots", "type": 1, "description": "Every bot by room, with what it's doing", "default_member_permissions": "0", "contexts": [0]},
+    {"name": "report", "type": 1, "description": "A bot's latest report (only you see it)", "default_member_permissions": "0",
+     "contexts": [0], "options": [_BOT]},
+    {"name": "log", "type": 1, "description": "A bot's last terminal lines (only you see them)", "default_member_permissions": "0",
+     "contexts": [0], "options": [_BOT, {"type": 4, "name": "lines", "description": "How many (default 15, at most 40)", "required": False,
+                                         "min_value": 1, "max_value": 40}]},
+    {"name": "spend", "type": 1, "description": "What your bots used today, at API prices (only you see it)", "default_member_permissions": "0",
+     "contexts": [0], "options": [{"type": 4, "name": "days", "description": "How many days (default 1: today; at most 30)", "required": False,
+                                   "min_value": 1, "max_value": 30}]},
+    {"name": "run", "type": 1, "description": "Run or restart one of your bots now (a short list; you confirm first)",
+     "default_member_permissions": "0", "contexts": [0],
+     "options": [{"type": 3, "name": "task", "description": "Which bot (start typing its name)", "required": True, "autocomplete": True, "max_length": 100},
+                 {"type": 3, "name": "action", "description": "Run it now (the default) or restart it", "required": False,
+                  "choices": [{"name": "Run now", "value": "run"}, {"name": "Restart", "value": "restart"}]}]},
+    {"name": "next", "type": 1, "description": "The next thing on your lists you can finish with one press (only you see it)",
+     "default_member_permissions": "0", "contexts": [0]},
 ]
 
 

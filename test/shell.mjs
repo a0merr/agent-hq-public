@@ -65,6 +65,9 @@ class D1 {
   async batch(stmts) { const out = []; for (const s of stmts) out.push(await s.exec()); return out; }
 }
 let forwarded = null; // what the Worker handed the relay
+let relaySays = null; // what the PC answers the next request with, once
+const relayAsks = []; // every request the Worker handed the relay
+const relayQueue = []; // answers for the next requests, in order ("down": the relay can't be reached)
 const relayNs = {
   idFromName: (n) => n,
   get: () => ({
@@ -73,7 +76,15 @@ const relayNs = {
       if (new URL(request.url).pathname === "/status") return Response.json({ pc: true });
       if (new URL(request.url).pathname === "/task") {
         forwarded = await request.json();
-        return Response.json({ ok: true, pc: true, tasks: [{ name: "AgentHQ - Job Hunter", bot: "Job Hunter", state: "Ready", control: true }] });
+        relayAsks.push(forwarded);
+        if (relayQueue.length) {
+          const next = relayQueue.shift();
+          if (next === "down") throw new Error("relay down");
+          return Response.json(next);
+        }
+        const says = relaySays;
+        relaySays = null;
+        return Response.json(says || { ok: true, pc: true, tasks: [{ name: "AgentHQ - Job Hunter", bot: "Job Hunter", state: "Ready", control: true }] });
       }
       forwarded = request;
       return new Response("relayed");
@@ -174,6 +185,50 @@ assert.equal(r.status, 200, "Restart is allowed");
 assert.deepEqual(forwarded, { action: "restart", name: "AgentHQ - Inbox", email: "owner@example.com" });
 r = await post({ action: "log", name: "AgentHQ - Inbox" });
 assert.equal(r.status, 200, "Read log is allowed");
+// Stop all: Stop for every bot that is running right now, and only those the HQ may stop
+{
+  const task = (bot, state, control = true) => ({ name: `AgentHQ - ${bot}`, bot, bots: [bot], state, control });
+  const list = [task("GoodPicks scheduler", "Running"), task("Job Hunter", "Ready"), task("Chief", "Running"), task("PowerShell helper", "Running", false),
+    task("Old bot", "Disabled"), { name: "Microsoft\\Defrag", state: "Running", control: true }, null];
+  const after = [task("GoodPicks scheduler", "Ready"), task("Chief", "Ready")];
+  relayAsks.length = 0;
+  relayQueue.push({ ok: true, tasks: list }, { ok: true, note: "Stopped.", tasks: [task("Chief", "Running")] }, { ok: true, note: "Stopped.", tasks: after });
+  r = await post({ action: "stopall" });
+  assert.equal(r.status, 200);
+  let d = await r.json();
+  assert.deepEqual(relayAsks, [{ action: "list", email: "owner@example.com" }, { action: "stop", name: "AgentHQ - GoodPicks scheduler", email: "owner@example.com" },
+    { action: "stop", name: "AgentHQ - Chief", email: "owner@example.com" }], "the list, then one Stop for each that is running; never the helper");
+  assert.deepEqual(d, { ok: true, stopped: ["GoodPicks scheduler", "Chief"], failed: [],
+    note: "Stopped GoodPicks scheduler and Chief. Each starts again at its next scheduled time, or with Run now on its card.", tasks: after });
+  // nothing running: nothing is asked of any bot
+  relayAsks.length = 0;
+  relayQueue.push({ ok: true, tasks: [task("Job Hunter", "Ready"), task("PowerShell helper", "Running", false)] });
+  d = await (await post({ action: "stopall" })).json();
+  assert.equal(relayAsks.length, 1);
+  assert.deepEqual([d.ok, d.stopped, d.note], [true, [], "Nothing was running, so nothing was stopped."]);
+  // one that Windows won't stop is named, and the rest still are
+  relayQueue.push({ ok: true, tasks: [task("A", "Running"), task("B", "Running"), task("C", "Running")] }, { ok: true, tasks: [] },
+    { ok: false, error: "Access is denied." }, "down");
+  d = await (await post({ action: "stopall" })).json();
+  assert.deepEqual([d.ok, d.stopped, d.failed], [false, ["A"], [{ name: "B", error: "Access is denied." }, { name: "C", error: "Your PC didn't answer." }]]);
+  assert.equal(d.note, "Stopped A. Each starts again at its next scheduled time, or with Run now on its card. Couldn't stop B: Access is denied. Couldn't stop C: Your PC didn't answer.");
+  relayQueue.push({ ok: true, tasks: [task("A", "Running"), task("B", "Running"), task("C", "Running")] }, { ok: true }, { ok: true }, { ok: true });
+  assert.equal((await (await post({ action: "stopall" })).json()).note, "Stopped A, B and C. Each starts again at its next scheduled time, or with Run now on its card.");
+  // the PC is off, or the relay is: it says nothing was stopped
+  relayQueue.push({ ok: false, pc: false, error: "Your PC isn't connected (is hq_shell.py running?)." });
+  d = await (await post({ action: "stopall" })).json();
+  assert.deepEqual(d, { ok: false, pc: false, error: "Your PC isn't connected (is hq_shell.py running?)." });
+  relayQueue.push("down");
+  assert.deepEqual(await (await post({ action: "stopall" })).json(), { ok: false, pc: false, error: "The relay isn't reachable right now, so nothing was stopped." });
+  relayQueue.push({ ok: true });
+  assert.match((await (await post({ action: "stopall" })).json()).error, /nothing was stopped/);
+  // the same checks as Stop: your login, from the HQ's own page
+  relayAsks.length = 0;
+  assert.equal((await post({ action: "stopall" }, { Origin: "https://evil.example" })).status, 403);
+  assert.equal((await call("/api/tasks", { method: "POST", headers: { Authorization: "Bearer agent-secret", Origin: base }, body: JSON.stringify({ action: "stopall" }) })).status, 401, "not with the agent token");
+  assert.equal((await call("/api/tasks", { method: "POST", headers: { Cookie: cookie, Origin: base }, body: JSON.stringify({ action: "stopall" }) })).status, 403, "not without your Access login");
+  assert.equal(relayAsks.length, 0);
+}
 // Open / Show in folder: a full Windows path, through the same checks
 const open = (body, headers = {}) => call("/api/open", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
 const vid = "C:\\Users\\you\\Documents\\my-channel\\episodes\\ep00-test\\out\\final.mp4";
@@ -196,6 +251,49 @@ assert.deepEqual(forwarded, { action: "applied", key: "0123456789abcdef", email:
 assert.equal((await item({ action: "delete", key: "0123456789abcdef" })).status, 400);
 assert.equal((await item({ action: "applied", key: "x; rm" })).status, 400);
 assert.equal((await item({ action: "applied", key: "0123456789abcdef" }, { Origin: "https://evil.example" })).status, 403);
+// Read it: a 16-character key through the same checks; the PC is only asked to read, and only the letter comes back
+const letter = (body, headers = {}) => call("/api/letter", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
+relaySays = { ok: true, pc: true, title: "Acme: Intern", text: "Dear Acme Team,\n\nKind regards,", note: "Read cover_letters/cover_acme.tex", more: "not passed on" };
+r = await letter({ key: "0123456789abcdef" });
+assert.equal(r.status, 200);
+assert.deepEqual(forwarded, { action: "letter", key: "0123456789abcdef", email: "owner@example.com" });
+assert.deepEqual(await r.json(), { ok: true, title: "Acme: Intern", text: "Dear Acme Team,\n\nKind regards," });
+relaySays = { ok: true, title: "Acme: Intern", text: "x".repeat(20_000) };
+assert.equal((await (await letter({ key: "0123456789abcdef" })).json()).text.length, 12_000, "a letter, not a book");
+assert.deepEqual(await (await letter({ key: "0123456789abcdef" })).json(), { ok: false, error: "Your PC didn't answer." }, "an answer without a letter isn't one");
+relaySays = { ok: false, error: "Unknown request." };
+assert.match((await (await letter({ key: "0123456789abcdef" })).json()).error, /older than the HQ/);
+relaySays = { ok: false, error: "That application isn't in the tracker any more." };
+assert.deepEqual(await (await letter({ key: "0123456789abcdef" })).json(), { ok: false, error: "That application isn't in the tracker any more." });
+forwarded = null;
+assert.equal((await letter({ key: "../../x" })).status, 400);
+assert.equal((await letter({})).status, 400);
+assert.equal((await letter({ key: "0123456789abcdef" }, { Origin: "https://evil.example" })).status, 403);
+r = await call("/api/letter", { method: "POST", headers: { Authorization: "Bearer agent-secret", "Cf-Access-Jwt-Assertion": jw, Origin: base }, body: JSON.stringify({ key: "0123456789abcdef" }) });
+assert.equal(r.status, 401, "the agent token can't read letters");
+assert.equal(forwarded, null, "none of those reached the PC");
+// Ask for a change: the key and what you typed, cleaned to one line, through the same checks
+const revise = (body, headers = {}) => call("/api/revise", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
+relaySays = { ok: true, pc: true, note: "The Career agent is changing the Acme cover letter.", more: "not passed on" };
+r = await revise({ key: "0123456789abcdef", note: "  Say where I study,\nnot where I live.\u0007 " });
+assert.equal(r.status, 200);
+assert.deepEqual(forwarded, { action: "revise", key: "0123456789abcdef", note: "Say where I study, not where I live.", email: "owner@example.com" });
+assert.deepEqual(await r.json(), { ok: true, note: "The Career agent is changing the Acme cover letter." });
+await revise({ key: "0123456789abcdef", note: "word ".repeat(200) });
+assert.equal(forwarded.note.length, 500, "a change, not an essay");
+relaySays = { ok: false, error: "Unknown request." };
+assert.match((await (await revise({ key: "0123456789abcdef", note: "Shorter opening." })).json()).error, /older than the HQ/);
+relaySays = { ok: false, error: "The Career agent is still on another task. Try again when it reports." };
+assert.deepEqual(await (await revise({ key: "0123456789abcdef", note: "Shorter opening." })).json(),
+  { ok: false, error: "The Career agent is still on another task. Try again when it reports." });
+forwarded = null;
+assert.equal((await revise({ key: "0123456789abcdef", note: " \n " })).status, 400, "nothing to change");
+assert.equal((await revise({ key: "0123456789abcdef" })).status, 400);
+assert.equal((await revise({ key: "../../x", note: "Shorter opening." })).status, 400);
+assert.equal((await revise({ key: "0123456789abcdef", note: "Shorter opening." }, { Origin: "https://evil.example" })).status, 403);
+r = await call("/api/revise", { method: "POST", headers: { Authorization: "Bearer agent-secret", "Cf-Access-Jwt-Assertion": jw, Origin: base }, body: JSON.stringify({ key: "0123456789abcdef", note: "Shorter opening." }) });
+assert.equal(r.status, 401, "the agent token can't ask for changes");
+assert.equal(forwarded, null, "none of those reached the PC");
 // Log a Kalshi bet: checked here, then again on the PC
 const bet = (body, headers = {}) => call("/api/bet", { method: "POST", headers: { Cookie: cookie, "Cf-Access-Jwt-Assertion": jw, Origin: base, ...headers }, body: JSON.stringify(body) });
 const goodBet = { ticker: "kxhighny-26dec18-b45.5", side: "NO", price: 96, contracts: 20, fee: 0, label: "NYC high", note: "the owner 10", rid: "a1b2c3d4" };
@@ -306,6 +404,35 @@ assert.equal(q4.action, "applied");
 assert.equal(q4.key, "0123456789abcdef", "the key reaches the PC");
 await say(pc, { t: "task", id: q4.id, ok: true, note: "Marked Acme applied in the tracker." });
 assert.equal((await (await pending).json()).note, "Marked Acme applied in the tracker.");
+pending = ask({ action: "letter", key: "0123456789abcdef", note: "only a change request carries one", email: "owner@example.com" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q4b = pc.sent.shift();
+assert.equal(q4b.action, "letter");
+assert.equal(q4b.key, "0123456789abcdef", "Read it: the key reaches the PC");
+await say(pc, { t: "task", id: q4b.id, ok: true, title: "Acme: Intern", text: "Dear Acme Team," });
+assert.deepEqual(await (await pending).json(), { pc: true, ok: true, text: "Dear Acme Team,", title: "Acme: Intern" }, "and the letter comes back through the relay, with whose it is");
+assert.equal(q4b.note, undefined);
+pending = ask({ action: "revise", key: "0123456789abcdef", note: "Say where I study.", email: "owner@example.com" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q4c = pc.sent.shift();
+assert.equal(q4c.action, "revise");
+assert.equal(q4c.key, "0123456789abcdef");
+assert.equal(q4c.note, "Say where I study.", "Ask for a change: what you typed reaches the PC");
+await say(pc, { t: "task", id: q4c.id, ok: true, note: "The Career agent is changing the Acme cover letter." });
+assert.equal((await (await pending).json()).note, "The Career agent is changing the Acme cover letter.");
+pending = ask({ action: "why", since: 1798166100000.7, name: "x", key: "y", note: "z", email: "HQ" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q4d = pc.sent.shift();
+assert.deepEqual([q4d.action, q4d.since, q4d.key, q4d.note], ["why", 1798166100000.7, undefined, undefined], "why the PC went off: since when, and nothing else");
+await say(pc, { t: "task", id: q4d.id, ok: true, events: [{ t: 1798166156000, kind: "off", by: "start_menu" }], started: 1798170240000, linked: "1798170300000", secret: "not passed on" });
+assert.deepEqual(await (await pending).json(), { pc: true, ok: true, events: [{ t: 1798166156000, kind: "off", by: "start_menu" }], started: 1798170240000, linked: 1798170300000 });
+pending = ask({ action: "why", since: "yesterday", email: "HQ" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q4e = pc.sent.shift();
+assert.equal(q4e.since, 0);
+await say(pc, { t: "task", id: q4e.id, ok: true, events: Array.from({ length: 80 }, (_, i) => ({ t: i })), started: "soon", linked: -5 });
+const capped = await (await pending).json();
+assert.deepEqual([capped.events.length, capped.started, capped.linked], [60, undefined, undefined], "a long list is cut, and times that aren't times are dropped");
 pending = ask({ action: "log", name: "AgentHQ - Inbox", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q5 = pc.sent.shift();
