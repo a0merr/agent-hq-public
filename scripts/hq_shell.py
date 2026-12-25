@@ -710,6 +710,145 @@ def why_off(since_ms: float, run=_run, now: float | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
+# PC health (Dec 25 2026). Once a day the HQ asks for the checks you would otherwise run by hand in PowerShell:
+# devices Windows says have a problem, a disk that doesn't report Healthy or is almost full, hardware errors, blue
+# screens and shutdowns without warning in the last 7 days, and whether an update is waiting for a restart.
+# It only reads. The HQ gets counts, codes and times, plus device and disk names cut down to plain characters:
+# never an event's own text.
+# ---------------------------------------------------------------------------------------------
+
+HEALTH_DAYS = 7
+HEALTH_TIMEOUT = 20  # seconds: the HQ's relay waits 25 for an answer
+# One PowerShell call. Each part is read on its own, and a part that fails is left out (null), so the HQ can tell
+# "nothing wrong" from "couldn't look". Event text is only kept for a blue screen's line, to read its stop code here.
+# Names and that line come out as plain ASCII, so this helper can always read the answer whatever the code page.
+HEALTH_SCRIPT = (
+    "$r = @{}; "
+    "try { $r.dev = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.ConfigManagerErrorCode -ne 0 } | "
+    "Select-Object -First 40 | ForEach-Object { @{ n = (([string]$_.Name) -replace '[^\\x20-\\x7E]', ' '); c = [int]$_.ConfigManagerErrorCode } }) } catch { $r.dev = $null }; "
+    "try { $r.disk = @(Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { @{ n = (([string]$_.FriendlyName) -replace '[^\\x20-\\x7E]', ' '); h = [string]$_.HealthStatus } }) } "
+    "catch { $r.disk = $null }; "
+    "try { $r.vol = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop | "
+    "ForEach-Object { @{ d = [string]$_.DeviceID; size = [double]$_.Size; free = [double]$_.FreeSpace } }) } catch { $r.vol = $null }; "
+    "try { $since = (Get-Date).AddDays(-" + str(HEALTH_DAYS) + "); "
+    "$found = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=$since} -MaxEvents 300 -ErrorAction SilentlyContinue) "
+    "+ @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=41,6008,1001; StartTime=$since} -MaxEvents 300 -ErrorAction SilentlyContinue); "
+    "$r.ev = @($found | ForEach-Object { @{ t = ([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds(); id = [int]$_.Id; "
+    "src = [string]$_.ProviderName; lvl = [int]$_.Level; "
+    "m = $(if ($_.Id -eq 1001 -and $_.Message) { ($_.Message.Substring(0, [Math]::Min(200, $_.Message.Length)) -replace '[^\\x20-\\x7E]', ' ') } else { '' }) } }) } catch { $r.ev = $null }; "
+    "try { $r.reboot = [bool](Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired') } "
+    "catch { $r.reboot = $null }; "
+    "$r | ConvertTo-Json -Compress -Depth 4"
+)
+DEVICE_SKIP = {22, 45}  # 22: you turned the device off yourself; 45: it isn't plugged in right now. Neither is a fault.
+DISK_BAD = {"warning": "Warning", "unhealthy": "Unhealthy", "1": "Warning", "2": "Unhealthy"}  # as words, or as Windows' own numbers
+BUGCHECK = re.compile(r"bugcheck was:\s*(0x[0-9A-Fa-f]{1,8})")
+LOW_FREE_GB = 20  # a drive is "almost full" under this much free space, when that is also under 15% of it
+LOW_FREE_SHARE = 0.15
+CRASH_PAIR_MS = 180_000  # Windows writes two events (41 and 6008) for one shutdown without warning
+BLUE_PAIR_MS = 10 * 60_000  # and a blue screen writes those two as well as its own
+
+
+def plain_name(text, cap: int = 60) -> str:
+    """A device's or disk's name as the HQ gets it: letters, digits, spaces and . _ ( ) + # - only."""
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 ._()+#-]", " ", str(text or ""))).strip()[:cap].strip()
+
+
+def _whole(value, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def health_events(rows: list) -> dict:
+    """The last days' trouble in the System log, counted: shutdowns without warning, blue screens (with the last
+    one's stop code) and hardware errors. {crashes: {n, last}, bluescreens: {n, last, code}, hardware: {errors,
+    warnings, last}}, each only when there was any."""
+    crashes, blues, errors, warnings, code = [], [], [], [], None
+    for r in sorted((r for r in rows if isinstance(r, dict)), key=lambda r: _whole(r.get("t"))):
+        t, eid, src, lvl = _whole(r.get("t")), _whole(r.get("id")), str(r.get("src") or ""), _whole(r.get("lvl"))
+        if t <= 0:
+            continue
+        if src == "Microsoft-Windows-WHEA-Logger":
+            if lvl in (1, 2):
+                errors.append(t)  # critical or error: a fault Windows couldn't correct
+            elif lvl == 3:
+                warnings.append(t)  # warning: one it corrected (information, level 4, is only a note)
+        elif (eid == 41 and src == "Microsoft-Windows-Kernel-Power") or (eid == 6008 and src == "EventLog"):
+            if not crashes or t - crashes[-1] >= CRASH_PAIR_MS:
+                crashes.append(t)
+        elif eid == 1001 and src == "Microsoft-Windows-WER-SystemErrorReporting":
+            blues.append(t)
+            m = BUGCHECK.search(str(r.get("m") or ""))
+            code = int(m[1], 16) if m else None
+    # a blue screen is also logged as a shutdown without warning: count it once, as the blue screen
+    crashes = [c for c in crashes if not any(abs(b - c) < BLUE_PAIR_MS for b in blues)]
+    out: dict = {}
+    if crashes:
+        out["crashes"] = {"n": len(crashes), "last": crashes[-1]}
+    if blues:
+        out["bluescreens"] = {"n": len(blues), "last": blues[-1], **({"code": code} if code else {})}
+    if errors or warnings:
+        out["hardware"] = {"errors": len(errors), "warnings": len(warnings), "last": (errors or warnings)[-1]}
+    return out
+
+
+def pc_health(run=_run) -> dict:
+    """This PC's health as Windows reports it: {"ok": True, "health": {days, parts: [what could be read], devices,
+    disks, low, crashes, bluescreens, hardware, reboot}}. It reads, nothing more."""
+    if os.name != "nt" and run is _run:
+        return {"ok": False, "error": "The PC health check only runs on Windows."}
+    try:
+        out = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", HEALTH_SCRIPT], HEALTH_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError, ValueError):  # ValueError: an answer that isn't text
+        return {"ok": False, "error": "The PC health check took too long or couldn't start."}
+    try:
+        raw = json.loads(out.stdout or "")
+    except ValueError:
+        raw = None
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "The PC health check gave no answer."}
+    health: dict = {"days": HEALTH_DAYS, "parts": []}
+    if isinstance(raw.get("dev"), list):
+        health["parts"].append("dev")
+        counts: dict = {}
+        for d in raw["dev"]:
+            code = _whole(d.get("c")) if isinstance(d, dict) else 0
+            if not 1 <= code <= 99 or code in DEVICE_SKIP:
+                continue
+            key = (plain_name(d.get("n")) or "A device", code)
+            counts[key] = counts.get(key, 0) + 1
+        health["devices"] = [{"name": n, "code": c, "n": k} for (n, c), k in sorted(counts.items())][:20]
+    if isinstance(raw.get("disk"), list):
+        health["parts"].append("disk")
+        health["disks"] = [{"name": plain_name(d.get("n")) or "A disk", "health": DISK_BAD[str(d.get("h") or "").lower()]}
+                           for d in raw["disk"] if isinstance(d, dict) and str(d.get("h") or "").lower() in DISK_BAD][:8]
+    if isinstance(raw.get("vol"), list):
+        health["parts"].append("vol")
+        low = []
+        for v in raw["vol"]:
+            if not isinstance(v, dict) or not re.fullmatch(r"[A-Za-z]:", str(v.get("d") or "")):
+                continue
+            try:
+                size, free = float(v.get("size")), float(v.get("free"))
+            except (TypeError, ValueError):
+                continue
+            if size > 0 and 0 <= free < LOW_FREE_GB * 2**30 and free / size < LOW_FREE_SHARE:
+                low.append({"drive": str(v["d"]).upper(), "free_gb": int(free // 2**30), "size_gb": max(1, round(size / 2**30))})
+        health["low"] = low[:8]
+    if isinstance(raw.get("ev"), list):
+        health["parts"].append("ev")
+        health.update(health_events(raw["ev"]))
+    if isinstance(raw.get("reboot"), bool):
+        health["parts"].append("reboot")
+        health["reboot"] = raw["reboot"]
+    if not health["parts"]:
+        return {"ok": False, "error": "The PC health check couldn't read anything."}
+    return {"ok": True, "health": health}
+
+
+# ---------------------------------------------------------------------------------------------
 # Open / Show in folder: a file a bot listed on its card (a video to watch, a thumbnail), on this PC
 # ---------------------------------------------------------------------------------------------
 
@@ -850,6 +989,8 @@ class Helper:
                 answer = why_off(float(msg.get("since") or 0))
                 if answer.get("ok"):
                     answer.update(started=int(self.started * 1000), linked=int(self.linked * 1000))
+            elif action == "health":
+                answer = pc_health()  # devices, disks and the last days' trouble, as Windows reports them: it reads
             else:
                 answer = self.tasks.act(action, name)
         except Exception as exc:  # Task Scheduler not available, timeout, ...

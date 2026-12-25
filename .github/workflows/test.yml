@@ -1,0 +1,42 @@
+# The same tests as `npm run ship`, run by GitHub on a clean Linux machine for every push to main and every pull
+# request (Dec 25 2026). It only reads the repository: it holds no secrets, it can't deploy, and nothing is installed
+# from npm or pip, because the tests need only Node and Python themselves. test/ci.mjs checks it stays that way.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Worker tests
+        run: npm test
+      - name: Python tests
+        run: |
+          set -euo pipefail
+          for t in test/*.py; do
+            echo "== $t"
+            python "$t"
+          done

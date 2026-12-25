@@ -74,7 +74,7 @@ export class ShellRelay {
   async task(body) {
     const pc = this.pcs()[0];
     if (!pc) return Response.json({ ok: false, pc: false, error: "Your PC isn't connected (is hq_shell.py running?)." });
-    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "draft", "letter", "revise", "bet", "pick", "why"].includes(body.action) ? body.action : null;
+    const action = ["list", "run", "restart", "stop", "log", "open", "reveal", "applied", "draft", "letter", "revise", "bet", "pick", "why", "health"].includes(body.action) ? body.action : null;
     if (!action) return Response.json({ ok: false, error: "Unknown action." }, { status: 400 });
     const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
     let timer;
@@ -116,7 +116,9 @@ export class ShellRelay {
           // why the PC went off: what Windows logged, and when the helper started and reconnected (the Worker checks them)
           events: Array.isArray(msg.events) ? msg.events.slice(0, 60) : undefined,
           started: Number(msg.started) > 0 ? Number(msg.started) : undefined,
-          linked: Number(msg.linked) > 0 ? Number(msg.linked) : undefined });
+          linked: Number(msg.linked) > 0 ? Number(msg.linked) : undefined,
+          // PC health: what the helper's checks found, as counts, codes and names (the Worker checks every field)
+          health: msg.health && typeof msg.health === "object" && !Array.isArray(msg.health) ? msg.health : undefined });
         return;
       }
       // after a reconnect the PC lists the shells it still has; close the ones whose page is gone

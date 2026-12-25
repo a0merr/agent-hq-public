@@ -1,5 +1,7 @@
 # Agent HQ
 
+[![Tests](https://github.com/a0merr/agent-hq-public/actions/workflows/test.yml/badge.svg)](https://github.com/a0merr/agent-hq-public/actions/workflows/test.yml)
+
 A 3D office for your AI agents. Each agent gets a desk, and the desk lamp shows what the agent is doing: working, waiting for your approval, done, or broken. It runs on Cloudflare (a Worker plus a small D1 database). Claude Code reports in through its built-in HTTP hooks, and any other bot reports in with one Python call.
 
 ```
@@ -38,6 +40,9 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - The office in Discord: a channel per room with each bot posting under its own name, alerts with buttons (Mark seen, Snooze, Restart, Why did it fail?), and `/status`, `/ask`, `/run` and `/next` from your phone. Every request is checked against Discord's Ed25519 signature, and only your account can press anything.
 - It says why the PC went off: once the PC is back, the HQ reads Windows' own event log and says what shut it down (the Start menu, Windows Update, a command, a crash). It writes every sentence itself from a fixed list, so no text from the log reaches Discord, the page or an agent.
 - Daily spending limits from each agent's token cost, with an opt-in that ends a bot's run once it passes its limit, and one button that stops every bot that is running.
+- Drafted job applications you can read and send back from your phone: Read it opens the cover letter as plain text, and Ask for a change hands your note to the agent that wrote it. Nothing is ever submitted for you.
+- A daily PC health check, read from Windows' own records: devices with a problem, a failing or full disk, hardware errors, blue screens and shutdowns without warning. Device names stay on your own screen; agents and Discord get counts.
+- Tests on every push: both test sets run on GitHub from a workflow that can only read the repository (no secrets, no deploy, nothing installed), and a test checks it stays that way.
 
 ## Set up (about 15 minutes)
 
@@ -273,6 +278,15 @@ or `npm run ship -- -All`, deploys and restarts everything. `-NoDeploy` skips th
 restarts which bot is the `$botsFor` list at the top of `scripts\ship.ps1`. The PowerShell helper
 restarts last; if you run ship from the HQ's own PowerShell panel, it tells you to restart the helper
 from a normal window instead, since restarting it would close that panel.
+
+**Tests on GitHub** (Dec 25 2026): every push to `main` also runs both sets of tests on GitHub
+(`.github/workflows/test.yml`), on a clean Linux machine with nothing installed, so each commit shows a pass
+or fail mark next to it. That run can only read the repository: it holds no secrets and can't deploy.
+`test\money.py` skips itself there, because the runner doesn't have the `pnl-ledger` package; on your own PC
+a missing package still fails. `test\ci.mjs` checks that every `test\*.mjs` file is in `npm test` and that
+the workflow stays read-only. The first push that adds or changes a workflow needs a GitHub login that is
+allowed to (the `workflow` scope): if the push is refused for that, sign in again with `git credential-manager
+github login` and run `git push`.
 
 Your other projects ship from this folder too:
 
@@ -622,8 +636,12 @@ for your phone listing what's waiting on you, with a button for each:
   email). Approving never publishes: you still publish in the GoodPicks review queue. A pick whose
   game day has passed, or that isn't a draft any more, is refused. The pick leaves the list, and the
   desk goes idle once every pick is answered.
-- **Job applications**: **I applied** (tap twice) on the Applications desk's "To submit", after you've
-  submitted it yourself. Same as **Mark applied** in the HQ.
+- **Job applications**: **Read it** opens the cover letter drafted for it, read from your PC, in a reader that
+  fills the screen. Under the letter, **Ask for this change** sends what you type to the Career agent on your PC,
+  which changes that one letter and rebuilds its PDF (Dec 25 2026: until then the phone could only mark one
+  applied, not read it or send it back). Then **I applied** (tap twice), after you've submitted it yourself: the
+  same as **Mark applied** in the HQ. The letter is shown as text: nothing in it can run as markup
+  (`public/letter.js`, `test/letter.mjs`).
 - **Scanner price gaps and other desks**: **Mark seen** or **Later (1 hr)**. Nothing trades.
 - **A bot that missed its run**: **Restart**, the same as Restart in the HQ.
 
@@ -680,6 +698,31 @@ never reported. To see the raw events yourself:
 ```powershell
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074,6008,41; StartTime=(Get-Date).AddDays(-3)} | Format-List TimeCreated, Id, Message
 ```
+
+**PC health** (Dec 25 2026): once a day, and again 10 minutes after the PC comes back from being off, the HQ
+asks the helper for the checks you would otherwise run by hand in PowerShell:
+
+- devices Windows says have a problem (a missing or failed driver), by name and Windows' code. A device you
+  turned off yourself, or one that isn't plugged in, doesn't count;
+- a disk that reports Warning or Unhealthy, and a drive with under 20 GB free when that is also under 15% of it;
+- in the last 7 days: shutdowns without warning, blue screens (with the last stop code), and hardware errors
+  Windows logged (those it couldn't correct, and those it corrected by itself);
+- a Windows update waiting for a restart, since Windows may then restart the PC, and your bots, by itself.
+
+When it finds something, the Inbox shows one amber line, **PC health: N things to look at**, with each finding
+as a sentence and **Got it**. Got it hides the line (logged-in person only: a bot can't hide a finding). It
+comes back only when something new turns up, or when a finding that went away returns. Discord's main channel
+hears of a new finding once, without a ping; a disk that reports a problem pings you and buzzes your phone
+(outside quiet hours). Chief reads every current finding with `chief.py status`. Set `PC_HEALTH` to `off` in
+`wrangler.jsonc` to turn the check off.
+
+The helper only reads (`pc_health` in `scripts\hq_shell.py`: one PowerShell call of `Get-` commands, with a
+20-second limit). It sends counts, codes and times, plus device and disk names cut down to plain characters;
+the HQ checks every field again and writes each sentence itself. The names are shown on your own Inbox line
+only: Discord and Chief get the findings without them ("3 devices have a problem with their driver or
+setup."), so a name a device gives itself can't reach an agent. A part the PC couldn't read is left out
+rather than reported as fine. It can't read temperatures: Windows doesn't offer them without extra software.
+`python test\hq_shell_health.py` ends with what your own PC answered, in counts.
 
 **Missed runs while the PC is on**: scheduled bots say when they'll check in next (`next_run`): the
 GoodPicks scheduler, Job deadlines, Money, Inbox and Calendar, Job Hunter, and the prediction edge
@@ -1100,7 +1143,12 @@ test/smoke.mjs               API test with an in-memory database
 test/push.mjs                reports and phone alert tests
 test/usage.mjs               usage, token metrics and bot review tests
 test/limits.mjs              daily spending limits tests, and Stop it at the limit
-test/pc.mjs                  PC offline, and why it went off once it is back
+test/pc.mjs                  PC offline, why it went off once it is back, and the daily PC health check
+.github/workflows/test.yml   runs the tests on GitHub for every push (read-only: no secrets, no deploy)
+test/ci.mjs                  every test file is in npm test, and the GitHub workflow stays read-only
+test/hq_shell_health.py      PC health on the helper: what it reads from Windows and what it sends
+public/letter.js             a cover letter's text as blocks, for the phone page's Read it
+test/letter.mjs              the phone page's Read it: letters stay text
 test/bot_session.py          a bot run's session link, and stopping at its spending limit
 test/sessions.mjs            closed sessions, the sweep and the App label
 test/job_deadlines.py        application deadlines desk test

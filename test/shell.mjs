@@ -433,6 +433,20 @@ assert.equal(q4e.since, 0);
 await say(pc, { t: "task", id: q4e.id, ok: true, events: Array.from({ length: 80 }, (_, i) => ({ t: i })), started: "soon", linked: -5 });
 const capped = await (await pending).json();
 assert.deepEqual([capped.events.length, capped.started, capped.linked], [60, undefined, undefined], "a long list is cut, and times that aren't times are dropped");
+// PC health: the question carries nothing but itself, and the answer's findings come back (the Worker checks each field)
+pending = ask({ action: "health", name: "x", key: "y", note: "z", since: 5, path: "C:\\x", email: "HQ" });
+await new Promise((ok) => setTimeout(ok, 0));
+const q4f = pc.sent.shift();
+assert.deepEqual(Object.keys(q4f).sort(), ["action", "email", "id", "name", "t"]);
+assert.equal(q4f.action, "health");
+await say(pc, { t: "task", id: q4f.id, ok: true, health: { days: 7, parts: ["reboot"], reboot: true }, secret: "not passed on" });
+assert.deepEqual(await (await pending).json(), { pc: true, ok: true, health: { days: 7, parts: ["reboot"], reboot: true } });
+for (const notFindings of ["all fine", ["dev"], 7, null]) {
+  pending = ask({ action: "health", email: "HQ" });
+  await new Promise((ok) => setTimeout(ok, 0));
+  await say(pc, { t: "task", id: pc.sent.shift().id, ok: true, health: notFindings });
+  assert.deepEqual(await (await pending).json(), { pc: true, ok: true }, "an answer that isn't a set of findings is dropped");
+}
 pending = ask({ action: "log", name: "AgentHQ - Inbox", email: "owner@example.com" });
 await new Promise((ok) => setTimeout(ok, 0));
 const q5 = pc.sent.shift();

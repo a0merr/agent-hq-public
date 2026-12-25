@@ -24,6 +24,7 @@
 //   GET    /api/push/key | POST /api/push/subscribe | /unsubscribe | /test   phone alerts (viewer cookie)
 //   GET    /api/push/latest  what the newest phone alert says (the service worker shows it)
 //   GET    /api/pc           is your PC connected, and when was it last heard from (viewer cookie)
+//   POST   /api/pc/health    {seen: [keys]}: Got it, on the Inbox's PC health line (viewer login only)
 //   GET    /api/quiet | POST {on, from, to}  quiet hours for phone alerts (hours 0-23 in HQ_TZ; set: viewer login only).
 //                            Alerts in quiet hours wait and come as one message when they end.
 //   POST   /api/login        {password} -> sets the viewer cookie: a session for this device, good for 30 days
@@ -186,6 +187,7 @@ export default {
       if (pathname === "/api/push/test" && method === "POST") return await pushTest(request, env, url, ctx);
       if (pathname === "/api/quiet" && (method === "GET" || method === "POST")) return await quietRoute(request, env, url);
       if (pathname === "/api/pc" && method === "GET") return await pcRoute(request, env);
+      if (pathname === "/api/pc/health" && method === "POST") return await pcHealthSeen(request, env, url);
       if (pathname === "/api/summary" && method === "GET") return await summaryRoute(request, env);
       if (pathname === "/api/usage" && method === "GET") return await usageRoute(request, env, url);
       if (pathname === "/api/review" && method === "GET") return await reviewRoute(request, env);
@@ -230,6 +232,8 @@ export default {
       await discordCron(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("discord", err));
       await publishWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("publish watch", err));
       await alertSweep(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("alert sweep", err));
+      // last: the PC takes a few seconds to answer this one
+      await pcHealthWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc health", err));
       return summary;
     })());
   },
@@ -778,6 +782,7 @@ async function status(request, env) {
     overLimit,
     limitStops: stopRows.results.map((r) => r.k.slice(LIMIT_STOP.length)), // desks with "Stop it at the limit" on
     outages: await pcOutages(env), // the PC's last few times offline and why (pcBackWatch)
+    health: await pcHealthAll(env), // what the daily PC health check found (pcHealthWatch); null until the first one
     boards: Object.fromEntries(boardRows.results.map((r) => [r.k.slice(6), parseDetail(r.v)])),
   });
 }
@@ -1879,8 +1884,11 @@ async function pcRoute(request, env) {
   if (!shellOn(env)) return json({ on: false });
   try {
     const last = (await pcOutages(env))[0];
+    // the findings with their names are for a logged-in person: a script holding the agent token gets them from
+    // GET /api/status instead, without the names
+    const health = (await isPerson(request, env)) ? await pcHealthNew(env) : null;
     return json({ on: true, ...(await pcPresence(env)), bots: await pcBots(env),
-      ...(last && Date.now() - last.on < OUTAGE_SHOWN_MS ? { last } : {}) });
+      ...(last && Date.now() - last.on < OUTAGE_SHOWN_MS ? { last } : {}), ...(health ? { health } : {}) });
   } catch {
     return json({ on: true, online: false, seen: null, bots: null, error: "The relay isn't reachable right now." });
   }
@@ -2100,6 +2108,214 @@ export async function pcBackWatch(env, now = Date.now()) {
   await watchToDiscord(env, "\u{1F5A5}\uFE0F", "Your PC is back",
     `Off from ${sinceWhen(off, now, tz)} to ${sinceWhen(on, now, tz)} (${spanText(on - off)}). ${why}`, "/?tab=checkup", "Open the Inbox", true);
   return "told";
+}
+
+// ---------- PC health (Dec 25 2026) ----------
+// The checks you'd otherwise run by hand in PowerShell, once a day and again after the PC comes back from being off:
+// devices Windows says have a problem, a disk that doesn't report Healthy or is almost full, hardware errors, blue
+// screens and shutdowns without warning in the last 7 days, and an update waiting for a restart. The cron asks the
+// PC's helper (scripts/hq_shell.py pc_health: it only reads). The Inbox gets one line while there is a finding you
+// haven't said "Got it" to; Discord hears of a new one once, quietly (a failing disk pings you); Chief reads them all
+// (GET /api/status, health).
+// The helper sends counts, codes and times, plus device and disk names cut to plain characters. This checks every
+// field again and writes each sentence itself. The names go to your own Inbox line only: Discord and Chief get the
+// findings without them, so a name a device gives itself can't reach an agent.
+const PC_HEALTH = "pc_health"; // meta: {t: checked, asked: last try, parts: what the PC could read, items: [{k, s, g, n}]}
+const PC_HEALTH_SEEN = "pc_health_seen"; // meta: the keys of findings you've said Got it to
+export const HEALTH_EVERY_MS = 24 * 3600_000;
+export const HEALTH_RETRY_MS = 3600_000; // after an ask the PC didn't answer (an older helper, or a slow start)
+export const HEALTH_SETTLE_MS = 10 * 60_000; // after the PC is back: Windows is still starting and writing its log
+// each part of the check, and the findings (by the start of their key) that come from it
+const HEALTH_PARTS = { dev: ["dev:"], disk: ["disk:"], vol: ["low:"], ev: ["crash:", "bsod:", "hw:"], reboot: ["reboot"] };
+const DEVICE_SKIP = [22, 45]; // you turned the device off yourself; it isn't plugged in right now
+const DEVICE_WORDS = {
+  1: "isn't set up correctly", 3: "has a damaged driver", 10: "can't start", 14: "needs a restart before it works",
+  18: "needs its driver installed again", 28: "has no driver installed", 29: "is turned off in the BIOS",
+  31: "isn't working: Windows can't load its driver", 32: "has its driver turned off", 37: "has a driver that failed to start",
+  39: "has a driver Windows can't load", 43: "was stopped by Windows after it reported a problem",
+  48: "has a driver Windows blocked", 52: "has a driver Windows can't verify",
+};
+const HEALTH_NAME = /^[A-Za-z0-9 ._()+#-]{1,60}$/;
+
+// What the helper found, checked, as findings: {parts, items: [{k: its key, s: the sentence for your Inbox,
+// g: the same for Discord and Chief when it names nothing, n: how many devices}]}.
+export function healthItems(raw, now = Date.now(), tz = "America/New_York") {
+  const h = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const parts = [...new Set(Array.isArray(h.parts) ? h.parts : [])].filter((p) => Object.hasOwn(HEALTH_PARTS, p));
+  const items = [];
+  const add = (it) => { if (!items.some((x) => x.k === it.k)) items.push(it); };
+  const whole = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : null);
+  const recent = (t) => (Number.isFinite(t) && t > now - 8 * 86_400_000 && t <= now + 3600_000 ? t : null);
+  const when = (t) => `${localTime(t, tz, { weekday: "short" })} at ${localTime(t, tz, { hour: "numeric", minute: "2-digit" })}`;
+  const name = (v, or) => { const s = String(v ?? "").trim(); return HEALTH_NAME.test(s) ? s : or; };
+  const list = (v, max) => (Array.isArray(v) ? v.slice(0, max).filter((x) => x && typeof x === "object") : []);
+  if (parts.includes("dev")) {
+    for (const d of list(h.devices, 20)) {
+      const code = whole(d.code, 1, 99);
+      if (code === null || DEVICE_SKIP.includes(code)) continue;
+      const who = name(d.name, "A device");
+      const n = whole(d.n, 1, 40) ?? 1;
+      add({ k: `dev:${code}:${who}`, s: `${who}${n > 1 ? ` (${n} of them)` : ""} ${DEVICE_WORDS[code] || "has a problem"} (Windows code ${code}).`, n });
+    }
+  }
+  if (parts.includes("disk")) {
+    for (const d of list(h.disks, 8)) {
+      if (d.health !== "Warning" && d.health !== "Unhealthy") continue;
+      const who = name(d.name, "A disk");
+      add({ k: `disk:${d.health}:${who}`, s: `${who} reports ${d.health}: back up what's on it, then check the disk.` });
+    }
+  }
+  if (parts.includes("vol")) {
+    for (const v of list(h.low, 8)) {
+      const free = whole(v.free_gb, 0, 1_000_000);
+      const size = whole(v.size_gb, 1, 1_000_000);
+      if (!/^[A-Z]:$/.test(String(v.drive ?? "")) || free === null || size === null || free > size) continue;
+      const s = `Drive ${v.drive} is almost full: ${free} GB free of ${size} GB.`;
+      add({ k: `low:${v.drive}`, s, g: s });
+    }
+  }
+  if (parts.includes("ev")) {
+    const of = (v) => (v && typeof v === "object" ? v : {});
+    const [c, b, w] = [of(h.crashes), of(h.bluescreens), of(h.hardware)];
+    // Windows writes both of these when it next starts, so their time is when it came back, not when it went down
+    let n = whole(c.n, 1, 500);
+    let last = recent(c.last);
+    if (n && last) {
+      const s = `It went down without warning ${n === 1 ? "once" : `${n} times`} in the last 7 days: a crash, a power cut or the power button held down. `
+        + `Windows noted ${n === 1 ? "it" : "the last one"} when it next started, on ${when(last)}.`;
+      add({ k: `crash:${last}`, s, g: s });
+    }
+    n = whole(b.n, 1, 500);
+    last = recent(b.last);
+    if (n && last) {
+      const code = whole(b.code, 1, 0xffffffff);
+      const s = `Windows stopped with a blue screen ${n === 1 ? "once" : `${n} times`} in the last 7 days${code ? ` (${n === 1 ? "" : "last "}stop code 0x${code.toString(16).toUpperCase()})` : ""}. `
+        + `It noted ${n === 1 ? "it" : "the last one"} when it next started, on ${when(last)}.`;
+      add({ k: `bsod:${last}`, s, g: s });
+    }
+    const errors = whole(w.errors, 1, 5000);
+    last = recent(w.last);
+    if (errors && last) {
+      const s = `Windows logged ${plural(errors, "hardware error")} in the last 7 days, the last on ${when(last)}. That points at the processor, the memory or a card, not at a program.`;
+      add({ k: `hw:err:${last}`, s, g: s });
+    }
+    const warnings = whole(w.warnings, 1, 5000);
+    if (warnings) {
+      const s = `Windows logged ${plural(warnings, "hardware error")} that it corrected by itself in the last 7 days. A few are harmless; a number that keeps rising is worth a look.`;
+      add({ k: "hw:warn", s, g: s });
+    }
+  }
+  if (parts.includes("reboot") && h.reboot === true) {
+    const s = "A Windows update is waiting for a restart. Windows may restart the PC by itself, which stops your bots: restart it when they're idle.";
+    add({ k: "reboot", s, g: s });
+  }
+  return { parts, items };
+}
+// The findings without the names a device or disk gives itself: what Discord and Chief get.
+export function healthLines(items) {
+  const out = [];
+  const devices = items.filter((i) => i.k.startsWith("dev:")).reduce((n, i) => n + (Number(i.n) || 1), 0);
+  if (devices) out.push(`${plural(devices, "device")} ${devices === 1 ? "has" : "have"} a problem with ${devices === 1 ? "its" : "their"} driver or setup.`);
+  const disks = items.filter((i) => i.k.startsWith("disk:")).length;
+  if (disks) out.push(disks === 1 ? "A disk reports a problem: back up what's on it." : `${disks} disks report a problem: back up what's on them.`);
+  for (const i of items) if (i.g) out.push(i.g);
+  return out;
+}
+async function healthStored(env) {
+  const v = parseDetail((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(PC_HEALTH).first())?.v);
+  const items = (Array.isArray(v.items) ? v.items : []).filter((i) => i && typeof i.k === "string" && i.k && typeof i.s === "string")
+    .map((i) => ({ k: i.k.slice(0, 120), s: clean(i.s, 300), ...(i.g ? { g: clean(i.g, 300) } : {}), ...(Number(i.n) > 1 ? { n: Number(i.n) } : {}) }));
+  return { t: Number(v.t) || 0, asked: Number(v.asked) || 0, parts: (Array.isArray(v.parts) ? v.parts : []).filter((p) => Object.hasOwn(HEALTH_PARTS, p)), items };
+}
+async function healthSeen(env) {
+  try {
+    const list = JSON.parse((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(PC_HEALTH_SEEN).first())?.v || "[]");
+    return Array.isArray(list) ? list.filter((k) => typeof k === "string").slice(0, 100) : [];
+  } catch {
+    return [];
+  }
+}
+// For the page (GET /api/pc): the findings you haven't said Got it to, with their names. null when there are none.
+async function pcHealthNew(env) {
+  if (!env.DB) return null;
+  const st = await healthStored(env);
+  const seen = await healthSeen(env);
+  const items = st.items.filter((i) => !seen.includes(i.k)).map((i) => ({ k: i.k, s: i.s }));
+  return items.length ? { t: st.t, items, known: st.items.length - items.length } : null;
+}
+// For Chief (GET /api/status): every finding, without the names. null until the PC has been checked once.
+async function pcHealthAll(env) {
+  if (!env.DB) return null;
+  const st = await healthStored(env);
+  if (!st.t) return null;
+  const seen = await healthSeen(env);
+  return { t: st.t, lines: healthLines(st.items), unread: st.items.filter((i) => !seen.includes(i.k)).length };
+}
+// POST /api/pc/health {seen: [keys]}: Got it, on the Inbox's PC health line. A person on the HQ page only. The
+// findings stay known (Chief still reads them); the line comes back when something new turns up.
+async function pcHealthSeen(request, env, url) {
+  const denied = await personOnly(request, env, url);
+  if (denied) return denied;
+  const body = await request.json().catch(() => ({}));
+  await ensureSchema(env.DB);
+  const now = new Set((await healthStored(env)).items.map((i) => i.k));
+  const keys = (Array.isArray(body?.seen) ? body.seen : []).filter((k) => typeof k === "string" && now.has(k));
+  if (!keys.length) return json({ ok: false, error: "Send {seen: [...]}: the findings you've read." }, 400);
+  const seen = [...new Set([...(await healthSeen(env)).filter((k) => now.has(k)), ...keys])];
+  await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_HEALTH_SEEN, JSON.stringify(seen)).run();
+  return json({ ok: true, note: "Got it. This line comes back only if something new turns up." });
+}
+// Called by the cron: asks the PC once a day (PC_HEALTH: "off" for never), and once it has been back for 10 minutes
+// after being off. Says a new finding once.
+export async function pcHealthWatch(env, now = Date.now()) {
+  if (!shellOn(env) || !env.DB || String(env.PC_HEALTH ?? "").toLowerCase() === "off") return "off";
+  let p;
+  try {
+    p = await pcPresence(env);
+  } catch {
+    return "relay unreachable";
+  }
+  if (!p.online) return "offline";
+  await ensureSchema(env.DB);
+  const prev = await healthStored(env);
+  const back = Number((await pcOutages(env))[0]?.on) || 0;
+  if (prev.t && now - prev.t < HEALTH_EVERY_MS && !(back > prev.t && now - back >= HEALTH_SETTLE_MS)) return "not due";
+  if (prev.asked > prev.t && now - prev.asked < HEALTH_RETRY_MS) return "asked lately";
+  const keep = (v) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_HEALTH, JSON.stringify(v));
+  let answer = null;
+  try {
+    const res = await relayStub(env).fetch("https://relay/task", { method: "POST", body: JSON.stringify({ action: "health", email: "HQ" }) });
+    const data = await res.json();
+    if (data?.ok) answer = data.health;
+  } catch {
+    // asked again in an hour
+  }
+  const tz = env.HQ_TZ || "America/New_York";
+  const { parts, items: found } = healthItems(answer, now, tz);
+  if (!parts.length) {
+    await keep({ ...prev, asked: now }).run();
+    return "no answer";
+  }
+  // a part the PC couldn't read this time keeps what it said last time, so nothing vanishes and comes back as new
+  const missing = Object.entries(HEALTH_PARTS).filter(([part]) => !parts.includes(part) && prev.parts.includes(part));
+  const kept = prev.items.filter((i) => missing.some(([, starts]) => starts.some((x) => i.k.startsWith(x))));
+  const items = [...found, ...kept];
+  const keys = new Set(items.map((i) => i.k));
+  const seen = (await healthSeen(env)).filter((k) => keys.has(k)); // a finding that went away and returns is news again
+  await env.DB.batch([
+    keep({ t: now, asked: now, parts: [...parts, ...missing.map(([part]) => part)], items }),
+    env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_HEALTH_SEEN, JSON.stringify(seen)),
+  ]);
+  const was = new Set(prev.items.map((i) => i.k));
+  const fresh = items.filter((i) => !was.has(i.k));
+  if (!fresh.length) return items.length ? "nothing new" : "healthy";
+  const lines = healthLines(fresh);
+  const title = lines.length === 1 ? "PC health: 1 new thing to look at" : `PC health: ${lines.length} new things to look at`;
+  // a disk that reports a problem is the one finding worth a buzz; the rest are there to read
+  const loud = fresh.some((i) => i.k.startsWith("disk:")) && !isQuiet(await quietSettings(env), now, tz);
+  if (loud) await pushMessage(env, { title, body: clean(lines.join(" "), 300), url: "/?tab=checkup", tag: "pc-health" }, env.HQ_URL || "https://agent-hq.example");
+  await watchToDiscord(env, "\u{1FA7A}", title, lines.join(" "), "/?tab=checkup", "Open the Inbox", !loud);
+  return `told ${lines.length}`;
 }
 
 // The run a scheduled bot said was next (its check-in's next_run), if it came and went with no

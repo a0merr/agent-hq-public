@@ -2,7 +2,7 @@
 // with real Ed25519 signatures. Run:  node test/discord.mjs
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import worker, { _resetSchemaForTests, sendAlert, quietCatchup, discordCron, pcWatch, pcBackWatch, missedWatch, alertSweep, dropItem, outputWatch, checkLimits, followUp, discordTasks, DISCORD_TASKS_DEFAULT, nextItems, DISCORD_NOTE } from "../src/index.js";
+import worker, { _resetSchemaForTests, sendAlert, quietCatchup, discordCron, pcWatch, pcBackWatch, pcHealthWatch, missedWatch, alertSweep, dropItem, outputWatch, checkLimits, followUp, discordTasks, DISCORD_TASKS_DEFAULT, nextItems, DISCORD_NOTE } from "../src/index.js";
 import { plain, defang, verifyDiscord, botReady, talkOn, roomChannel, posterName, postDiscord, postAs, pieces, RETRY_MS, COMMANDS } from "../src/discord.js";
 
 class Stmt {
@@ -1421,6 +1421,52 @@ const setMap = (m) => env.DB.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALU
   posts.length = 0;
   assert.equal(await pcBackWatch(env, Date.parse("2026-12-24T21:45:00Z")), "told");
   assert.match(posts[0].body.content, /\nOff from Wed 9:29 PM to 4:41 PM \(19 hours 12 minutes\)\. It was shut down from the Start menu, signed in as sam\.$/);
+  presence = { pc: true, seen: Date.now() };
+}
+
+// ---------- PC health: a new finding is said once, quietly, and without a name a device or disk gave itself ----------
+{
+  const db = env.DB.db;
+  db.prepare("DELETE FROM meta WHERE k IN ('pc_gone', 'pc_outages', 'pc_health', 'pc_health_seen')").run();
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: false, from: 23, to: 7 }));
+  const now = Date.parse("2026-12-25T13:00:00Z"); // Fri 8:00 AM in New York
+  const crash = Date.parse("2026-12-24T07:19:00Z"); // Thu 2:19 AM
+  const ALL = ["dev", "disk", "vol", "ev", "reboot"];
+  const found = (extra = {}) => ({ ok: true, health: { days: 7, parts: ALL, devices: [{ name: "Microsoft Basic Display Adapter", code: 10, n: 1 }, { name: "UCM-UCSI ACPI Device", code: 31, n: 2 }],
+    disks: [], low: [], crashes: { n: 2, last: crash }, reboot: false, ...extra } });
+  presence = { pc: true, seen: now };
+  tasks.length = 0;
+  posts.length = 0;
+  pcSays = found();
+  assert.equal(await pcHealthWatch(env, now), "told 2");
+  assert.deepEqual(tasks, [{ action: "health", email: "HQ" }]);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.content, "\u{1FA7A} **PC health: 2 new things to look at**\n3 devices have a problem with their driver or setup. "
+    + "It went down without warning 2 times in the last 7 days: a crash, a power cut or the power button held down. Windows noted the last one when it next started, on Thu at 2:19 AM.");
+  assert.equal(posts[0].body.flags & 4096, 4096, "quietly");
+  assert.ok(!posts[0].body.content.includes("<@") && !posts[0].body.allowed_mentions?.users?.length, "nobody is pinged");
+  assert.deepEqual(labels(posts[0]), ["Open the Inbox"]);
+  assert.ok(!/Display Adapter|UCM/.test(JSON.stringify(posts[0].body)), "the names stay on your own Inbox line");
+  // the same findings tomorrow: nothing is said again
+  pcSays = found();
+  assert.equal(await pcHealthWatch(env, now + 24 * 3600_000), "nothing new");
+  assert.equal(posts.length, 1);
+  // a disk that reports a problem pings you; its name still doesn't leave the HQ page
+  posts.length = 0;
+  pcSays = found({ disks: [{ name: "Example NVMe 1TB", health: "Warning" }] });
+  assert.equal(await pcHealthWatch(env, now + 48 * 3600_000), "told 1");
+  assert.equal(posts[0].body.content, `<@${env.DISCORD_USER_ID}> \u{1FA7A} **PC health: 1 new thing to look at**\nA disk reports a problem: back up what's on it.`);
+  assert.deepEqual(posts[0].body.allowed_mentions?.users, [env.DISCORD_USER_ID]);
+  assert.equal(posts[0].body.flags & 4096, 0, "this one buzzes");
+  assert.ok(!JSON.stringify(posts[0].body).includes("Example NVMe"));
+  // in quiet hours even that waits in the Inbox without a buzz
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: true, from: 0, to: 23 }));
+  posts.length = 0;
+  pcSays = found({ disks: [{ name: "Example NVMe 1TB", health: "Unhealthy" }] });
+  assert.equal(await pcHealthWatch(env, now + 72 * 3600_000), "told 1");
+  assert.ok(!posts[0].body.content.includes("<@") && (posts[0].body.flags & 4096) === 4096);
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: false, from: 23, to: 7 }));
+  db.prepare("DELETE FROM meta WHERE k IN ('pc_health', 'pc_health_seen')").run();
   presence = { pc: true, seen: Date.now() };
 }
 

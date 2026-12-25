@@ -1,7 +1,9 @@
 // Agent HQ approval page (public/approve.html): what your bots are waiting on, answered from your phone.
 // GoodPicks picks: Approve / Decline (records your answer; publishing stays in the GoodPicks review queue).
-// Job applications: I applied (after you submit it yourself). Other desks: Mark seen / Later.
+// Job applications: Read it (the cover letter drafted for it, with Ask for a change under it), then I applied
+// (after you submit it yourself). Other desks: Mark seen / Later.
 // A bot that missed its run: Restart. Every action needs the viewer login and Cloudflare Access, like the HQ.
+import { letterBlocks } from "./letter.js";
 
 const $ = (id) => document.getElementById(id);
 function h(tag, attrs = {}, ...kids) {
@@ -148,7 +150,9 @@ function itemRow(desk, it) {
       button("Approve", key, () => pick(it, "approve"), "approve"),
       armable("Decline", "Tap again to decline", `decline:${it.k}`, key, () => pick(it, "decline"), "decline"));
   } else if (it.a === "applied" && !done) {
-    actions = h("div", { class: "row" }, armable("I applied", "Tap again: you submitted it?", `applied:${it.k}`, key, () => applied(it)));
+    actions = h("div", { class: "row" },
+      button("Read it", `read:${it.k}`, () => readLetter(it)),
+      armable("I applied", "Tap again: you submitted it?", `applied:${it.k}`, key, () => applied(it)));
   }
   return h("li", { class: "item" },
     h("div", { class: "item-text" }, it.t),
@@ -208,6 +212,66 @@ function deskAction(desk, what) {
   return act(`${what}:${desk.id}`, path, what === "snooze" ? { for: "hour" } : {}, load);
 }
 const restart = (m, t) => act(`restart:${m.id}`, "/api/tasks", { action: "restart", name: t.name }, () => { state.tasks = null; load(); });
+
+// ---------- Read it, and Ask for a change ----------
+// The cover letter drafted for an application, read from your PC when you ask (the Worker's /api/letter; the HQ keeps
+// no copy), in a reader that fills the screen. Under it, Ask for a change: what you type goes to the Career agent on
+// your PC (/api/revise), which changes that one letter and rebuilds its PDF. Neither submits anything: you do, then
+// I applied. The same two routes, and the same login checks, as the full HQ.
+const reader = { key: "" }; // the application whose letter is open
+const inline = (runs) => runs.map((r) => (r.b ? h("strong", {}, r.t) : r.t));
+function letterNodes(text) {
+  return letterBlocks(text).map((b) => (b.type === "ul" || b.type === "ol"
+    ? h(b.type, {}, b.items.map((runs) => h("li", {}, inline(runs))))
+    : h(b.type === "h" ? "h3" : "p", {}, inline(b.runs))));
+}
+function readerNote(text, kind = "") {
+  const el = $("reader-result");
+  el.hidden = !text;
+  el.className = `result ${kind}`.trim();
+  el.textContent = text;
+}
+function closeReader() {
+  reader.key = "";
+  if ($("reader").open) $("reader").close();
+}
+async function readLetter(it) {
+  reader.key = it.k;
+  $("reader-for").textContent = it.t || "";
+  $("reader-body").replaceChildren(h("p", { class: "hint" }, "Getting it from your PC\u2026"));
+  $("reader-fix").hidden = true;
+  $("reader-note").value = "";
+  $("reader-send").disabled = false;
+  readerNote("");
+  if (!$("reader").open) $("reader").showModal();
+  const { status, data } = await api("/api/letter", { key: it.k });
+  if (reader.key !== it.k) return; // closed, or another letter was opened meanwhile
+  if (status === 401) { closeReader(); return; } // logged out: the login form is behind the reader
+  if (!data.ok || typeof data.text !== "string") {
+    $("reader-body").replaceChildren(h("p", { class: "result bad" }, data.error || "That didn't work."));
+    return;
+  }
+  $("reader-body").replaceChildren(...letterNodes(data.text));
+  $("reader-fix").hidden = false;
+  document.querySelector(".reader-scroll").scrollTop = 0;
+}
+$("reader-close").addEventListener("click", closeReader);
+$("reader").addEventListener("close", () => { reader.key = ""; }); // closed with the back gesture or Esc
+$("reader-fix").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const key = reader.key;
+  const text = $("reader-note").value.trim();
+  if (!key || $("reader-send").disabled) return;
+  if (text.length < 3) { readerNote("Say what to change first.", "bad"); return; }
+  $("reader-send").disabled = true;
+  readerNote("Asking the Career agent on your PC\u2026");
+  const { status, data } = await api("/api/revise", { key, note: text });
+  if (reader.key !== key) return;
+  if (status === 401) { closeReader(); return; }
+  readerNote(data.ok ? data.note || "The Career agent is on it." : data.error || "That didn't work.", data.ok ? "ok" : "bad");
+  $("reader-send").disabled = !!data.ok; // started: one change at a time, and Read it again shows the result
+  if (data.ok) $("reader-note").value = "";
+});
 
 // ---------- devices ----------
 async function loadDevices() {

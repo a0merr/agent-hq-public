@@ -182,7 +182,7 @@ def format_status(st: dict) -> str:
         lines.append(f"- {a.get('name')} [{a.get('group')}]: {a.get('message') or ''} ({ago(a.get('updatedAt'))}){extra}")
         if state in ("needs_approval", "error"):
             lines += [f"    - {t}" for t in items_text(d)]
-    return ("\n".join(lines).strip() or "No desks yet.") + format_outages(st)
+    return ("\n".join(lines).strip() or "No desks yet.") + format_outages(st) + format_health(st)
 
 
 def format_outages(st: dict, days: float = 7) -> str:
@@ -200,6 +200,27 @@ def format_outages(st: dict, days: float = 7) -> str:
         until = f"{b:%I:%M %p}" if a.date() == b.date() else f"{b:%a %b %d, %I:%M %p}"
         rows.append(f"- {a:%a %b %d, %I:%M %p} to {until}: {str(o.get('why') or 'No reason recorded.')[:500]}")
     return ("\n\n## Your PC was offline (the reason is from Windows' own log; newest first)\n" + "\n".join(rows)) if rows else ""
+
+
+def format_health(st: dict) -> str:
+    """What the HQ's daily PC health check found (pcHealthWatch in src/index.js): devices with a problem, a disk that
+    isn't healthy or is almost full, hardware errors, blue screens and shutdowns without warning in the last 7 days,
+    an update waiting for a restart. The HQ writes each line itself from counts and codes Windows gave it, without
+    device or disk names, so these are Windows' facts and not a bot's words."""
+    h = st.get("health")
+    if not isinstance(h, dict):
+        return ""
+    try:
+        when = datetime.fromtimestamp(float(h["t"]) / 1000)
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return ""
+    lines = [x[:300] for x in h["lines"] if isinstance(x, str) and x.strip()][:12] if isinstance(h.get("lines"), list) else []
+    head = f"\n\n## PC health (checked {when:%a %b %d, %I:%M %p}; from Windows' own records)\n"
+    if not lines:
+        return head + "- Nothing wrong found."
+    unread = h.get("unread")
+    tail = f"\n({unread} not yet marked Got it in the Inbox.)" if isinstance(unread, int) and not isinstance(unread, bool) and unread > 0 else ""
+    return head + "\n".join(f"- {x}" for x in lines) + tail
 
 
 def format_boards(st: dict, now_ms: float | None = None) -> str:

@@ -15,7 +15,7 @@
   <script type="module" src="./approve.js"></script>
 </head>
 <body>
-  <!-- The phone's approval page: what your bots are waiting on, with Approve / Decline, I applied, Restart.
+  <!-- The phone's approval page: what your bots are waiting on, with Approve / Decline, Read it, I applied, Restart.
        Nothing here publishes a pick, places a bet or applies to a job: it only records your answer. -->
   <header class="top">
     <h1>Waiting on you</h1>
@@ -44,6 +44,25 @@
       <button type="button" class="btn ghost" id="logout-me">Log out this phone</button>
     </div>
   </section>
+
+  <!-- Read it: the cover letter drafted for an application, read from your PC, with Ask for a change under it -->
+  <dialog class="reader" id="reader" aria-labelledby="reader-title">
+    <header class="reader-top">
+      <h2 id="reader-title">Cover letter</h2>
+      <button type="button" class="btn ghost" id="reader-close">Close</button>
+    </header>
+    <div class="reader-scroll">
+      <p class="hint" id="reader-for"></p>
+      <div class="letter" id="reader-body"></div>
+      <form class="fix" id="reader-fix" hidden>
+        <label for="reader-note">Something to fix?</label>
+        <textarea id="reader-note" rows="3" maxlength="500" placeholder="Say what should change, in your words"></textarea>
+        <div class="row"><button class="btn primary" type="submit" id="reader-send">Ask for this change</button></div>
+        <p class="hint">The Career agent on your PC changes this one letter and rebuilds its PDF. It never submits: you do, then tap I applied.</p>
+      </form>
+      <p class="result" id="reader-result" role="status" hidden></p>
+    </div>
+  </dialog>
 
   <form class="login" id="login" hidden>
     <h2>Agent HQ</h2>

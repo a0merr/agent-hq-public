@@ -108,6 +108,26 @@ _a, _b = _dt.fromtimestamp((_now - 2 * 3600_000) / 1000), _dt.fromtimestamp((_no
 assert f"- {_a:%a %b %d, %I:%M %p} to " in text and (f" to {_b:%I:%M %p}: " in text or f" to {_b:%a %b %d, %I:%M %p}: " in text), text
 assert chief.format_outages({"outages": "nope"}) == "" and chief.format_outages({}) == ""
 st.pop("outages")
+# the PC health check's findings, as the HQ wrote them (without device or disk names): Chief can say what's wrong with the PC
+assert "PC health" not in chief.format_status(st), "never checked, no heading"
+st["health"] = {"t": _now - 3600_000, "unread": 1, "lines": ["3 devices have a problem with their driver or setup.",
+                                                              "It went down without warning once in the last 7 days: a crash, a power cut or the power button held down.", 7, "  "]}
+text = chief.format_status(st)
+_c = _dt.fromtimestamp((_now - 3600_000) / 1000)
+assert text.rstrip().endswith(f"## PC health (checked {_c:%a %b %d, %I:%M %p}; from Windows' own records)\n"
+                              "- 3 devices have a problem with their driver or setup.\n"
+                              "- It went down without warning once in the last 7 days: a crash, a power cut or the power button held down.\n"
+                              "(1 not yet marked Got it in the Inbox.)"), text
+st["health"] = {"t": _now, "unread": 0, "lines": ["A disk reports a problem: back up what's on it."]}
+assert chief.format_health(st).endswith("\n- A disk reports a problem: back up what's on it."), "nothing unread, no note about it"
+assert chief.format_health({"health": {"t": _now, "lines": []}}).endswith("records)\n- Nothing wrong found.")
+assert chief.format_health({"health": {"t": _now, "lines": ["x" * 400]}}).endswith("- " + "x" * 300)
+assert len(chief.format_health({"health": {"t": _now, "lines": [f"Finding {i}." for i in range(30)]}}).split("\n- ")) == 13, "a dozen at most"
+for _bad in ({}, {"health": None}, {"health": "fine"}, {"health": {"lines": ["x"]}}, {"health": {"t": "soon", "lines": ["x"]}}, {"health": {"t": 1e30, "lines": ["x"]}}):
+    assert chief.format_health(_bad) == "", _bad
+assert chief.format_health({"health": {"t": _now, "lines": "x", "unread": 2}}).endswith("- Nothing wrong found.")
+assert chief.format_health({"health": {"t": _now, "lines": ["One finding."], "unread": True}}).endswith("\n- One finding."), "a count that isn't a number says nothing"
+st.pop("health")
 assert chief.format_waiting({"waiting": [], "missed": []}).startswith("Nothing is waiting on you")
 assert "NO OUTPUT: GoodPicks scheduler has made no picks in 3 days, last " in chief.format_waiting(
     {"waiting": [], "missed": [], "empty": [{"name": "GoodPicks scheduler", "what": "picks", "days": 3, "last": 1797692400000}]})

@@ -4240,7 +4240,7 @@ function scheduleText(a, d) {
 // Is your PC there? (GET /api/pc) Its PowerShell helper says "ping" to the HQ every minute; three missed
 // and the PC counts as offline: asleep, off or without internet. Bots on it don't run until it's back.
 
-const pcState = { at: 0, on: false, online: true, seen: null, bots: null, last: null };
+const pcState = { at: 0, on: false, online: true, seen: null, bots: null, last: null, health: null };
 // The last time it was offline and why ({off, on, why}): the HQ asks the PC what Windows logged once it is back
 // (pcBackWatch in src/index.js) and sends it here for 12 hours.
 const PC_WAS_OFF_MS = 12 * 3600_000;
@@ -4260,7 +4260,10 @@ async function loadPc() {
     if (!res.ok) return;
     const p = await res.json();
     const last = p.last && Number(p.last.off) > 0 && Number(p.last.on) > 0 ? { off: Number(p.last.off), on: Number(p.last.on), why: String(p.last.why || "") } : null;
-    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null, last });
+    // what the daily PC health check found that you haven't said Got it to: {t, known, items: [{k, s}]}
+    const found = (Array.isArray(p.health?.items) ? p.health.items : []).filter((i) => i && typeof i.k === "string" && typeof i.s === "string").map((i) => ({ k: i.k, s: i.s }));
+    const health = found.length ? { t: Number(p.health.t) || 0, known: Number(p.health.known) || 0, items: found } : null;
+    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null, last, health });
   } catch {
     return; // the HQ itself is unreachable: the connection label already says so
   }
@@ -4300,6 +4303,10 @@ function checkupItems(now = Date.now()) {
   // back now: when it was off and why, there to read for 12 hours (it doesn't count as needing you)
   const was = pcWasOff(now);
   if (was) items.push([{ id: "pc" }, "idle", `Your PC was off from ${pcClock(was.off, now)} to ${pcClock(was.on, now)}`, was.why]);
+  // the daily PC health check found something you haven't said Got it to (pcHealthWatch in src/index.js)
+  const hp = pcState.health;
+  if (hp) items.push([{ id: "pc" }, "needs_approval", `PC health: ${hp.items.length === 1 ? "1 thing" : `${hp.items.length} things`} to look at`,
+    `Checked ${pcClock(hp.t, now)}, from Windows' own records on your PC.${hp.known ? ` ${hp.known} more you've already seen.` : ""}`, false, "", healthBox]);
   for (const a of app.agents) {
     const st = stateOf(a);
     const age = now - a.updatedAt;
@@ -4334,18 +4341,54 @@ function renderCheckup() {
   // redraw only when something changed, so an open list doesn't jump on every refresh
   const key = JSON.stringify([items.map(([a, st, title, sub, ask]) => [a.id, st, title, sub, ask ? a.detail?.ask ?? null : null]),
     app.agents.length, [...checkupOpen], seenState, snoozeState, fileState, pcTasks.off, pcOffline() && pcState.seen,
-    itemState.busy, itemState.note, [...itemState.done], whyKey()]);
+    itemState.busy, itemState.note, [...itemState.done], whyKey(), healthState.busy, healthState.note, (pcState.health?.items || []).map((i) => i.k)]);
   if (key === checkupKey && panel.childElementCount) return;
   checkupKey = key;
   if (!items.length) {
     panel.replaceChildren(h("p", { class: "ok" }, h("span", { class: "dot", color: STATES.working.hex }), app.agents.length ? "Nothing needs you. Every agent looks healthy." : "No agents to check yet."));
     return;
   }
-  panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub, ask, why]) =>
+  // a line about the PC itself wraps: its reason or findings are sentences, not a one-line status
+  panel.replaceChildren(h("ul", { class: "checks" }, items.map(([a, st, title, sub, ask, why, extra]) =>
     h("li", {}, h("span", { class: "dot", color: STATES[st].hex }),
-      h("span", {}, h("b", {}, title), h("span", { class: "sub" }, sub), ask ? waitingDetails(a) : null,
-        why ? h("span", { class: "why-row" }, whyButton(a, why)) : null), h("span", {}))
+      h("span", {}, h("b", {}, title), h("span", { class: a.id === "pc" ? "sub wrap" : "sub" }, sub), ask ? waitingDetails(a) : null,
+        why ? h("span", { class: "why-row" }, whyButton(a, why)) : null, extra ? extra() : null), h("span", {}))
   )));
+}
+
+// The PC health line's findings, and Got it (POST /api/pc/health). The HQ still knows them (Chief reads them all);
+// the line comes back only when something new turns up.
+const healthState = { busy: false, note: "" };
+function healthBox() {
+  const hp = pcState.health;
+  if (!hp) return null;
+  return h("span", { class: "health" },
+    h("ul", { class: "health-items" }, hp.items.map((i) => h("li", {}, i.s))),
+    h("span", { class: "why-row" },
+      h("button", { type: "button", class: "btn", disabled: healthState.busy ? "" : null,
+        title: "You've read these. The line comes back only if something new turns up.", onclick: healthGotIt }, healthState.busy ? "Saving\u2026" : "Got it"),
+      healthState.note ? h("span", { class: "ask-file-note", role: "status" }, ` ${healthState.note}`) : null));
+}
+async function healthGotIt() {
+  const hp = pcState.health;
+  if (!hp || healthState.busy) return;
+  Object.assign(healthState, { busy: true, note: "" });
+  renderCheckup();
+  let data = { ok: true };
+  if (!app.demo) {
+    try {
+      const res = await fetch("/api/pc/health", { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seen: hp.items.map((i) => i.k) }) });
+      data = await res.json().catch(() => ({}));
+      if (!data.ok && !data.error) data.error = `That didn't work (${res.status}).`;
+    } catch {
+      data = { ok: false, error: "Can't reach the HQ. Check your connection." };
+    }
+  }
+  Object.assign(healthState, { busy: false, note: data.ok ? "" : data.error });
+  if (data.ok) pcState.health = null;
+  renderCheckup();
+  renderChips();
 }
 
 const REVIEW = {
@@ -4855,6 +4898,9 @@ function startDemo() {
   app.overLimit = { [app.agents[0].id]: { spent: 2.16, limit: 2 } };
   app.limitStops = new Set();
   pcState.last = { off: Date.now() - 150 * 60_000, on: Date.now() - 81 * 60_000, why: "It was shut down from the Start menu, signed in as you." };
+  pcState.health = { t: Date.now() - 40 * 60_000, known: 0, items: [
+    { k: "demo:dev", s: "USB Composite Device has no driver installed (Windows code 28)." },
+    { k: "demo:reboot", s: "A Windows update is waiting for a restart. Windows may restart the PC by itself, which stops your bots: restart it when they're idle." }] };
   // the first session is busy and has handed work to two subagents
   Object.assign(app.agents[0], { status: "working", state: "working", message: "Using Agent: Map how hooks are parsed" });
   demoSubs = 0;
@@ -5010,7 +5056,7 @@ function stopDemo() {
   clearInterval(subTimer);
   clearInterval(betTimer);
   Object.assign(app, { agents: [], events: [], lastOk: 0, failed: false, limitStops: new Set() });
-  Object.assign(pcState, { last: null, at: 0 }); // the simulation's "PC was off" line goes; the real one is asked for again
+  Object.assign(pcState, { last: null, health: null, at: 0 }); // the simulation's PC lines go; the real ones are asked for again
   render();
   refresh();
 }
