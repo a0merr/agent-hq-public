@@ -28,11 +28,11 @@ $bots = @(
     @{ Name = "AgentHQ - Job deadlines"
        Script = "$hq\scripts\job_deadlines.py"
        Log = "job-deadlines.log"; Port = 0 },
-    # the Inbox and Calendar desks in the Acme Media room (read-only Gmail and Calendar; see the README)
+    # the Inbox and Calendar desks in the Acme Media room (read-only Gmail and Calendar; see docs/MANUAL.md)
     @{ Name = "AgentHQ - Inbox"
        Script = "$hq\scripts\inbox_bot.py"
        Log = "inbox-bot.log"; Port = 0 },
-    # the Money desk and tab: your P&L ledger, Kalshi bets settled from Kalshi's results (see the README)
+    # the Money desk and tab: your P&L ledger, Kalshi bets settled from Kalshi's results (see docs/MANUAL.md)
     @{ Name = "AgentHQ - Money"
        Script = "$hq\scripts\money.py"
        Log = "money.log"; Port = 0 },

@@ -144,7 +144,7 @@ def google_dir() -> Path:
 def load_client() -> dict:
     path = google_dir() / "client_secret.json"
     if not path.is_file():
-        raise GoogleError(0, f"No Google client file at {path}. See \"Inbox and Calendar\" in the README.", setup=True)
+        raise GoogleError(0, f"No Google client file at {path}. See \"Inbox and Calendar\" in docs/MANUAL.md.", setup=True)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:
