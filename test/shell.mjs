@@ -148,10 +148,11 @@ assert.equal(r.status, 401, "the hooks' token can't connect as the PC");
 r = await call("/api/checkin", { headers: { ...ws, Authorization: "Bearer shell-secret" } }, { ...env, SHELL_TOKEN: "" });
 assert.equal(r.status, 503);
 forwarded = null;
-r = await call("/api/checkin", { headers: { ...ws, Authorization: "Bearer shell-secret", "X-HQ-Email": "spoof@x.com" } });
+r = await call("/api/checkin", { headers: { ...ws, Authorization: "Bearer shell-secret", "X-HQ-Email": "spoof@x.com", "X-HQ-Host": "office-pc" } });
 assert.equal(await r.text(), "relayed");
 assert.equal(forwarded.headers.get("X-HQ-Role"), "pc");
 assert.equal(forwarded.headers.get("X-HQ-Email"), null);
+assert.equal(forwarded.headers.get("X-HQ-Host"), "office-pc", "the PC's name reaches the relay, which tells two PCs apart by it");
 r = await call("/api/checkin", { headers: { ...ws, Authorization: "Bearer shell-secret" } }, { ...env, SHELL: "off" });
 assert.equal(r.status, 404);
 // ordinary check-ins are unchanged
@@ -317,7 +318,7 @@ class FakeWS {
   deserializeAttachment() { return this.att; }
 }
 class FakeCtx {
-  constructor() { this.socks = []; this.pings = new Map(); this.store = new Map(); this.storage = { get: async (k) => this.store.get(k), put: async (k, v) => { this.store.set(k, v); } }; }
+  constructor() { this.socks = []; this.pings = new Map(); this.store = new Map(); this.storage = { get: async (k) => this.store.get(k), put: async (k, v) => { this.store.set(k, v); }, delete: async (k) => this.store.delete(k) }; }
   getWebSocketAutoResponseTimestamp(w) { return this.pings.get(w) ?? null; }
   acceptWebSocket(w, tags) { this.socks.push({ w, tags }); }
   getWebSockets(tag) { return this.socks.filter((s) => !tag || s.tags.includes(tag)).map((s) => s.w); }
@@ -497,6 +498,146 @@ await relay.webSocketClose(pc2);
 ctx.drop(pc2);
 assert.deepEqual(page2.sent, [{ t: "pc", online: false }]);
 assert.deepEqual(await presence(), { pc: false, seen: lastPing });
+
+// "bye" (Dec 25 2026): as Windows ends its session the PC says so, with how long ago a key or the mouse was touched.
+// The relay keeps that until a PC connects again, and counts the PC as gone at once.
+{
+  const { server: pc3 } = await join("pc");
+  let b = await presence();
+  assert.deepEqual([b.pc, "bye" in b], [true, false]);
+  page2.sent.length = 0;
+  const t = Date.now();
+  await say(pc3, { t: "bye", why: "off", idle: 3.6, text: "anything else it says is dropped" });
+  assert.deepEqual(pc3.closed, [1000, "bye"], "the connection is closed, so nothing is sent to a PC that's leaving");
+  assert.deepEqual(page2.sent, [{ t: "pc", online: false }]);
+  b = await presence();
+  assert.equal(b.pc, false);
+  assert.ok(b.seen >= t && b.seen <= Date.now(), "it left when it said so");
+  assert.deepEqual(b.bye, { at: b.seen, why: "off", idle: 4 });
+  assert.match((await (await relay.fetch(new Request("https://relay/task", { method: "POST", body: JSON.stringify({ action: "list" }) }))).json()).error, /isn't connected/);
+  // the connection's own end, a moment later, doesn't move the time it left (its last ping was up to a minute before)
+  pc3.att = { at: t - 60_000 };
+  ctx.pings.set(pc3, new Date(t - 50_000));
+  await relay.webSocketClose(pc3);
+  ctx.drop(pc3);
+  assert.deepEqual(await presence(), b);
+  // it connects again: what it said as it left is history
+  const { server: pc4 } = await join("pc");
+  assert.deepEqual(Object.keys(await presence()).sort(), ["pc", "seen"]);
+  // only the PC can say it: from a page it's nothing
+  await say(page2, { t: "bye", why: "off", idle: 1 });
+  assert.deepEqual(Object.keys(await presence()).sort(), ["pc", "seen"]);
+  assert.equal(pc4.closed, null);
+  // signing out, and a helper that couldn't tell how long the PC was idle
+  await say(pc4, { t: "bye", why: "logoff" });
+  b = await presence();
+  assert.deepEqual([b.pc, b.bye.why, b.bye.idle], [false, "logoff", null]);
+  ctx.drop(pc4);
+  // anything else it claims is cut down to the two kinds and a plain number
+  const { server: pc5 } = await join("pc");
+  await say(pc5, { t: "bye", why: "<b>because</b>", idle: -5 });
+  b = await presence();
+  assert.deepEqual([b.bye.why, b.bye.idle], ["off", null]);
+  ctx.drop(pc5);
+  const { server: pc6 } = await join("pc");
+  await say(pc6, { t: "bye", why: "off", idle: "soon" });
+  assert.equal((await presence()).bye.idle, null);
+  ctx.drop(pc6);
+  // a PC that just stops (a crash, sleep, no internet) said nothing, so there is nothing to pass on
+  const { server: pc7 } = await join("pc");
+  pc7.readyState = 3;
+  await relay.webSocketClose(pc7);
+  ctx.drop(pc7);
+  b = await presence();
+  assert.deepEqual([b.pc, "bye" in b], [false, false]);
+}
+
+// One PC at a time, and the PC that has the connection keeps it (Dec 26 2026). A helper names its PC as it connects;
+// while a named PC is connected and heard from, another PC's helper is refused and noted, not let in to close it.
+{
+  const named = (host) => join("pc", host === undefined ? {} : { "X-HQ-Host": host });
+  const rival = async () => (await presence()).rival;
+  const { res: r1, server: a1 } = await named("office-pc");
+  assert.equal(r1.status, 200);
+  assert.deepEqual(a1.att.host, "office-pc");
+  let p1 = await presence();
+  assert.deepEqual([p1.pc, p1.host, "rival" in p1], [true, "office-pc", false]);
+  // the same PC connects again (its helper restarted, or the network dropped): the new connection replaces the old
+  const { res: r2, server: a2 } = await named("office-pc");
+  assert.equal(r2.status, 200);
+  assert.deepEqual(a1.closed, [4000, "Another PC connected"]);
+  ctx.drop(a1);
+  // a second PC's helper: refused, and the first PC's connection is left alone
+  const before = ctx.socks.length;
+  const t0 = Date.now();
+  const { res: r3 } = await named("MINI");
+  assert.equal(r3.status, 409);
+  const said = await r3.json();
+  assert.equal(said.holder, "office-pc");
+  assert.match(said.error, /^Another PC \(office-pc\) is the HQ's PC right now, so this one waits\. Only one can be: turn the "AgentHQ - PowerShell helper" task off on one of them\.$/);
+  assert.equal(ctx.socks.length, before, "no connection was accepted");
+  assert.equal(a2.closed, null);
+  let rv = await rival();
+  assert.deepEqual([rv.h, rv.holder, rv.n], ["MINI", "office-pc", 1]);
+  assert.ok(rv.first >= t0 && rv.first === rv.last);
+  // it asks again each minute: one wait, counted
+  await named("MINI");
+  await named("MINI");
+  rv = await rival();
+  assert.deepEqual([rv.h, rv.n], ["MINI", 3]);
+  assert.ok(rv.last >= rv.first);
+  // it stopped asking for a while and starts again: a new wait, from now
+  ctx.store.set("pc_rival", { ...rv, first: rv.first - 20 * 60_000, last: rv.last - 10 * 60_000 });
+  await named("MINI");
+  rv = await rival();
+  assert.equal(rv.n, 1);
+  assert.ok(rv.first >= t0);
+  // a helper that gives no name (an older one) can't be this PC connecting again: refused too
+  assert.equal((await named()).res.status, 409);
+  assert.deepEqual([(await rival()).h, (await rival()).n], ["", 1]);
+  // a name that isn't one (spaces, a line break, too long) counts as none
+  for (const odd of ["two words", "a".repeat(41), "x\ty"]) assert.equal((await named(odd)).res.status, 409, odd);
+  assert.equal((await rival()).h, "");
+  assert.equal(a2.closed, null, "none of them touched the PC that has the connection");
+  // the page still reaches that PC
+  assert.equal((await (await relay.fetch(new Request("https://relay/task", { method: "POST", body: JSON.stringify({ action: "nope" }) }))).status), 400);
+
+  // the first PC goes quiet (asleep, or its connection died without a goodbye): after three missed pings the other gets in
+  await named("MINI");
+  const quiet = Date.now() - 10 * 60_000;
+  a2.att = { ...a2.att, at: quiet - 60_000 };
+  ctx.pings.set(a2, new Date(quiet));
+  const { res: r4, server: m1 } = await named("MINI");
+  assert.equal(r4.status, 200);
+  assert.deepEqual(a2.closed, [4000, "Another PC connected"]);
+  ctx.drop(a2);
+  p1 = await presence();
+  assert.deepEqual([p1.pc, p1.host, "rival" in p1], [true, "MINI", false], "the PC that waited is in: nobody is waiting now");
+  // and now the first PC, awake again, is the one that waits
+  assert.equal((await named("office-pc")).res.status, 409);
+  assert.deepEqual([(await rival()).h, (await rival()).holder], ["office-pc", "MINI"]);
+
+  // a helper that gave no name is replaced by whoever connects, as it always was: nobody can say it's another PC
+  m1.readyState = 3;
+  await relay.webSocketClose(m1);
+  ctx.drop(m1);
+  const { server: old1 } = await named();
+  assert.equal("host" in (await presence()), false);
+  assert.equal("rival" in (await presence()), false, "with no named PC connected, nobody is being refused");
+  const { res: r5, server: old2 } = await named();
+  assert.equal(r5.status, 200);
+  assert.deepEqual(old1.closed, [4000, "Another PC connected"]);
+  ctx.drop(old1);
+  const { res: r6, server: a3 } = await named("office-pc"); // the helper was just updated on this PC: its old connection goes
+  assert.equal(r6.status, 200);
+  assert.deepEqual(old2.closed, [4000, "Another PC connected"]);
+  ctx.drop(old2);
+  assert.equal("rival" in (await presence()), false, "office-pc is in, so its wait is over");
+  a3.readyState = 3;
+  await relay.webSocketClose(a3);
+  ctx.drop(a3);
+  ctx.store.delete("pc_rival");
+}
 
 // at most 4 PowerShell windows
 for (let i = 0; i < 3; i++) await join("page");

@@ -9,6 +9,7 @@
 //
 // Messages are JSON. Page -> PC: open {cols, rows, cwd}, in {d}, resize {cols, rows}, close.
 // PC -> page: out {d}, exit {code, reason}. The relay tags each page with a session id (sid).
+// PC -> relay: bye {why, idle}, as Windows ends its session (shut down, restart, sign out): see "bye" below.
 //
 // Run now / Restart / Stop (and Mark applied, Draft application, Log bet, Approve / Decline a pick): the Worker POSTs {action, name} to /task; the relay asks the PC
 // {t: "task", id, action, name, email} and returns the PC's answer {t: "task", id, ok, tasks|error}.
@@ -19,6 +20,9 @@ const SID = /^[a-z0-9]{6,24}$/;
 const TASK_WAIT_MS = 25_000;
 // the PC helper says "ping" every minute; three missed and the PC counts as offline (asleep, off, no network)
 export const PC_STALE_MS = 3 * 60_000;
+// a PC's name as its helper gives it when it connects (X-HQ-Host); "" from a helper older than Dec 26 2026
+const HOST = /^[A-Za-z0-9._-]{1,40}$/;
+const hostName = (v) => (HOST.test(String(v ?? "")) ? String(v) : "");
 
 export class ShellRelay {
   constructor(ctx, env) {
@@ -53,13 +57,35 @@ export class ShellRelay {
       return new Response("Too many PowerShell windows are open", { status: 429 });
     }
 
+    // One PC at a time, and the PC that has the connection keeps it (Dec 26 2026). Until then the newest connection
+    // always won, so two PCs that each ran the helper closed each other's connection about once a second for as long
+    // as both were on: the HQ's buttons reached whichever PC had it that second. Now a helper names its PC, and while
+    // a named PC is connected and heard from, a connection from any other PC (or from one that gives no name, an
+    // older helper) is refused and noted as "pc_rival"; the Worker puts it on the Two PCs desk (twoPcSync). As before:
+    // the same PC connecting again replaces its old connection, a PC not heard from for PC_STALE_MS is replaced by
+    // whoever connects, and so is a helper that gave no name.
+    const host = role === "pc" ? hostName(request.headers.get("X-HQ-Host")) : "";
+    if (role === "pc") {
+      const now = Date.now();
+      const holder = this.holder(now);
+      if (holder && holder !== host) {
+        const was = await this.ctx.storage?.get("pc_rival");
+        const going = was && was.h === host && was.holder === holder && now - was.last < PC_STALE_MS; // still the same wait
+        await this.ctx.storage?.put("pc_rival", going ? { ...was, last: now, n: was.n + 1 } : { h: host, holder, first: now, last: now, n: 1 });
+        return Response.json({ holder, error: `Another PC (${holder}) is the HQ's PC right now, so this one waits. `
+          + 'Only one can be: turn the "AgentHQ - PowerShell helper" task off on one of them.' }, { status: 409 });
+      }
+    }
+
     const [client, server] = Object.values(new WebSocketPair());
     if (role === "pc") {
       for (const old of this.pcs()) {
         try { old.close(4000, "Another PC connected"); } catch { /* gone */ }
       }
       this.ctx.acceptWebSocket(server, ["pc"]);
-      server.serializeAttachment({ at: Date.now() });
+      server.serializeAttachment({ at: Date.now(), ...(host ? { host } : {}) });
+      await this.ctx.storage?.delete?.("pc_bye"); // it's back: whatever it said as it left is history
+      if ((await this.ctx.storage?.get("pc_rival"))?.h === host) await this.ctx.storage?.delete?.("pc_rival"); // the PC that waited is in
       this.toPages({ t: "pc", online: true });
     } else {
       const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
@@ -121,6 +147,20 @@ export class ShellRelay {
           health: msg.health && typeof msg.health === "object" && !Array.isArray(msg.health) ? msg.health : undefined });
         return;
       }
+      // "bye" (Dec 25 2026): Windows is ending the session on the PC (shut down, restart or sign out), and the helper
+      // says so as it goes (scripts/hq_shell.py SessionEnd), with how many seconds ago a key or the mouse was last
+      // touched. A crash, sleep or lost connection never says it. Kept until a PC connects again; what it means is
+      // the Worker's call (offByYou in src/index.js). The connection is closed here, so the PC counts as gone at once.
+      if (msg.t === "bye") {
+        const idle = Number(msg.idle);
+        const at = Date.now();
+        await this.ctx.storage?.put("pc_bye", { at, why: msg.why === "logoff" ? "logoff" : "off",
+          idle: msg.idle !== undefined && msg.idle !== null && Number.isFinite(idle) && idle >= 0 ? Math.round(idle) : null });
+        await this.ctx.storage?.put("pc_left", at);
+        try { ws.close(1000, "bye"); } catch { /* already gone */ }
+        if (!this.pcs(ws).length) this.toPages({ t: "pc", online: false });
+        return;
+      }
       // after a reconnect the PC lists the shells it still has; close the ones whose page is gone
       if (msg.t === "hello") {
         for (const sid of (Array.isArray(msg.sids) ? msg.sids : []).slice(0, 20)) {
@@ -156,7 +196,18 @@ export class ShellRelay {
     pc.send(JSON.stringify(out));
   }
 
-  // Is the PC there, and when was it last heard from? {pc, seen}
+  // The name of the PC that has the connection, if its helper gave one and it has been heard from lately.
+  holder(now = Date.now()) {
+    for (const w of this.pcs()) {
+      const name = w.deserializeAttachment?.()?.host;
+      const heard = this.lastHeard(w);
+      if (name && heard !== null && now - heard < PC_STALE_MS) return name;
+    }
+    return "";
+  }
+
+  // Is the PC there, and when was it last heard from? {pc, seen}, and while it's there: host (its name, if it gave
+  // one) and rival (another PC that was refused the connection: {h, holder, first, last, n})
   async presence(now = Date.now()) {
     let seen = 0;
     for (const w of this.pcs()) {
@@ -164,9 +215,14 @@ export class ShellRelay {
       if (heard === null) return { pc: true, seen: now }; // a helper from before the "ping": trust the open connection
       seen = Math.max(seen, heard);
     }
-    if (seen) return { pc: now - seen < PC_STALE_MS, seen };
-    const left = await this.ctx.storage?.get("pc_left");
-    return { pc: false, seen: Number(left) || null };
+    if (seen && now - seen < PC_STALE_MS) {
+      const host = this.holder(now);
+      const rival = host ? await this.ctx.storage?.get("pc_rival") : null;
+      return { pc: true, seen, ...(host ? { host } : {}), ...(rival ? { rival } : {}) };
+    }
+    if (!seen) seen = Number(await this.ctx.storage?.get("pc_left")) || null;
+    const bye = seen ? await this.ctx.storage?.get("pc_bye") : null; // what it said as it left, if it said anything
+    return { pc: false, seen, ...(bye ? { bye } : {}) };
   }
 
   lastHeard(w) {
@@ -180,7 +236,8 @@ export class ShellRelay {
     if (this.ctx.getTags(ws).includes("pc")) {
       if (!this.pcs(ws).length) {
         this.toPages({ t: "pc", online: false });
-        await this.ctx.storage?.put("pc_left", this.lastHeard(ws) || Date.now());
+        // a PC that said "bye" left then: that time stands (its last ping was up to a minute earlier)
+        if (!(await this.ctx.storage?.get("pc_bye"))) await this.ctx.storage?.put("pc_left", this.lastHeard(ws) || Date.now());
       }
     } else {
       // the page closed: end its shell on the PC

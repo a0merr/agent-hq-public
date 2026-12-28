@@ -54,11 +54,16 @@ asked = []
 
 class Hq(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        # Read the question before answering. Closing a connection with the request still unread can reset it on
+        # Windows, and then the bot's read of this answer fails now and then (it stopped a ship once, Dec 25 2026).
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
         asked.append((self.path, self.headers.get("Authorization")))
         status, body = answers.pop(0)
+        data = body.encode()
         self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(data)
 
     def log_message(self, *a):
         pass

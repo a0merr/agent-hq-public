@@ -31,6 +31,12 @@
     <div class="bar-right">
       <button type="button" class="pc-off" id="pc-off" hidden></button>
       <p class="conn" id="conn" role="status" aria-live="polite">Connecting</p>
+      <!-- the office's lighting; on a narrow window it is in the menu instead -->
+      <div class="seg bar-seg" role="group" aria-label="Lighting">
+        <button type="button" data-theme-btn="night" aria-pressed="true">Night</button>
+        <button type="button" data-theme-btn="day" aria-pressed="false">Day</button>
+        <button type="button" data-theme-btn="office" aria-pressed="false">Office</button>
+      </div>
       <button type="button" class="btn" id="shell-btn" title="PowerShell on your PC"><span class="long">PowerShell</span><span class="short">Shell</span></button>
       <details class="menu" id="menu">
         <summary class="btn menu-btn" aria-label="Menu">
@@ -38,8 +44,8 @@
           <span class="long">Menu</span>
         </summary>
         <div class="menu-pop">
-          <p class="menu-h">Lighting</p>
-          <div class="seg" role="group" aria-label="Lighting">
+          <p class="menu-h menu-light">Lighting</p>
+          <div class="seg menu-light" role="group" aria-label="Lighting">
             <button type="button" data-theme-btn="night" aria-pressed="true">Night</button>
             <button type="button" data-theme-btn="day" aria-pressed="false">Day</button>
             <button type="button" data-theme-btn="office" aria-pressed="false">Office</button>

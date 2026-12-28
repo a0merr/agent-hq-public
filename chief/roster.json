@@ -51,6 +51,7 @@
   "GoodPicks scheduler": {"task": "AgentHQ - GoodPicks scheduler", "project": "goodpicks",
                           "log": "~/goodpicks/data/logs/scheduler.log", "single": "scheduler.py"},
   "Price scanner": {"task": "AgentHQ - Price scanner", "project": "scanner", "log": "logs/scanner.log"},
+  "Kalshi paper desk": {"task": "AgentHQ - Price scanner", "project": "scanner", "log": "logs/scanner.log"},
   "Money": {"task": "AgentHQ - Money", "project": "scanner", "log": "logs/money.log"},
   "Inbox": {"task": "AgentHQ - Inbox", "project": "acme", "log": "logs/inbox-bot.log"},
   "Calendar": {"task": "AgentHQ - Inbox", "project": "acme", "log": "logs/inbox-bot.log"},

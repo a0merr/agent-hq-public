@@ -58,12 +58,13 @@ function Restart-Bot($name) {
 $botsFor = @{
     "scripts/job_deadlines.py" = @("AgentHQ - Job deadlines", "AgentHQ - Boards")  # boards.py reads the tracker with it
     "scripts/inbox_bot.py"     = @("AgentHQ - Inbox")
-    "scripts/money.py"         = @("AgentHQ - Money")
+    "scripts/money.py"         = @("AgentHQ - Money", "AgentHQ - PowerShell helper")  # the helper logs bets with money.py's code
     "scripts/boards.py"        = @("AgentHQ - Boards")
-    "scripts/hq_shell.py"      = @("AgentHQ - PowerShell helper")
+    "scripts/log_watch.py"     = @("AgentHQ - Log watch")
+    "scripts/hq_shell.py"      = @("AgentHQ - PowerShell helper", "AgentHQ - Log watch")  # log_watch.py takes its desk's name and the secret masking from it
     "scripts/codex_hook.py"    = @("AgentHQ - PowerShell helper")
-    "scripts/agent_hq.py"      = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards")
-    "scripts/run_hidden.py"    = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards", "AgentHQ - PowerShell helper")
+    "scripts/agent_hq.py"      = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards", "AgentHQ - Log watch")
+    "scripts/run_hidden.py"    = @("AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards", "AgentHQ - Log watch", "AgentHQ - PowerShell helper")
 }
 $everyBot = @($botsFor.Values | ForEach-Object { $_ } | Sort-Object -Unique)
 

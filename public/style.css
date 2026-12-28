@@ -152,6 +152,9 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
   background: color-mix(in srgb, var(--error) 14%, transparent); color: var(--ink); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .pc-off:hover, .pc-off:focus-visible { background: color-mix(in srgb, var(--error) 24%, transparent); }
 .pc-off[hidden] { display: none; }
+/* off because you turned it off yourself: there to read, not an alert */
+.pc-off.calm { border-color: var(--line); background: transparent; color: var(--ink-soft); font-weight: 500; }
+.pc-off.calm:hover, .pc-off.calm:focus-visible { background: var(--raise); }
 .conn.bad { color: var(--error); }
 
 .btn, .seg button {
@@ -168,6 +171,13 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
 .seg { display: flex; background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
 .seg button { border: 0; background: none; padding: 5px 12px; border-radius: 6px; color: var(--ink-soft); }
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+/* Night / Day / Office sits in the bar when the window is wide enough, and in the menu when it isn't */
+.bar-seg { display: none; }
+.bar-seg button { padding: 4px 11px; font-size: 13px; }
+@media (min-width: 1700px) {
+  .bar-seg { display: flex; }
+  .menu-light { display: none; }
+}
 
 /* ---------- main ---------- */
 
@@ -210,6 +220,13 @@ code { font-family: inherit; font-weight: 600; background: var(--raise); padding
   white-space: nowrap;
 }
 .bot-tag .msg { display: none; font-weight: 400; color: #b8c3d8; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+/* a robot that just finished: a tick and how long ago */
+.bot-tag .done { display: none; font-weight: 600; color: #5eead4; font-variant-numeric: tabular-nums; }
+.bot-tag.finished .done { display: inline; }
+/* on the whole-office view (app.js marks the labels "far") its tag is smaller and drops the system badge, so
+   neighbours that finished together stack less; zoom in or click the robot for the full tag */
+.labels.far .bot-tag.finished:not(.on) { font-size: 11.5px; font-weight: 600; padding: 2px 6px 2px 7px; gap: 5px; }
+.labels.far .bot-tag.finished:not(.on) .badge { display: none; }
 .bot-tag.on { box-shadow: 0 0 0 2px var(--c); }
 /* a tag moved up off another one keeps a thin line down to its robot */
 .bot-tag.lifted::after {
@@ -874,6 +891,12 @@ dialog.report::backdrop { background: rgba(3, 6, 12, 0.62); }
   .legend-view { display: none; } /* on a phone the bottom bar's Team tab is the list */
   .bot-tag { font-size: 11.5px; }
   .bot-tag .msg { max-width: 150px; }
+  /* the whole office on a phone is small: small signs for the rooms robots work in (the others' appear when you
+     zoom in), and name tags without the system badge */
+  .labels.far .room-tag { font-size: 10.5px; font-weight: 600; padding: 2px 6px 2px 5px; border-left-width: 3px; border-radius: 4px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); }
+  .labels.far .room-tag.small { display: none; }
+  .labels.far .bot-tag:not(.on) { font-size: 10.5px; padding: 2px 5px 2px 6px; gap: 4px; }
+  .labels.far .bot-tag:not(.on) .badge { display: none; }
 
   .panel { display: block; border-left: 0; border-top: 1px solid var(--line); }
   body[data-view="list"] .panel { border-top: 0; }

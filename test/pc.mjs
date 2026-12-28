@@ -3,7 +3,8 @@
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import worker, { _resetSchemaForTests, pcWatch, pcBackWatch, outageWhy, whyEvents, OUTAGE_MIN_MS, OUTAGE_ASK_MS, OUTAGE_SHOWN_MS,
-  pcHealthWatch, healthItems, healthLines, HEALTH_EVERY_MS, HEALTH_RETRY_MS, HEALTH_SETTLE_MS } from "../src/index.js";
+  pcHealthWatch, healthItems, healthLines, HEALTH_EVERY_MS, HEALTH_RETRY_MS, HEALTH_SETTLE_MS,
+  offByYou, BYE_IDLE_MS, BYE_NEAR_MS, BYE_BOTS_MS } from "../src/index.js";
 
 class Stmt {
   constructor(db, sql) { this.db = db; this.sql = sql; this.args = []; }
@@ -483,6 +484,103 @@ assert.equal(pushes().at(-1).title, "Your PC has been offline for 3 hours");
   assert.ok(pcAsked.some((q) => q.action === "health"), "the cron asks");
   assert.deepEqual([meta("pc_health").t, meta("pc_health").items.map((i) => i.k)], [far, ["reboot"]]);
   db.prepare("DELETE FROM meta WHERE k IN ('pc_outages', 'pc_health', 'pc_health_seen')").run();
+}
+
+// ---- a PC you turned off yourself (Dec 25 2026): the helper said "bye" as Windows closed, with someone at the keyboard ----
+{
+  const H = 3600_000;
+  const off = at("2026-12-25T06:04:00Z"); // Fri 1:04 AM, Eastern
+  const said = (idle, why = "off") => ({ at: off, why, idle });
+  const gone = (bye, seen = off - 20_000) => ({ online: false, seen, bye });
+  assert.deepEqual(offByYou(gone(said(4)), null, off + H), { at: off, why: "off" });
+  assert.deepEqual(offByYou(gone(said(0, "logoff")), null, off + H), { at: off, why: "logoff" }, "signing out is yours too");
+  assert.deepEqual(offByYou(gone(said(BYE_IDLE_MS / 1000)), null, off + H), { at: off, why: "off" });
+  assert.equal(offByYou(gone(said(BYE_IDLE_MS / 1000 + 1)), null, off + H), null, "nobody at the keyboard: an update at 3 AM, a script");
+  assert.equal(offByYou(gone(said(null)), null, off + H), null, "the helper couldn't tell: alert as before");
+  assert.equal(offByYou(gone(null), null, off + H), null, "it said nothing: a crash, sleep or a lost connection");
+  assert.equal(offByYou({ online: true, seen: off, bye: said(4) }, null, off + H), null, "it's on");
+  assert.equal(offByYou({ online: false, seen: null, bye: said(4) }, null, off + H), null, "never connected");
+  assert.equal(offByYou(gone(said(4), off + BYE_NEAR_MS + 1000), null, off + H), null, "a goodbye from some other time it left");
+  assert.equal(offByYou(gone(said(4)), off + BYE_BOTS_MS + 1000, off + H), null, "its bots still check in: the PC is on, only the helper left");
+  assert.deepEqual(offByYou(gone(said(4)), off - 60_000, off + H), { at: off, why: "off" }, "its bots' last check-in was before it");
+  assert.equal(offByYou(gone(said(4)), null, off - 5 * 60_000), null, "a goodbye from the future isn't believed");
+  assert.equal(offByYou(null, null, off), null);
+
+  // the cron: no phone alert and no wait for quiet hours to end; the same PC without the goodbye alerts as before
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  db.prepare("UPDATE agents SET updated_at = ? WHERE system = 'Python'").run(off - 10 * 60_000);
+  await call("/api/quiet", { method: "POST", headers: viewer, body: JSON.stringify({ on: true, from: 23, to: 7 }) });
+  presence = { pc: false, seen: off - 20_000, bye: said(12) };
+  const before = pushes().length;
+  assert.equal(await pcWatch(env, off + 11 * 60_000), "you turned it off", "said at the next check, though it's 1:15 AM");
+  assert.equal(await pcWatch(env, off + 6 * H + 60_000), "you turned it off", "7:05 AM, quiet hours over: still nothing");
+  assert.equal(await pcWatch(env, off + 15 * H), "you turned it off");
+  assert.equal(pushes().length, before, "your phone hears nothing about a PC you turned off");
+  assert.equal(db.prepare("SELECT v FROM meta WHERE k = 'pc_alerted'").get().v, `you:${off - 20_000}`);
+  // GET /api/pc tells the page (asked now, so with a goodbye from two hours ago)
+  const off2 = Date.now() - 2 * H;
+  presence = { pc: false, seen: off2 - 20_000, bye: { at: off2, why: "off", idle: 12, more: "dropped" } };
+  r = await (await call("/api/pc", { headers: viewer })).json();
+  assert.deepEqual([r.online, r.seen, r.you], [false, off2 - 20_000, { at: off2, why: "off" }]);
+  presence = { pc: false, seen: off2 - 20_000, bye: { at: off2, why: "off", idle: 4000 } };
+  r = await (await call("/api/pc", { headers: viewer })).json();
+  assert.deepEqual([r.online, "you" in r, "bye" in r], [false, false, false], "an idle PC that was shut down is just offline");
+  // it turns out the PC is still on (its bots keep checking in): the helper alert comes, as it would have
+  presence = { pc: false, seen: off - 20_000, bye: said(12) };
+  db.prepare("UPDATE agents SET updated_at = ? WHERE system = 'Python'").run(off + 8 * H - 60_000);
+  assert.equal(await pcWatch(env, off + 8 * H), "sent to 0");
+  assert.equal(pushes().at(-1).title, "The PowerShell helper isn't connected");
+  // shut down with nobody there: the usual alert, held through quiet hours as always
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  db.prepare("UPDATE agents SET updated_at = ? WHERE system = 'Python'").run(off - 10 * 60_000);
+  presence = { pc: false, seen: off - 20_000, bye: said(4000) };
+  assert.equal(await pcWatch(env, off + 11 * 60_000), "not long");
+  assert.equal(await pcWatch(env, off + 4 * H), "quiet", "5 AM");
+  assert.equal(await pcWatch(env, off + 6 * H + 60_000), "sent to 0");
+  assert.equal(pushes().at(-1).title, "Your PC has been offline for 6 hours");
+  // The record of that time away says it was yours, once the PC is back: for the page, and for Chief (GET /api/status),
+  // whose brief then doesn't call a shut down you chose a problem. One without the goodbye carries no such mark.
+  {
+    const meta = (k) => { const v = db.prepare("SELECT v FROM meta WHERE k = ?").get(k)?.v; return v ? JSON.parse(v) : null; };
+    const botRead = async () => (await (await call("/api/status", { headers: { Authorization: "Bearer agent-secret" } })).json()).outages;
+    db.prepare("DELETE FROM meta WHERE k IN ('pc_gone', 'pc_outages')").run();
+    presence = { pc: false, seen: off - 20_000 }; // first seen gone before the goodbye is known: no mark yet
+    assert.equal(await pcBackWatch(env, off + 60_000), "offline");
+    assert.deepEqual(meta("pc_gone"), { seen: off - 20_000 });
+    presence = { pc: false, seen: off - 20_000, bye: said(12) };
+    assert.equal(await pcBackWatch(env, off + 11 * 60_000), "offline");
+    assert.deepEqual(meta("pc_gone"), { seen: off - 20_000, you: "off" });
+    const on = off + 14 * H;
+    presence = { pc: true, seen: on };
+    pcAnswer = { ok: true, events: "not yet" };
+    assert.equal(await pcBackWatch(env, on + 60_000), "back, no answer yet");
+    assert.deepEqual(meta("pc_gone"), { seen: off - 20_000, back: on + 60_000, you: "off" }, "the mark is kept while the PC is asked why");
+    pcAnswer = { ok: true, events: [{ t: off - 5_000, kind: "off", by: "start_menu", user: "sam" }], linked: on };
+    assert.equal(await pcBackWatch(env, on + 16 * 60_000), "told");
+    assert.deepEqual(meta("pc_outages"), [{ off: off - 20_000, on, why: "It was shut down from the Start menu, signed in as sam.", you: "off" }]);
+    assert.deepEqual(await botRead(), meta("pc_outages"), "Chief reads it with the mark");
+    // the next night it's shut down with nobody there (an update): recorded without the mark, and the older one keeps its own
+    const off2 = off + 24 * H;
+    presence = { pc: false, seen: off2 - 20_000, bye: { at: off2, why: "off", idle: 9000 } };
+    assert.equal(await pcBackWatch(env, off2 + 11 * 60_000), "offline");
+    assert.deepEqual(meta("pc_gone"), { seen: off2 - 20_000 });
+    presence = { pc: true, seen: off2 + 2 * H };
+    pcAnswer = { ok: true, events: [{ t: off2 - 5_000, kind: "restart", by: "update", user: "SYSTEM" }], linked: off2 + 2 * H };
+    assert.equal(await pcBackWatch(env, off2 + 2 * H + 60_000), "told");
+    assert.deepEqual((await botRead()).map((o) => [o.why, o.you]), [["Windows Update restarted it.", undefined], ["It was shut down from the Start menu, signed in as sam.", "off"]]);
+    // a mark that isn't one of the two the HQ writes is dropped on the way out
+    db.prepare("UPDATE meta SET v = ? WHERE k = 'pc_outages'").run(JSON.stringify([{ off: off - 20_000, on, why: "x", you: "<b>yes</b>" }]));
+    assert.deepEqual(await botRead(), [{ off: off - 20_000, on, why: "x" }]);
+    db.prepare("DELETE FROM meta WHERE k IN ('pc_gone', 'pc_outages')").run();
+    pcAnswer = null;
+  }
+  // PC_OFFLINE_HOURS "off" turns the quiet line off too
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  presence = { pc: false, seen: off - 20_000, bye: said(12) };
+  assert.equal(await pcWatch({ ...env, PC_OFFLINE_HOURS: "off" }, off + H), "off");
+  await call("/api/quiet", { method: "POST", headers: viewer, body: JSON.stringify({ on: false, from: 23, to: 7 }) });
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  presence = { pc: true, seen: Date.now() };
 }
 
 console.log("pc.mjs: all checks passed");

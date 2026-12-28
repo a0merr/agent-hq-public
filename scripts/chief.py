@@ -137,7 +137,9 @@ def format_asks(asks: list, now_ms: float | None = None) -> str:
     out = []
     for a in asks:
         out.append(f"## Question #{a['id']} (asked {ago(a.get('asked'))} ago)\n{a.get('q', '').strip()}")
-    return "\n\n".join(out) + "\n\nAnswer each with: python ../scripts/chief.py answer <number> \"<your answer>\""
+    return ("\n\n".join(out) + "\n\nAnswer each with: python ../scripts/chief.py answer <number> \"<your answer>\"\n"
+            "If a question from Discord asks for a restart, or comes down to one, add  --restart \"<bot>\"  to that command: "
+            "the HQ puts a Restart button under your answer for the owner to tap. You still don't restart it yourself.")
 
 
 def ago(ms) -> str:
@@ -198,7 +200,10 @@ def format_outages(st: dict, days: float = 7) -> str:
             continue
         a, b = datetime.fromtimestamp(off / 1000), datetime.fromtimestamp(on / 1000)
         until = f"{b:%I:%M %p}" if a.date() == b.date() else f"{b:%a %b %d, %I:%M %p}"
-        rows.append(f"- {a:%a %b %d, %I:%M %p} to {until}: {str(o.get('why') or 'No reason recorded.')[:500]}")
+        # "you": the PC's helper said goodbye as Windows closed, with someone at the keyboard (offByYou in src/index.js)
+        planned = (f" PLANNED: {'signed out' if o.get('you') == 'logoff' else 'turned off'} by the owner at the keyboard. Not a failure and "
+                   "nothing for Needs you; the runs due in that time were paused, not missed." if o.get("you") in ("off", "logoff") else "")
+        rows.append(f"- {a:%a %b %d, %I:%M %p} to {until}: {str(o.get('why') or 'No reason recorded.')[:500]}{planned}")
     return ("\n\n## Your PC was offline (the reason is from Windows' own log; newest first)\n" + "\n".join(rows)) if rows else ""
 
 
@@ -653,7 +658,10 @@ def main(argv: list[str] | None = None) -> int:
                                     "asked", "asks", "answer"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--any", action="store_true", help="asks: exit 0 if a question is waiting, 1 if none (claims nothing)")
-    a = ap.parse_args(argv)
+    ap.add_argument("--restart", metavar="BOT", default="",
+                    help="answer: the fix is restarting this bot. For a question from Discord the HQ puts a Restart button "
+                         "under the answer, and the owner taps it; Chief doesn't restart it")
+    a = ap.parse_intermixed_args(argv)  # so --restart can stand before or after the answer's words
     try:
         r = roster()
         c, args = a.cmd, a.args
@@ -695,8 +703,21 @@ def main(argv: list[str] | None = None) -> int:
             text = sys.stdin.read() if args[1:] == ["-"] else " ".join(args[1:])
             if not text.strip():
                 raise ChiefError("the answer is empty")
-            hq_post("chief", {"action": "answer", "id": int(args[0].lstrip("#")), "text": text.strip()})
+            payload = {"action": "answer", "id": int(args[0].lstrip("#")), "text": text.strip()}
+            key = ""
+            if a.restart:
+                # the roster's own name and task for that bot, never the words typed: the HQ checks the task again
+                key, b = find_bot(a.restart, r)
+                payload["restart"] = {"task": b["task"], "bot": key}
+            res = hq_post("chief", payload)
             print(f"Answered question #{args[0].lstrip('#')}; the owner sees it in the HQ's Chief tab and on their phone.")
+            if key:
+                said = (res or {}).get("restart")
+                print({"button": f"The HQ put a Restart button for {key} under your answer in Discord. The owner taps it; don't restart it yourself.",
+                       "not on Discord's list": f"No Restart button: {key} can't be restarted from Discord. The owner restarts it from its card in the HQ.",
+                       "asked from the HQ": f"No Restart button: this question came from the HQ, where you may restart {key} yourself "
+                                            f"within your rules (chief.py restart \"{key}\")."}
+                      .get(said, "No Restart button: this Agent HQ doesn't know --restart yet (it needs a deploy)."))
         elif c == "status":
             print(format_status(hq_read("status")))
         elif c == "waiting":

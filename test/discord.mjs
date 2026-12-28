@@ -2,8 +2,8 @@
 // with real Ed25519 signatures. Run:  node test/discord.mjs
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import worker, { _resetSchemaForTests, sendAlert, quietCatchup, discordCron, pcWatch, pcBackWatch, pcHealthWatch, missedWatch, alertSweep, dropItem, outputWatch, checkLimits, followUp, discordTasks, DISCORD_TASKS_DEFAULT, nextItems, DISCORD_NOTE } from "../src/index.js";
-import { plain, defang, verifyDiscord, botReady, talkOn, roomChannel, posterName, postDiscord, postAs, pieces, RETRY_MS, COMMANDS } from "../src/discord.js";
+import worker, { _resetSchemaForTests, sendAlert, quietCatchup, discordCron, pcWatch, pcBackWatch, pcHealthWatch, missedWatch, alertSweep, dropItem, outputWatch, checkLimits, followUp, discordTasks, DISCORD_TASKS_DEFAULT, nextItems, DISCORD_NOTE, restartOffer, ASK_THREAD_MS, REPORT_SUMMARY_MAX } from "../src/index.js";
+import { plain, defang, verifyDiscord, botReady, talkOn, roomChannel, posterName, postDiscord, postAs, pieces, RETRY_MS, COMMANDS, answerPost, tables, reportPost, briefPost } from "../src/discord.js";
 
 class Stmt {
   constructor(db, sql) { this.db = db; this.sql = sql; this.args = []; }
@@ -284,6 +284,9 @@ posts.length = 0;
 await quietCatchup(env, t);
 assert.match(posts.at(-1)?.body.content || "", /While alerts were quiet: 1 thing needs you/);
 assert.match(posts.at(-1).body.content, /Stopped with an error: Thumb bot/);
+// back to the default quiet hours: the window set above moves with the clock, and from noon to 2 PM it covered
+// the fixed 2 PM sends below, so they were held and this test failed for those two hours every day
+env.DB.db.prepare("DELETE FROM meta WHERE k = 'quiet'").run();
 
 // ---------- without the bot: the webhook, text only ----------
 posts.length = 0;
@@ -1038,6 +1041,7 @@ const setMap = (m) => env.DB.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALU
   // which tasks: a short list, kept in code
   assert.deepEqual(discordTasks(env), DISCORD_TASKS_DEFAULT);
   assert.ok(!DISCORD_TASKS_DEFAULT.some((n) => /GoodPicks|Chief|PowerShell/.test(n)), "nothing that spends odds credits; not Chief, not the helper");
+  assert.ok(DISCORD_TASKS_DEFAULT.includes("AgentHQ - Price scanner"), "the scanner only reads public prices: its restart is on the list");
   assert.deepEqual(discordTasks({ DISCORD_TASKS: "off" }), []);
   assert.deepEqual(discordTasks({ DISCORD_TASKS: "AgentHQ - Money, AgentHQ - Chief asks, not a task" }), ["AgentHQ - Money"]);
 
@@ -1045,7 +1049,7 @@ const setMap = (m) => env.DB.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALU
   r = await (await discord({ type: 4, ...by(ME), data: { name: "run", options: [{ name: "task", type: 3, value: "job", focused: true }] } })).json();
   assert.deepEqual(r.data.choices, [{ name: "Job Hunter", value: "AgentHQ - Job Hunter" }, { name: "Job deadlines", value: "AgentHQ - Job deadlines" }]);
   r = await (await command("run", [{ name: "task", type: 3, value: "AgentHQ - GoodPicks scheduler" }])).json();
-  assert.equal(r.data.content, "That one can't be started from Discord. These can: Job Hunter, Job deadlines, Inbox, Money, Boards. The rest stay in the HQ.");
+  assert.equal(r.data.content, "That one can't be started from Discord. These can: Job Hunter, Job deadlines, Inbox, Money, Boards, Price scanner. The rest stay in the HQ.");
   assert.deepEqual(r.data.components, []);
   tasks.length = 0;
   edits.length = 0;
@@ -1468,6 +1472,324 @@ const setMap = (m) => env.DB.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALU
   db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: false, from: 23, to: 7 }));
   db.prepare("DELETE FROM meta WHERE k IN ('pc_health', 'pc_health_seen')").run();
   presence = { pc: true, seen: Date.now() };
+}
+
+// ---------- a PC you turned off yourself (Dec 25 2026): one line that doesn't buzz, and /status and /ask say so ----------
+{
+  const db = env.DB.db;
+  const MIN = 60_000;
+  const H = 60 * MIN;
+  setMap(labMap);
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  db.prepare("UPDATE chief_asks SET status = 'answered' WHERE status IN ('waiting', 'working')").run();
+  db.prepare("UPDATE agents SET status = 'idle' WHERE status IN ('needs_approval', 'error')").run();
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: true, from: 23, to: 7 }));
+  const off = Date.parse("2026-12-25T06:04:00Z"); // 1:04 AM in New York
+  db.prepare("UPDATE agents SET updated_at = ? WHERE system = 'Python'").run(off - 10 * MIN);
+  // its helper said "bye" as Windows closed, nine seconds after the last key press
+  presence = { pc: false, seen: off - 20_000, bye: { at: off, why: "off", idle: 9 } };
+  posts.length = 0;
+  assert.equal(await pcWatch(env, off + 11 * MIN), "you turned it off", "at the next check, in the middle of quiet hours");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].body.content, /^\u{1F5A5}\uFE0F \*\*You turned your PC off\*\*\nOff since 1:04 AM \(shut down or restarted\)\. Its (\d+ scheduled bots? (is|are)|bots are) paused until you sign in again\. No alert follows this: those are for a crash, sleep or a lost connection\.$/u);
+  assert.equal(posts[0].u, `https://discord.com/api/v10/channels/${CHANNEL}/messages`, "the main channel, as the offline alert would be");
+  assert.equal(posts[0].body.flags & 4096, 4096, "it doesn't buzz");
+  assert.ok(!posts[0].body.content.includes("<@") && !posts[0].body.allowed_mentions?.users?.length, "nobody is pinged");
+  assert.deepEqual(labels(posts[0]), ["Open the Inbox"]);
+  for (const later of [3 * H + MIN, 6 * H + MIN, 14 * H]) assert.equal(await pcWatch(env, off + later), "you turned it off");
+  assert.equal(posts.length, 1, "said once: no ping at 3 hours, none when quiet hours end at 7 AM, none in the afternoon");
+  // signing out reads as that
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  presence = { pc: false, seen: off - 20_000, bye: { at: off, why: "logoff", idle: 2 } };
+  posts.length = 0;
+  await pcWatch(env, off + 11 * MIN);
+  assert.match(posts[0].body.content, /\*\*You signed out of your PC\*\*\nOff since 1:04 AM \(signed out\)\. /);
+  // the same PC with nobody at the keyboard (an update at 3 AM), or one that said nothing: the alert, with its ping
+  for (const bye of [{ at: off, why: "off", idle: 5 * 3600 }, null]) {
+    db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+    presence = { pc: false, seen: off - 20_000, ...(bye ? { bye } : {}) };
+    posts.length = 0;
+    assert.equal(await pcWatch(env, off + 11 * MIN), "not long");
+    assert.equal(await pcWatch(env, off + 6 * H + MIN), "sent to 0", "after quiet hours, as always");
+    assert.match(posts.at(-1).body.content, new RegExp(`^<@${ME}> .*\\*\\*Your PC has been offline for 6 hours\\*\\*`, "u"));
+  }
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: false, from: 23, to: 7 }));
+
+  // /status and /ask, asked now of a PC you turned off two hours ago: a bot whose run came due since is paused
+  const off2 = Date.now() - 2 * H;
+  db.prepare("UPDATE agents SET updated_at = ? WHERE system = 'Python'").run(off2 - 10 * MIN);
+  await checkin({ name: "Sleeper", group: "Lab", status: "idle", message: "Until later" });
+  db.prepare("UPDATE agents SET updated_at = ?, detail = json_set(detail, '$.nextRun', ?) WHERE id = 'sleeper'").run(off2 - 30 * MIN, off2 + 30 * MIN);
+  presence = { pc: false, seen: off2 - 20_000, bye: { at: off2, why: "off", idle: 9 } };
+  r = await (await command("status")).json();
+  let lines = r.data.content.split("\n");
+  assert.match(lines[1], /^\u{1F5A5}\uFE0F \*\*Your PC is off\*\* since (\w{3} )?\d{1,2}:\d{2}\s(AM|PM): you turned it off\. \d+ bots? paused until you sign in again\.$/u);
+  assert.doesNotMatch(r.data.content, /Missed a run|has been offline/);
+  r = await (await discord({ type: 2, ...by(ME), channel_id: CHANNEL, data: { name: "ask", options: [{ name: "question", type: 3, value: "Anything waiting?" }] } })).json();
+  assert.match(r.data.content, /Asked Chief: Anything waiting\?\n-# Your PC has been off since (\w{3} )?\d{1,2}:\d{2}\s(AM|PM) \(you turned it off\), so nothing can answer yet\. The answer comes here once it's back on\.$/);
+  // without the goodbye it's the lines it always was
+  presence = { pc: false, seen: off2 - 20_000 };
+  r = await (await command("status")).json();
+  lines = r.data.content.split("\n");
+  assert.match(lines[1], /\*\*Your PC has been offline\*\* since /);
+  assert.match(lines[2], /^\u23F0 \*\*Missed a run:\*\* (.*, )?Sleeper(, .*)?$/);
+  db.prepare("DELETE FROM agents WHERE id = 'sleeper'").run();
+  db.prepare("DELETE FROM meta WHERE k = 'pc_alerted'").run();
+  db.prepare("UPDATE chief_asks SET status = 'answered' WHERE status IN ('waiting', 'working')").run();
+  presence = null;
+}
+
+// ---------- a quick /ask after an answer goes to Chief with that question and answer (Dec 25 2026) ----------
+{
+  const db = env.DB.db;
+  const MIN = 60_000;
+  setMap(labMap);
+  presence = null;
+  db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('quiet', ?)").run(JSON.stringify({ on: false, from: 23, to: 7 }));
+  db.prepare("UPDATE chief_asks SET status = 'answered' WHERE status IN ('waiting', 'working')").run();
+  db.prepare("DELETE FROM meta WHERE k = 'discord_answered'").run();
+  const lastAsk = () => db.prepare("SELECT id, q, status FROM chief_asks ORDER BY id DESC LIMIT 1").get();
+  const kept = (id) => JSON.parse(db.prepare("SELECT v FROM meta WHERE k = ?").get(`discord_ask:${id}`)?.v ?? "null");
+  const slash = (q, where = {}, bot) => discord({ type: 2, ...by(ME), channel_id: LAB, application_id: APP, token: "aW50ZXJhY3Rpb24tdG9rZW4tZm9yLXRlc3Rz", ...where,
+    data: { name: "ask", options: [{ name: "question", type: 3, value: q }, ...(bot ? [{ name: "bot", type: 3, value: bot }] : [])] } });
+  const answered = (id, text, more = {}) => call("/api/checkin?type=chief", { method: "POST", headers: auth, body: JSON.stringify({ action: "answer", id, text, ...more }) });
+  const usual = /\n-# The answer comes here, usually within a few minutes while your PC is on\.$/;
+
+  // the first question stands alone
+  r = await (await slash("Restart Applications")).json();
+  assert.match(r.data.content, /^\u{1F4AC} Asked Chief: Restart Applications\n-# The answer comes here/u);
+  const first = lastAsk();
+  assert.doesNotMatch(first.q, /A follow-up/);
+  const T1 = fake.threads.at(-1).id; // its answer's thread, under the question
+  assert.equal(kept(first.id).t, T1);
+  await answered(first.id, "It's healthy, so I didn't. To restart it anyway, use its card in the HQ.");
+  // "OK, do it then.", typed as a new /ask in the same channel a few minutes later: Chief gets what it follows
+  r = await (await slash("OK, do it then.")).json();
+  assert.match(r.data.content, /^\u{1F4AC} Asked Chief: OK, do it then\.\n-# Sent with your last question and Chief's answer, so it knows what this follows\. The answer comes here, usually within a few minutes while your PC is on\.$/u);
+  const second = lastAsk();
+  assert.ok(second.q.startsWith(DISCORD_NOTE), "still answer only");
+  assert.match(second.q, /\(Asked in the Lab room's channel, [^)]*\) \(A follow-up\. It was sent 1 minute after your last answer in the same place, so the HQ attached that exchange: it most likely continues it, and if it plainly stands on its own, answer it on its own\. Before this you were asked: "Restart Applications" and you answered: "It's healthy, so I didn't\. To restart it anyway, use its card in the HQ\."\.\) OK, do it then\.$/);
+  assert.equal(kept(second.id).q, "OK, do it then.", "Discord and the HQ show it as you typed it");
+  assert.equal(tasks.at(-1).name, "AgentHQ - Chief asks", "Chief is started for it");
+  // typed in that answer's thread instead: no new thread, and the answer comes back into the thread
+  await answered(second.id, "Tap Restart on its card.");
+  const threadsBefore = fake.threads.length;
+  r = await (await slash("Which card?", { channel_id: fake.threads.at(-1).id, channel: { id: fake.threads.at(-1).id, type: 11, parent_id: LAB } })).json();
+  const T2 = fake.threads.at(-1).id; // the thread under "OK, do it then.", where its answer went
+  assert.match(r.data.content, /Sent with your last question and Chief's answer/);
+  const third = lastAsk();
+  assert.match(third.q, /\(Asked in the Lab room's channel, [^)]*\) \(A follow-up\. It was sent 1 minute after .* Before this you were asked: "OK, do it then\." and you answered: "Tap Restart on its card\."\.\) Which card\?$/, "the last exchange, not the whole chain; the room is the thread's channel");
+  assert.equal(fake.threads.length, threadsBefore, "no thread inside a thread");
+  assert.deepEqual([kept(third.id).c, kept(third.id).t], [LAB, T2]);
+  posts.length = 0;
+  await answered(third.id, "The Applications card, in the Career room.");
+  assert.ok(posts.at(-1).u.includes(`/webhooks/${HOOK}/tokLab`) && posts.at(-1).u.endsWith(`&thread_id=${T2}`), `in that thread: ${posts.at(-1).u}`);
+  // an older thread in the same channel isn't where that answer went: a question there stands alone
+  r = await (await slash("Unrelated, in an old thread", { channel_id: T1, channel: { id: T1, type: 11, parent_id: LAB } })).json();
+  assert.match(r.data.content, usual);
+  assert.doesNotMatch(lastAsk().q, /A follow-up/);
+  await answered(lastAsk().id, "Noted.");
+  // another channel: alone
+  r = await (await slash("Something else", { channel_id: CHANNEL })).json();
+  assert.match(r.data.content, usual);
+  assert.doesNotMatch(r.data.content, /Sent with/);
+  assert.equal(lastAsk().q, `${DISCORD_NOTE}Something else`);
+  await answered(lastAsk().id, "Done.");
+  // half an hour after the answer, in the same channel: alone again
+  const mark = JSON.parse(db.prepare("SELECT v FROM meta WHERE k = 'discord_answered'").get().v);
+  assert.deepEqual([mark.id, mark.c], [lastAsk().id, CHANNEL]);
+  db.prepare("UPDATE meta SET v = ? WHERE k = 'discord_answered'").run(JSON.stringify({ ...mark, at: Date.now() - ASK_THREAD_MS - 1000 }));
+  await slash("Much later", { channel_id: CHANNEL });
+  assert.equal(lastAsk().q, `${DISCORD_NOTE}Much later`);
+  await answered(lastAsk().id, "Yes.");
+  // 19 minutes after (your own "OK, do it then." came that long after its answer): it still goes along
+  const mark2 = JSON.parse(db.prepare("SELECT v FROM meta WHERE k = 'discord_answered'").get().v);
+  db.prepare("UPDATE meta SET v = ? WHERE k = 'discord_answered'").run(JSON.stringify({ ...mark2, at: Date.now() - 19 * MIN }));
+  await slash("And then?", { channel_id: CHANNEL });
+  assert.match(lastAsk().q, /\(A follow-up\. It was sent 19 minutes after your last answer in the same place, .* Before this you were asked: "Much later" and you answered: "Yes\."\.\) And then\?$/);
+  // a question still waiting for its answer isn't something to follow
+  await slash("Straight after", { channel_id: CHANNEL });
+  assert.match(lastAsk().q, /Before this you were asked: "Much later"/, "the last one answered, since \"And then?\" hasn't been");
+  db.prepare("UPDATE chief_asks SET status = 'answered' WHERE status IN ('waiting', 'working')").run();
+  // an answer to a question asked in the HQ leaves no mark for Discord
+  db.prepare("DELETE FROM meta WHERE k = 'discord_answered'").run();
+  db.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated, agent_id) VALUES ('From the HQ', ?, 'Phone', 'working', '', ?, '')").run(Date.now(), Date.now());
+  await answered(lastAsk().id, "Answered in the HQ.");
+  assert.equal(db.prepare("SELECT v FROM meta WHERE k = 'discord_answered'").get(), undefined);
+  // the note says who attached it, and the button's own follow-up keeps its wording
+  assert.equal(followUp({ q: `${DISCORD_NOTE}Old question`, answer: "Old answer" }), '(A follow-up. Before this you were asked: "Old question" and you answered: "Old answer".) ');
+  assert.match(followUp({ q: "Q", answer: "A" }, 90_000), /^\(A follow-up\. It was sent 2 minutes after your last answer in the same place, so the HQ attached that exchange: .*Before this you were asked: "Q" and you answered: "A"\.\) $/);
+  // and a follow-up to an attached one is cut back to the question itself, as any follow-up is
+  assert.equal(followUp({ q: `${DISCORD_NOTE}${followUp({ q: "First", answer: "One." }, 60_000)}Second`, answer: "Two." }),
+    '(A follow-up. Before this you were asked: "Second" and you answered: "Two.".) ');
+}
+
+// ---------- a Restart button under Chief's answer, when Chief says a restart is the fix (Dec 25 2026) ----------
+{
+  const db = env.DB.db;
+  setMap(labMap);
+  presence = null;
+  db.prepare("UPDATE chief_asks SET status = 'answered' WHERE status IN ('waiting', 'working')").run();
+  db.prepare("DELETE FROM meta WHERE k = 'discord_answered'").run();
+  const lastAsk = () => db.prepare("SELECT id, q, status FROM chief_asks ORDER BY id DESC LIMIT 1").get();
+  const slash = (q) => discord({ type: 2, ...by(ME), channel_id: LAB, application_id: APP, token: "aW50ZXJhY3Rpb24tdG9rZW4tZm9yLXRlc3Rz",
+    data: { name: "ask", options: [{ name: "question", type: 3, value: q }] } });
+  const answered = async (id, text, restart) => (await call("/api/checkin?type=chief", { method: "POST", headers: auth,
+    body: JSON.stringify({ action: "answer", id, text, ...(restart === undefined ? {} : { restart }) }) })).json();
+  const ids = (x) => x.body.components[0].components.map((c) => c.custom_id ?? c.url);
+  const press5 = (custom_id, who = ME) => discord({ type: 3, ...by(who), channel_id: LAB, application_id: APP, token: "aW50ZXJhY3Rpb24tdG9rZW4tZm9yLXRlc3Rz",
+    data: { custom_id }, message: { id: "999999999999999996", content: "", components: [] } });
+
+  // what Chief may offer: a task on Discord's list, by its roster name; anything else is no button
+  assert.deepEqual(restartOffer(env, { task: "AgentHQ - Money", bot: "Money" }), { button: { type: 2, style: 2, label: "Restart Money", custom_id: "ask:restart:AgentHQ - Money" } });
+  assert.equal(restartOffer(env, { task: "AgentHQ - Job deadlines", bot: "Applications" }).button.label, "Restart Job deadlines (runs Applications)");
+  assert.equal(restartOffer(env, { task: "AgentHQ - Inbox", bot: "<@everyone> [x](http://evil)" }).button.label, "Restart Inbox", "a name that isn't plain is left off");
+  for (const bad of [undefined, null, "AgentHQ - Money", {}, { task: "AgentHQ - GoodPicks scheduler" }, { task: "AgentHQ - Chief asks" }, { task: "AgentHQ - PowerShell helper" },
+    { task: "Money" }, { task: "AgentHQ - Money; shutdown /s" }, { task: ["AgentHQ - Money"] }]) {
+    assert.equal(restartOffer(env, bad), null, JSON.stringify(bad));
+  }
+  assert.equal(restartOffer({ ...env, DISCORD_TASKS: "off" }, { task: "AgentHQ - Money" }), null, "DISCORD_TASKS off: nothing can be started from Discord");
+  assert.equal(restartOffer({ ...env, DISCORD_TASKS: "AgentHQ - Inbox" }, { task: "AgentHQ - Money" }), null);
+
+  // Chief answers a Discord question and says a restart is the fix: the answer carries the button
+  await slash("Inbox looks stuck. Restart it?");
+  let a = lastAsk();
+  posts.length = 0;
+  tasks.length = 0;
+  assert.deepEqual(await answered(a.id, "Inbox hasn't checked in for 3 hours. A restart should fix it.", { task: "AgentHQ - Inbox", bot: "Inbox" }), { ok: true, restart: "button" });
+  let post = posts.at(-1);
+  assert.deepEqual(labels(post), ["Open Chief", "Ask a follow-up", "Restart Inbox"]);
+  assert.deepEqual(ids(post).slice(1), [`more:${a.id}`, "ask:restart:AgentHQ - Inbox"]);
+  assert.match(post.body.content, /A restart should fix it\.\n-# Restart asks you first, then your PC does it\. Chief only suggested it\.$/);
+  assert.deepEqual(tasks, [], "Chief's answer restarts nothing by itself");
+  // the press asks first, on a card only you see; Yes has the PC do it; Chief isn't in it
+  r = await (await press5("ask:restart:AgentHQ - Inbox")).json();
+  assert.deepEqual([r.type, r.data.flags & 64, r.data.content], [4, 64, "Restart **Inbox** on your PC now?"]);
+  assert.deepEqual(r.data.components[0].components.map((c) => c.custom_id), ["go:restart:AgentHQ - Inbox", "cancel"]);
+  assert.deepEqual(tasks, []);
+  edits.length = 0;
+  pcSays = { ok: true, pc: true, note: "Restarted." };
+  r = await (await press5("go:restart:AgentHQ - Inbox")).json();
+  assert.deepEqual(tasks, [{ action: "restart", name: "AgentHQ - Inbox", email: "Discord" }]);
+  assert.match(edits.at(-1).body.content, /^\u2713 Restarted Inbox\.$/);
+  r = await (await press5("ask:restart:AgentHQ - Inbox", "876543210987654321")).json();
+  assert.match(r.data.content, /only answers its owner/);
+  // a bot whose task has another name: the button says both
+  await slash("Restart Applications");
+  a = lastAsk();
+  posts.length = 0;
+  await answered(a.id, "It's healthy, but here you go.", { task: "AgentHQ - Job deadlines", bot: "Applications" });
+  assert.deepEqual(labels(posts.at(-1)), ["Open Chief", "Ask a follow-up", "Restart Job deadlines (runs Applications)"]);
+  // a task Discord may not start (the GoodPicks scheduler), or something that isn't a task: the answer as it always was
+  for (const [restart, says] of [[{ task: "AgentHQ - GoodPicks scheduler", bot: "GoodPicks scheduler" }, "not on Discord's list"], [{ task: "rm -rf" }, "not on Discord's list"], ["Inbox", "not on Discord's list"]]) {
+    await slash("And this one?");
+    a = lastAsk();
+    posts.length = 0;
+    assert.deepEqual(await answered(a.id, "Restart it from its card in the HQ.", restart), { ok: true, restart: says });
+    assert.deepEqual(labels(posts.at(-1)), ["Open Chief", "Ask a follow-up"]);
+    assert.doesNotMatch(posts.at(-1).body.content, /Restart asks you first/);
+  }
+  // no restart suggested: no button, and the reply to chief.py says nothing of one
+  await slash("How many drafts?");
+  a = lastAsk();
+  posts.length = 0;
+  assert.deepEqual(await answered(a.id, "Seven."), { ok: true });
+  assert.deepEqual(labels(posts.at(-1)), ["Open Chief", "Ask a follow-up"]);
+  // a question from the HQ: Chief may restart there itself, so no button anywhere, and chief.py is told why
+  db.prepare("INSERT INTO chief_asks (q, asked, device, status, answer, updated, agent_id) VALUES ('Restart Inbox', ?, 'Phone', 'working', '', ?, '')").run(Date.now(), Date.now());
+  posts.length = 0;
+  assert.deepEqual(await answered(lastAsk().id, "Restarted it.", { task: "AgentHQ - Inbox", bot: "Inbox" }), { ok: true, restart: "asked from the HQ" });
+  assert.equal(posts.length, 0);
+  // the post itself: at most three more buttons, and the small line under the answer is plain text
+  const ap = answerPost("Q", "A", "https://hq.example/?tab=chief", "", "more:1", [1, 2, 3, 4].map((n) => ({ type: 2, style: 2, label: `B${n}`, custom_id: `b${n}` })), "A *note* <@1>");
+  assert.equal(ap.components[0].components.length, 5, "Discord allows five in a row");
+  assert.match(ap.content, /\n-# A \\\*note\\\* \\<\\@1\\>$/);
+  db.prepare("UPDATE chief_asks SET status = 'answered' WHERE status IN ('waiting', 'working')").run();
+  db.prepare("DELETE FROM meta WHERE k = 'discord_answered'").run();
+}
+
+// ---------- a table in a report reads as lines in Discord, which draws no tables (Dec 25 2026) ----------
+{
+  const table = ["Found 5 new positions.", "",
+    "| # | Fit | Title | Company | Location | Deadline | URL |",
+    "|---|-----|-------|---------|----------|----------|-----|",
+    "| 1 | High | AI Software Development Intern (Summer 2027) | Initech | Mason, OH (hybrid) | not stated | [Link](https://jobs.example/531443) |",
+    "| 2 | High | Software Engineer Intern | Globex |  | Jan 4 | [Link](https://jobs.example/2) |",
+    "", "All five are saved."].join("\n");
+  const read = tables(defang(table)).split("\n");
+  assert.deepEqual(read, ["Found 5 new positions.", "",
+    "- **1.** Fit: High \u00b7 Title: AI Software Development Intern (Summer 2027) \u00b7 Company: Initech \u00b7 Location: Mason, OH (hybrid) \u00b7 Deadline: not stated \u00b7 URL: Link (<https://jobs.example/531443>)",
+    "- **2.** Fit: High \u00b7 Title: Software Engineer Intern \u00b7 Company: Globex \u00b7 Deadline: Jan 4 \u00b7 URL: Link (<https://jobs.example/2>)",
+    "", "All five are saved."], "each row one line, an empty cell left out, the text around it untouched");
+  // a first column with a name of its own leads the line; alignment colons, no outer pipes, a row that's short or long
+  assert.equal(tables("Bot | Runs | Last\n:--- | ---: | :---:\nMoney | 12 | Fri\n**Inbox** | 3\nBoards | 1 | Thu | extra"),
+    "- **Money** \u00b7 Runs: 12 \u00b7 Last: Fri\n- **Inbox** \u00b7 Runs: 3\n- **Boards** \u00b7 Runs: 1 \u00b7 Last: Thu \u00b7 extra");
+  assert.equal(tables("| Pick | Price |\n|---|---|\n| Over 4.5 \\| alt | -110 |"), "- **Over 4.5 | alt** \u00b7 Price: -110", "an escaped pipe is part of the cell");
+  assert.equal(tables("| A | B |\n|---|---|"), "A \u00b7 B", "a header with no rows");
+  assert.equal(tables("| A | B |\n|---|---|\n|  |  |\n| x |  |"), "- **x**", "empty rows and cells say nothing");
+  // what isn't a table stays as it is: pipes with no rule under them, a rule with no pipes, and anything in a code block
+  for (const same of ["| pick |", "a | b\nc | d", "Results\n---\nNone", "```\n| A | B |\n|---|---|\n| 1 | 2 |\n```", "", "plain text"]) assert.equal(tables(same), same, same);
+  assert.equal(tables("```\n| A |\n|---|\n| 1 |\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |"), "```\n| A |\n|---|\n| 1 |\n```\n\n- **1** \u00b7 B: 2", "after the block, tables are read again");
+  assert.equal(tables(null), "");
+  // a report, a brief and Chief's answer all go out that way, and the part that goes to the thread splits between rows
+  for (const post of [reportPost("Job Hunter, Dec 25", table, "https://hq.example/"), briefPost("Chief, Dec 25", table, "https://hq.example/"),
+    answerPost("Which matches?", table, "https://hq.example/")]) {
+    assert.ok(post.content.includes("\n- **1.** Fit: High \u00b7 Title: AI Software Development Intern") && !post.content.includes("|---"), post.content);
+  }
+  const long = `| # | Title | Company |\n|---|---|---|\n${Array.from({ length: 60 }, (_, n) => `| ${n + 1} | Software Engineer Intern, team ${n + 1} | Company number ${n + 1} |`).join("\n")}`;
+  const big = reportPost("Job Hunter", long, "https://hq.example/");
+  assert.ok(big.more.length >= 1 && big.content.length <= 2000);
+  for (const part of [big.content.split("\n").slice(1, -1).join("\n"), ...big.more]) {
+    assert.ok(part.split("\n").every((l) => /^- \*\*\d+\.\*\* Title: Software Engineer Intern, team \d+ \u00b7 Company: Company number \d+$/.test(l)), part.slice(0, 200));
+  }
+  // through the HQ: Job Hunter's report lands in its room as lines
+  posts.length = 0;
+  await call("/api/checkin?type=report", { method: "POST", headers: auth, body: JSON.stringify({ name: "Job Hunter", title: "Job Hunter, Dec 25", body: table }) });
+  const sent = posts.find((x) => x.body.content.includes("Job Hunter, Dec 25"));
+  assert.ok(sent && sent.body.content.includes("- **2.** Fit: High \u00b7 Title: Software Engineer Intern \u00b7 Company: Globex") && !/\|\s*-{3}/.test(sent.body.content), sent?.body.content);
+}
+
+// ---------- streamlined (Dec 26 2026): a short version for Discord, and refreshes that stay in the HQ ----------
+{
+  await checkin({ name: "Kalshi paper desk", group: "Trading", system: "Python", status: "idle", message: "None of the 5 rules has earned real money yet" });
+  const whole = `## Each rule's record\n\n| Rule | Picks |\n|---|---|\n${Array.from({ length: 80 }, (_, n) => `| Rule number ${n + 1} with a long name | ${n} |`).join("\n")}`;
+  const kept = () => env.DB.db.prepare("SELECT COUNT(*) AS n FROM reports WHERE title LIKE 'Paper record%'").get().n;
+  const report = (more) => call("/api/checkin?type=report", { method: "POST", headers: auth,
+    body: JSON.stringify({ name: "Kalshi paper desk", title: "Paper record, Dec 26", body: whole, ...more }) });
+  // a refresh of the last report: kept in the HQ, not posted
+  posts.length = 0;
+  assert.equal((await report({ discord: false })).status, 200);
+  assert.equal(posts.length, 0, "discord: false stays in the HQ");
+  assert.equal(kept(), 1, "and the HQ keeps it");
+  // with a summary: those few lines in place of the report, in one message, however long the report is
+  const threads = fake.threads.length;
+  const summary = "None of the 5 rules has earned real money yet (70 city-days graded).\n- **Long-shot rule**: 93-3, -0.3\u00a2 a contract, not proven\nToday on paper, 2 picks: NO on Chicago 56\u00b0 to 57\u00b0 at 59\u00a2";
+  await report({ summary });
+  assert.equal(posts.length, 1, "one message");
+  assert.equal(posts[0].body.content, `\u{1F4C4} **Paper record, Dec 26**\n${summary}`);
+  assert.equal(posts[0].body.components[0].components[0].label, "Read it in the HQ");
+  assert.equal(posts[0].body.flags & 4096, 4096, "quietly, like every report");
+  assert.equal(fake.threads.length, threads, "no thread: the rest is a press away");
+  assert.ok(env.DB.db.prepare("SELECT body FROM reports WHERE title LIKE 'Paper record%' ORDER BY id DESC LIMIT 1").get().body.includes("Rule number 80"),
+    "the HQ's copy is the whole report");
+  // a summary is cut at REPORT_SUMMARY_MAX and has its secrets hidden, like the report
+  posts.length = 0;
+  await report({ summary: "word ".repeat(600) });
+  assert.ok(posts[0].body.content.length <= REPORT_SUMMARY_MAX + 40 && posts[0].body.content.endsWith("word"), String(posts[0].body.content.length));
+  posts.length = 0;
+  await report({ summary: "Set with: setx HQ_TOKEN abcdef123456" });
+  assert.ok(posts[0].body.content.endsWith("setx HQ_TOKEN [hidden]"), posts[0].body.content);
+  // only a text summary counts, and only false keeps a report out: anything else posts the report as before
+  for (const more of [{ summary: 42 }, { summary: "   " }, { discord: "false" }, { discord: 0 }, {}]) {
+    posts.length = 0;
+    await report(more);
+    assert.ok(posts.length >= 1 && posts[0].body.content.includes("- **Rule number 1 with a long name** \u00b7 Picks: 0"), JSON.stringify(more));
+  }
+  // a summary doesn't replace Chief's brief: the brief is the news
+  posts.length = 0;
+  await call("/api/checkin?type=report", { method: "POST", headers: auth,
+    body: JSON.stringify({ name: "Chief", title: "Chief, Dec 26 morning", body: "# Chief\n\nTwo things need you.", summary: "short" }) });
+  assert.ok(posts[0].body.content.includes("Two things need you."), posts[0].body.content);
 }
 
 console.log("discord test passed");

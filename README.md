@@ -43,6 +43,8 @@ Python scripts    ─┘     (HQ_TOKEN)                                      (vi
 - Drafted job applications you can read and send back from your phone: Read it opens the cover letter as plain text, and Ask for a change hands your note to the agent that wrote it. Nothing is ever submitted for you.
 - A daily PC health check, read from Windows' own records: devices with a problem, a failing or full disk, hardware errors, blue screens and shutdowns without warning. Device names stay on your own screen; agents and Discord get counts.
 - Tests on every push: both test sets run on GitHub from a workflow that can only read the repository (no secrets, no deploy, nothing installed), and a test checks it stays that way.
+- The office is a building: glass between the rooms with a door wherever a robot walks through, a lawn, trees and a lamp-lit path outside, three lightings (Night, Day, Office), and a tag on a bot that just finished saying how long ago. Chief has an office of its own beside the owner's, with its latest brief on a screen. A test checks no wall stands in a robot's way, in any size of building.
+- A PC you turned off yourself isn't an alarm: its helper says goodbye as Windows closes, so a shut down with you at the keyboard is one quiet line and "7 bots paused", while a crash, sleep, a lost connection or an unattended restart still alert. In Discord, a quick follow-up to Chief carries the question before it, and an answer that recommends a restart comes with a Restart button that asks first.
 
 ## Set up (about 15 minutes)
 
@@ -87,10 +89,22 @@ Open your URL, enter the viewer password, and choose **Menu > Simulate work** to
 
 - **Top bar:** **Needs you** counts everything waiting on you (bots waiting, errors, missed runs, bots making nothing)
   and opens the Inbox. Next to it, a count for each status (zeros hidden; click one to show only those bots).
-  **Menu** has the lighting (Night, Day, Office), List view, What got done, Simulate work, Stop all bots, Approvals
-  and Log out.
-- **The office:** on the whole-office view only the bots that need you have name tags; point at any robot to see
-  its name, or zoom in to see every busy one. Click a robot for its card. Along the bottom, a legend names each
+  **Night / Day / Office** switches the office's lighting (on a window narrower than 1700 pixels it is in the
+  **Menu**). **Menu** has List view, What got done, Simulate work, Stop all bots, Approvals and Log out.
+- **The office:** a building on a lawn, with trees around it and a path to its front door. Its rooms are divided by
+  glass with a door wherever a robot walks through; the side walls are glass and the front is a low glass wall you
+  see in over. A robot in the row of rooms on the hall leaves by a door in the hall wall; one in a room behind
+  that row walks to the walkway on its room's left and takes that to the hall, so none passes through another
+  room's divider or the board on it. **Chief's Office** is between the Owner's Office and reception: Chief and the
+  bot that answers your questions for it ("Chief asks") sit there, with Chief's latest brief on a screen (click it
+  for the Chief tab). If those two were all of their room, the room is left out of the building. A building only two
+  rooms wide has no space for the office, and they keep desks in their room. On the whole-office view the bots that need you have name tags, and so does a bot that just finished,
+  with how long ago ("agent-hq ships ✓ 26m ago", for as long as it stays Answered: 30 minutes unless you set
+  `ANSWERED_IDLE_MIN`; on a phone, once you zoom in). A finished tag is small there and leaves out the system
+  badge; zoom in or click the robot for the full tag. When tags would cover each other, the ones that need you stay
+  by their robots and the others move up. Point at any other robot to see
+  its name, or zoom in to see every busy one. On a phone the whole-office view has small signs for the rooms robots
+  work in only, and name tags without the badge; the other rooms' signs and the full tags come back as you zoom in. Click a robot for its card. Along the bottom, a legend names each
   light colour (point at one for what it means); the counts in the top bar show only their dots on a narrow window
   or a phone. Beside the legend, **List view** shows every bot in one table by room (the same list as in the Menu),
   and **3D office** at the top of the list goes back. A terminal you open covers the legend until you close it. On
@@ -347,6 +361,11 @@ python scripts\agent_hq.py report "Job Hunter" ..\ai-job-search\job_scraper\repo
 Reports are stored in your HQ's database (D1) and can only be read after logging in. Anything that
 looks like a key or password is hidden before it's saved.
 
+For Discord, a report can say how it should show in its room's channel: `"summary"` is a few lines posted
+there in place of the whole report (up to 1,200 characters, one message, no thread), and `"discord": false`
+keeps it out of the channel, for a report that only refreshes the last one. In Python:
+`post_report(name, title, body, summary="...", discord=False)`. The HQ shows the whole report either way.
+
 ## Chief, your right-hand agent
 
 Chief sits on top of the other agents. It reads every desk, runs and restarts the bots, hands work to the project
@@ -381,10 +400,10 @@ the HQ writes from the bot's desk (its message is quoted as data, never as an in
 likely cause in one line and the fix. The answer shows in a **Chief on this** box on the bot's card, and as a phone alert.
 Chief may restart the bot if that's the fix; anything else, it tells you the step. One open question a bot at a time.
 
-**Briefs on their own:** the **Chief** desk in the **Office** room writes a brief at 8:40 AM and 9:10 PM: what needs
+**Briefs on their own:** the **Chief** desk (room **Office**; in the 3D office it sits in Chief's Office) writes a brief at 8:40 AM and 9:10 PM: what needs
 you, what it ran or restarted, each room's state, handoffs and work ready to ship. It turns yellow when something
-needs you. The latest brief is in the Chief tab, its "Needs you" lines head the Inbox, and the Break Room TV shows it
-every other 15 seconds.
+needs you. The latest brief is in the Chief tab, its "Needs you" lines head the Inbox, the Break Room TV shows it
+every other 15 seconds, and the screen in Chief's Office shows it all the time.
 
 **One thing, one line in the Inbox.** A brief lists everything that needs you, including what another desk is already
 waiting on you for. When that is the only thing in it ("1 thing needs you: 19 new Job Hunter matches", while Job
@@ -520,8 +539,15 @@ Agent HQ can post to a Discord channel of yours, and you can answer it there:
   the scanners, GoodPicks's model record and prop tuning), except GoodPicks's pick lists, which stay in the HQ until
   you review them. A pick you **approve** in the HQ is posted in #goodpicks. Money's P&L line comes once a day at
   half past `SUMMARY_HOUR`. Chief's question runs aren't posted (its answers go back where you asked).
+- **A channel isn't a copy of the HQ** (Dec 26 2026). A bot can send a short version of its report for Discord, or
+  keep a refresh out of it (see *Reports in the HQ*). In #trading: the Price scanner's reports stay in the
+  HQ, since a price gap already comes as its alert with the same list (`setx SCANNER_REPORT_DISCORD 1` posts them
+  again); the Kalshi paper desk posts once a day, a few lines when the morning reading is in (who has earned it,
+  each rule's record, today's paper picks), and again when a rule's verdict changes. `/report` still shows either
+  one whole.
 - **/status**: what's waiting on you, what stopped and what's working (only you see the reply). It also says when
   your PC is offline (or only its helper is), and which bots missed a run or are running but producing nothing.
+  A PC you turned off yourself reads "Your PC is off since 1:04 AM: you turned it off. 7 bots paused".
 - **/bots**: every bot by room with what it's doing. **/report** and **/log**: a bot's latest report or last terminal
   lines; start typing its name and pick it. Only you see these, so /report shows pick lists too.
 - **/spend**: what each bot used today at API prices, most first, and who is past a daily limit (`days:` for up to
@@ -532,6 +558,16 @@ Agent HQ can post to a Discord channel of yours, and you can answer it there:
   name ("Chief answered for Job Hunter" at the bottom). Asked in a room's channel with no bot named, it's about that
   room's bots. The answer comes back in the channel you asked in. From Discord, Chief only answers: it doesn't run,
   restart or hand off anything, and says what you'd do from the HQ instead.
+- **A quick /ask keeps the thread** (Dec 25 2026). An `/ask` within 30 minutes of Chief's last answer, in the same
+  channel or in that answer's thread, goes to Chief with that question and answer, so "OK, do it then." means
+  something. The reply says "Sent with your last question and Chief's answer". Chief is told the HQ attached them,
+  so a question that stands on its own is still answered on its own. Typed in a thread, the answer comes back in
+  that thread.
+- **Restart under Chief's answer** (Dec 25 2026). When you ask for a restart, or a restart is the fix, Chief says
+  so with its answer (`chief.py answer <n> --restart "<bot>"`) and the answer gets a **Restart** button. It asks
+  first, on a card only you see; then your PC does it. Chief itself still restarts nothing for a Discord question.
+  Only a task on the `/run` list gets a button, checked in the Worker for every answer; for any other bot the
+  answer is as it was, with the steps for the HQ.
 - **It only buzzes when a bot needs you.** Alerts for "waiting on you" and errors mention you (so your phone
   notifies), and so do the answers to what you asked and the after-quiet-hours message. Reports, briefs, approved
   picks and the daily lines post silently: they're in the channel, but don't buzz. Nothing else can mention anyone.
@@ -542,7 +578,8 @@ Agent HQ can post to a Discord channel of yours, and you can answer it there:
   question (or the alert), so the room channels stay readable. (Needs the bot's Create Public Threads and Send
   Messages in Threads permissions; without them answers go in the channel.)
 - **/run**: Run now or Restart for a short list of scheduled bots (`DISCORD_TASKS`; by default Job Hunter, Job
-  deadlines, Inbox, Money and Boards; `"off"` for none). It asks first, on a card only you see. Not on the list by
+  deadlines, Inbox, Money, Boards and the Price scanner, which only reads public prices and also runs the
+  Kalshi paper desk; `"off"` for none). It asks first, on a card only you see. Not on the list by
   default: anything that spends credits (the GoodPicks scheduler), Chief and the PowerShell helper.
   **Run** on a task that's already running (Boards never stops) offers **Restart** instead of stopping there.
 - **/next**: the next thing on your lists that one press can finish, one at a time: **Mark applied** for an
@@ -556,6 +593,8 @@ Agent HQ can post to a Discord channel of yours, and you can answer it there:
   Asked in the answer's thread, its answer comes in that thread.
 - **Quiet hours** (the HQ's, 11 PM to 7 AM by default) hold alerts. When they end, one message lists what still needs you.
 - **When your PC is back**, one quiet line says how long it was off and why (see *Why it went off* under Phone alerts).
+- **A PC you turned off yourself** gets one line that doesn't buzz, and no alert (see *A PC you turned off
+  yourself* under Phone alerts).
 - **When your PC is off, or a bot stops.** The HQ's own "Your PC has been offline" alert (after `PC_OFFLINE_HOURS`),
   its "missed its run" alert and its "running but producing nothing" alert post in the main channel too, and mention
   you: a stopped or blocked bot says nothing itself, so Discord would otherwise just go quiet. `/ask` and **Why did it fail?** say when your PC is offline (Chief runs on
@@ -567,6 +606,9 @@ Agent HQ can post to a Discord channel of yours, and you can answer it there:
   move on, and its alert in Discord gets a line ("It isn't waiting on you any more") and keeps only its Open button,
   as it does when you press a button in Discord. At once for what you do in the HQ; within 15 minutes (the cron) when
   the bot moves on by itself. A new alert for the same desk does the same to the one before it.
+- **Tables read as lines.** Discord draws no tables, so a table in a report, a brief or an answer is posted one row
+  a line: the first cell in bold, then each other cell with its column's name ("**1.** Fit: High · Title: ...").
+  The HQ page still shows the table.
 - **A long report or brief** shows its first part, then the rest in a thread under it, so all of it can be read in
   Discord. (Needs Create Public Threads, as answers do; without it the report ends with "…" and the HQ button.)
 
@@ -698,6 +740,29 @@ never reported. To see the raw events yourself:
 ```powershell
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074,6008,41; StartTime=(Get-Date).AddDays(-3)} | Format-List TimeCreated, Id, Message
 ```
+
+**A PC you turned off yourself** (Dec 25 2026): shutting the PC down at 1 AM used to be reported like a crash:
+a "PC offline" ping when quiet hours ended and seven "missed runs" in the morning summary. Now the helper tells
+the HQ as Windows closes it (it keeps a hidden window, which Windows notifies when you shut down, restart or sign
+out), along with how long ago a key or the mouse was last touched. A shut down with someone at the keyboard in
+the last 5 minutes is yours, and then:
+
+- your phone gets nothing, at 3 hours or when quiet hours end; Discord's main channel gets one line that doesn't
+  buzz ("You turned your PC off. Off since 1:04 AM..."), at the next 15-minute check;
+- the top bar says **PC off 2h, by you** in grey instead of the red pill, and the Inbox has a grey line that doesn't
+  count as needing you;
+- its bots are **paused**, not missing runs: the morning summary says "7 bots paused" in one line, `/status` says
+  the same, and Approvals lists nothing to restart;
+- Chief is told: once the PC is back, that time away is marked PLANNED in `chief.py status`, and its brief keeps
+  it out of Needs you (one line under Agents at most).
+
+Everything else alerts as before, because it never says goodbye or says it with nobody there: a crash, a power cut,
+sleep, a lost connection, and a shut down of an idle PC (Windows Update at 3 AM, a script). If the PC turns out to
+be on after all (its bots keep checking in), the "helper isn't connected" alert still comes. The HQ can't tell a
+shut down from a restart at that moment, so the line says "shut down or restarted"; once the PC is back, *Why it
+went off* above names which. The helper only listens (`SessionEnd` in `scripts\hq_shell.py`): it never holds a
+shut down up, and all it sends is which it was (off or signed out) and that number. `python test\hq_shell_bye.py` makes that window on your PC and
+sends it what Windows sends, so `npm run ship` proves it before the helper is restarted.
 
 **PC health** (Dec 25 2026): once a day, and again 10 minutes after the PC comes back from being off, the HQ
 asks the helper for the checks you would otherwise run by hand in PowerShell:
@@ -923,7 +988,34 @@ link, pick YES or NO, and enter the price you paid in cents and the number of co
 and note are optional). It goes in your P&L ledger on the PC under `kalshi`, with the ticker in its
 name, so the Money bot settles it by itself when Kalshi grades the market. Pressing the button twice
 logs it once. It goes through the same login checks as PowerShell, and it only records bets: nothing
-here ever places one.
+here ever places one. When the Kalshi scanner has read that range in the last 6 hours, the bet also gets
+the forecast check's chance for the side you took (the note under the button says so), so the betting
+record can show whether the forecast or the price you paid judged your bets better.
+
+**Log my bet** (beside a pick on the Kalshi paper desk's card): if you placed that bet, this opens the form
+above with the market, side and name filled in, so there is no ticker to copy. You enter the price you paid,
+the contracts and the fee, then **Log bet**. The desk's price is shown only as a hint, because what you paid is
+rarely what the desk read hours earlier, and the fee is what lets the paper desk measure your broker's markup
+(it needs three logged bets with one, and the desk's card says how many you have). Opening the form logs
+nothing. A pick that is already in your ledger, the same market and side, shows **✓ Logged**, with **Log
+another** in case you added to it. Any desk can offer it by putting `"b": {"ticker", "side", "price"}` on a
+listed item.
+
+After a bet is logged the Money tab is sent again: by the Money bot when its task is on (the helper restarts
+it), and otherwise by the helper itself running the Money check once, so a PC whose Money bot is turned off
+still updates the tab and the mark. The bet always goes in the ledger on the PC that has the HQ's connection.
+
+**Ledger backup.** Every real bet, the Money tab and the paper desk's measured markup rest on one file,
+`ledger.db`, so the Money bot keeps a copy of it for each of the last 14 days it ran:
+`%USERPROFILE%\.pnl_ledger\backups\ledger-YYYY-MM-DD.db`. Today's copy is made at the day's first check and made
+again whenever the ledger has changed, so a bet you just logged is in it within seconds (logging one runs the
+check), while earlier days stay as they were. A copy has to pass SQLite's own integrity check before it takes
+the day's place, so a damaged ledger never replaces a good copy. The Money desk's card says "Ledger backed up
+today"; if a backup fails it says why, and the Money bot's log gets an ERROR line, which Log watch flags if it
+keeps happening. It only reads the ledger. The default folder is on the same disk as the ledger, which covers
+a bad write or a deleted file but not the disk failing: `setx PNL_LEDGER_BACKUP_DIR "D:\ledger backups"` (or a
+folder that syncs to the cloud) puts the copies somewhere else. To go back to a copy: turn the Money bot and
+the PowerShell helper off, copy that day's file over `ledger.db`, and turn them on again.
 
 The **Money** tab shows your P&L ledger (pnl-ledger, `%USERPROFILE%\.pnl_ledger\ledger.db`):
 this month's and all-time net for each system (income minus expenses plus settled bets), the
@@ -942,6 +1034,41 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Money"  
 API spending is what the tokens would cost at API prices; a Claude plan charges its plan price
 instead, so it isn't taken off your net. Settings: `PNL_LEDGER_DB` (the ledger's path) and
 `PNL_LEDGER_SRC` (pnl-ledger's folder, if it isn't installed in the Python that runs the bots).
+
+### Kalshi paper desk
+
+The **Kalshi paper desk** (Trading room) trades every rule the Kalshi scanner knows on paper and grades each
+on Kalshi's results after every cost, so a rule has to earn real money before real money goes on it. Ten
+rules. Five take the posted price on the morning reading: NO on long shots the forecast check agrees on (the
+Trading board's rule), NO on every range the check likes, the November long-shot rule, the check with the
+forecast's miss measured instead of assumed, and YES on the market's favorite. Two are resting orders: the
+check's and the long-shot rule's NO, waiting at one minus the morning's YES ask instead of taking the price,
+at Kalshi's maker fee, on ranges with a YES bid (the same ranges the rules that take the price can bet). A
+resting order counts only when Kalshi's own trades after the reading went through
+above the price it waited at (`src\fills.py` looks them up once a morning has settled), so its record leaves
+out orders that would have filled at their own price. Three use a late-day reading, taken once between 3 and
+5 PM at each station: NO on ranges the day's highest reading has already passed, the check, and YES on the
+favorite.
+
+One contract a pick at that reading's 10-contract price, after Kalshi's fee and your broker's markup. The
+desk measures the markup: log each real bet in the Money tab with the fee from Coinbase's order preview, and
+once three Kalshi bets in the ledger carry a fee it takes what you paid over Kalshi's own fee, per contract,
+off every record, and says "measured on 3 of your logged bets". It only reads the ledger. Until then the
+records are before any broker fee, and its card says how far along that is ("fee logged on 1 of the 3 bets it
+takes"). `setx BROKER_FEE_CENTS 1` sets a cent a contract by hand instead.
+
+The desk is idle with "None of the 10 rules has earned real money yet" and today's paper picks as a list. It
+waits on you only when a rule that has earned it has a pick: 50 graded picks over 30 city-days, a likely
+range all above zero, and still ahead after one more loss. **Read report** has every rule's record, the
+forecast against the market, and the forecast's measured miss; the card and Discord name five rules, the ones
+that have earned it first. The seven rules added Dec 26 count from that day; the days before are shown as a
+backtest. It never trades or logs a bet.
+
+It runs inside the scanner (`src\paper_desk.py` in price-scanner, after each weather feed), so there is no
+new task: **Restart** on either desk restarts `AgentHQ - Price scanner`. A morning the scanner
+isn't running between 10 AM and 1 PM can't be added to any record, and the desk says when one was missed;
+the same goes for a station's late-day reading when it isn't running between 3 and 5 PM there.
+`python src\paper_desk.py` in price-scanner prints the report without sending anything.
 
 ## Usage: runs and tokens per bot
 
@@ -1001,11 +1128,64 @@ powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Remove   # und
 powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "PowerShell helper"   # just one, the others keep running
 ```
 
-It covers the price scanner, the GoodPicks scheduler, the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks, the Money desk and the room boards. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
+It covers the price scanner, the GoodPicks scheduler, the PowerShell helper, the Job deadlines desk, the Inbox and Calendar desks, the Money desk, the room boards and the log watch. Their output goes to `agent-hq\logs\`. To add another bot, copy one of the entries in the `$bots` list at the top of the script.
 
 Right after the PC starts or wakes, the network can lag behind your bots. So each bot waits until the HQ's address
 resolves, 2 minutes at most, before it starts (`scripts\net_wait.py`, called by `run_hidden.py`). Without the wait
 its first check-in is lost and its desk shows a missed run until the next one. `setx HQ_WAIT_FOR_NET 0` turns it off.
+
+### Log watch
+
+A bot can report "idle" every minute while its log fills with one error: for four days in December 2026 the
+Kalshi scanner dropped Chicago from every scan, and its desk stayed green. **Log watch** (`scripts\log_watch.py`,
+Ops room) reads the end of every bot's log on this PC every 10 minutes and waits on you when the same error
+keeps repeating: at least three times in the last day and still going (the newest within the last hour, or
+within two and a half of its usual gaps for a bot that runs less often). Its card lists each bot, the error, how
+many times and since when. **Mark seen** quiets it until the set of errors changes, and it goes idle by itself
+once they stop. It only reads logs: it never restarts or changes a bot.
+
+It watches each bot in `chief\roster.json` and any other `logs\*.log`, when the file changed in the last day,
+so a PC watches only the bots that run on it. The desk is named for the PC ("Log watch (office-pc)"), so two
+PCs that each run bots don't overwrite each other. Keys and tokens in an error line are hidden, as in Read log.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\autostart.ps1 -Only "Log watch"   # set it up on this PC
+python scripts\log_watch.py --print                                                    # what it sees now; nothing is sent
+```
+
+### One bot, two PCs
+
+When the bots moved to a second PC, one of them was started on the first PC again. With both PCs up, that bot runs
+twice: two check-ins on one desk, two posts in Discord, and nothing saying so. So every check-in from
+`agent_hq.py` names the computer it comes from. A bot's card shows it (**Computer**), and a desk whose check-ins
+go back and forth between two computers is listed on the **Two PCs** desk in the Ops room, which waits on you
+(the Inbox, a phone alert, Discord) with the bot and both computers' names.
+
+Moving a bot to another PC is one change and is never flagged, and neither is moving it back later. Back and
+forth means three changes in a row, each within two hours of the one before, or two changes within five minutes
+of each other: two copies of a once-a-day bot check in seconds apart, so that is caught by its second day, and a
+bot that reports every minute is caught within about a minute.
+
+**The PowerShell helper** doesn't check in: it holds the HQ's one connection to "your PC", which Run now, Restart,
+Read log and PowerShell all go through. Until Dec 26 2026 the newest connection always won, so two PCs that each
+ran the helper closed each other's connection about once a second, and those buttons reached whichever PC had it
+that second. Now the helper names its PC as it connects and the PC that has the connection keeps it. A second
+PC's helper is refused, logs that another PC is the HQ's PC, and asks again each minute; if the first PC goes
+off or to sleep, the second gets in within about three minutes. A helper still being refused after five minutes
+is listed on the Two PCs desk as **PowerShell helper**, with both names. The same PC connecting again (a
+restart, a dropped network) replaces its own old connection at once, as before. `GET /api/pc` says which PC has
+the connection (`host`).
+
+To fix either, turn that bot's task off on one of the two PCs (Task Scheduler, or
+`Disable-ScheduledTask -TaskName "AgentHQ - <bot>"`). The desk clears by itself once the second copy has stopped:
+about two hours after a bot's last check-in from it, about 20 minutes for the helper. **Mark seen** keeps it
+quiet for as long as it goes on; if it stops and starts again, you are told again. It never stops or changes a
+bot itself.
+
+It doesn't cover Claude Code sessions or `checkin.py` one-offs such as the ship desk, and two copies on the same
+PC look like one. A copy still running an older `agent_hq.py` doesn't name its computer, so the HQ can't see it
+until that PC has this change. An older helper gives no name either: it is refused while a PC that does give
+one has the connection, and takes the connection from one that doesn't, as before.
 
 ## Statuses
 
@@ -1107,7 +1287,9 @@ identity check made visible until it's pinned, and Chief told to treat everythin
 
 - Name on the page: `HQ_TITLE` in `wrangler.jsonc`
 - Status colors and labels: `STATES` at the top of `public/app.js`, plus the matching CSS variables in `public/style.css`
-- Room size: `COLS` (desks per row) in `public/app.js`
+- The building's measurements (room widths, the desk grid, where the glass walls and their doors stand, the trees):
+  `public/floorplan.js`. `test/floorplan.mjs` fails if a wall ends up where a robot walks.
+- The three lightings' colours (walls, glass, lawn, trees, lamps): `THEMES` at the top of `public/app.js`
 
 ## Files
 
@@ -1115,6 +1297,9 @@ identity check made visible until it's pinned, and Chief told to treat everythin
 src/index.js                 Worker: API, auth, database
 public/index.html            page shell
 public/app.js                3D office, side panel, demo data
+public/floorplan.js          the office's measurements, glass walls and the robots' walking routes (no drawing)
+test/floorplan.mjs           no glass or room divider where a robot walks, in any size of building, with and
+                             without Chief's office; trees clear of the building and the path
 public/style.css             styles (night and day)
 public/_headers              security headers
 public/sw.js                 shows phone alerts
@@ -1147,6 +1332,7 @@ test/pc.mjs                  PC offline, why it went off once it is back, and th
 .github/workflows/test.yml   runs the tests on GitHub for every push (read-only: no secrets, no deploy)
 test/ci.mjs                  every test file is in npm test, and the GitHub workflow stays read-only
 test/hq_shell_health.py      PC health on the helper: what it reads from Windows and what it sends
+test/hq_shell_bye.py         the helper's goodbye as Windows shuts down (on Windows, with its real hidden window)
 public/letter.js             a cover letter's text as blocks, for the phone page's Read it
 test/letter.mjs              the phone page's Read it: letters stay text
 test/bot_session.py          a bot run's session link, and stopping at its spending limit

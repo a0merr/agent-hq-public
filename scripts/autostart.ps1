@@ -40,6 +40,10 @@ $bots = @(
     @{ Name = "AgentHQ - Boards"
        Script = "$hq\scripts\boards.py"
        Log = "boards.log"; Port = 0 },
+    # goes amber when a bot keeps logging the same error while its own desk says idle (see scripts\log_watch.py)
+    @{ Name = "AgentHQ - Log watch"
+       Script = "$hq\scripts\log_watch.py"
+       Log = "log-watch.log"; Port = 0 },
     # lets the HQ's PowerShell panel reach this PC (needs SHELL_TOKEN and pywinpty)
     @{ Name = "AgentHQ - PowerShell helper"
        Script = "$hq\scripts\hq_shell.py"

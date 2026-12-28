@@ -16,6 +16,8 @@ Safety:
 - Run now / Stop in the HQ: this helper lists, starts and ends only this PC's own Task Scheduler
   tasks named "AgentHQ - ..." (never this helper's own task), with no other command. Each one
   is written to logs\\shell.log.
+- When Windows shuts down, restarts or signs you out, this helper tells the HQ so as it goes
+  (SessionEnd below), so a PC you turned off yourself isn't reported like one that crashed.
 
 Needs HQ_URL and SHELL_TOKEN (setx), and on Windows:  pip install pywinpty
 Set HQ_SHELL to use another shell, for example  setx HQ_SHELL "pwsh.exe -NoLogo".
@@ -27,6 +29,7 @@ import codecs
 import hashlib
 import json
 import os
+import platform
 import queue
 import re
 import select
@@ -390,9 +393,12 @@ class Shell:
 TASK_PREFIX = "AgentHQ - "
 NOT_FROM_HQ = {"AgentHQ - PowerShell helper"}  # stopping it would cut the HQ off this PC
 # Tasks whose desks have other names. Any other task runs the desk named after it ("AgentHQ - Money" -> Money).
+LOG_WATCH_DESK = f"Log watch ({platform.node() or 'this PC'})"  # scripts/log_watch.py: one desk a PC, named for it
 TASK_DESKS = {
     "AgentHQ - Job deadlines": ["Applications"],
     "AgentHQ - Inbox": ["Inbox", "Calendar"],
+    "AgentHQ - Price scanner": ["Price scanner", "Kalshi paper desk"],
+    "AgentHQ - Log watch": [LOG_WATCH_DESK],
 }
 TASK_NAME = re.compile(r"^AgentHQ - [\w .&()'-]{1,80}$")
 LIST_TASKS = (
@@ -710,6 +716,159 @@ def why_off(since_ms: float, run=_run, now: float | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
+# "Windows is closing me" (Dec 25 2026). A PC that was shut down from the Start menu looked the same to the HQ as one
+# that crashed, fell asleep or lost its internet: the connection just stopped, and the HQ said "PC offline" and
+# "missed runs" the next morning. Windows tells every program with a window when the session is ending (shut down,
+# restart or sign out), so this helper keeps a hidden window, hears it, and says "bye" to the HQ before it is closed,
+# with how long ago a key or the mouse was last touched. The HQ decides what that means (offByYou in src/index.js: a
+# shut down with someone at the keyboard is yours; one on an idle PC, an update at 3 AM say, still alerts). A crash,
+# a power cut, sleep and a lost connection never send it. It only listens: it never holds a shut down up.
+# ---------------------------------------------------------------------------------------------
+
+WM_QUERYENDSESSION, WM_ENDSESSION, WM_CLOSE = 0x0011, 0x0016, 0x0010
+ENDSESSION_LOGOFF = 0x80000000  # in the message's lParam: you are signing out (else: shut down or restart)
+ENDSESSION_CLOSEAPP = 0x1  # an installer wants this program closed to replace its files: the PC isn't going anywhere
+SM_SHUTTINGDOWN = 0x2000  # GetSystemMetrics: is this Windows session ending right now?
+BYE_HOLD = 90  # seconds without reconnecting after "bye": a helper still alive then wasn't closed after all
+BYE_IDLE_MAX = 30 * 86400
+
+
+def bye_message(lparam: int, idle: float | None) -> dict:
+    """What the HQ is told as Windows ends the session: {"t": "bye", "why": "off" | "logoff", "idle": seconds}."""
+    msg: dict = {"t": "bye", "why": "logoff" if int(lparam) & ENDSESSION_LOGOFF else "off"}
+    if idle is not None and idle >= 0:
+        msg["idle"] = int(min(idle, BYE_IDLE_MAX))
+    return msg
+
+
+def idle_seconds() -> float | None:
+    """Seconds since a key or the mouse was last touched in this Windows session; None when that can't be told."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        # both are milliseconds since Windows started, in 32 bits (they wrap together every 49.7 days)
+        return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        return None
+
+
+class SessionEnd:
+    """A hidden window that hears Windows say the session is ending, and calls on_end(lParam) then. Windows only;
+    anywhere else, or if the window can't be made, start() returns False and the helper runs as it always did.
+    Task Scheduler's Stop asks a program with a window to close before it ends it, so being asked to close ends
+    this helper at once (on_close), as Stop always has."""
+
+    made = 0  # windows made in this process, so each gets a class name of its own
+
+    def __init__(self, on_end, on_close=None):
+        self.on_end = on_end
+        self.on_close = on_close or (lambda: os._exit(0))
+        self.hwnd = None
+        self.ready = threading.Event()
+        self._proc = None  # kept so the callback isn't freed while Windows still calls it
+
+    def start(self, wait: float = 5) -> bool:
+        if os.name != "nt":
+            return False
+        threading.Thread(target=self._run, daemon=True).start()
+        self.ready.wait(wait)
+        return bool(self.hwnd)
+
+    def _run(self) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            lresult = ctypes.c_ssize_t
+            wndproc = ctypes.WINFUNCTYPE(lresult, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            class WNDCLASSW(ctypes.Structure):
+                _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", wndproc), ("cbClsExtra", ctypes.c_int),
+                            ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HANDLE), ("hIcon", wintypes.HANDLE),
+                            ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
+                            ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = lresult
+            user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+            user32.RegisterClassW.restype = wintypes.ATOM
+            user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                               ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                               wintypes.HANDLE, wintypes.HANDLE, wintypes.LPVOID]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = ctypes.c_int
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.restype = lresult
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HANDLE
+
+            def tell(lparam):
+                try:
+                    self.on_end(int(lparam))
+                except Exception as exc:  # whatever happens here, Windows gets its answer
+                    log(f"couldn't tell the HQ that Windows is closing: {exc}")
+
+            def proc(hwnd, msg, wparam, lparam):
+                if msg == WM_QUERYENDSESSION:
+                    return 1  # fine by this helper: it never holds a shut down up
+                if msg == WM_ENDSESSION:
+                    # wparam 0: something called the shut down off
+                    if wparam and not (int(lparam) & ENDSESSION_CLOSEAPP):
+                        tell(lparam)
+                    return 0
+                if msg == WM_CLOSE:
+                    if user32.GetSystemMetrics(SM_SHUTTINGDOWN):
+                        tell(0)  # asked to close because the session is ending: the HQ still hears why
+                    log("asked to close (Task Scheduler's Stop, or Windows closing): stopping")
+                    self.on_close()
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._proc = wndproc(proc)
+            # a class name of its own: Windows refuses a second class by the same name in one process
+            SessionEnd.made += 1
+            name = f"AgentHQShellHelper{os.getpid()}n{SessionEnd.made}"
+            cls = WNDCLASSW()
+            cls.lpfnWndProc = self._proc
+            cls.hInstance = kernel32.GetModuleHandleW(None)
+            cls.lpszClassName = name
+            if not user32.RegisterClassW(ctypes.byref(cls)):
+                raise OSError(f"RegisterClass failed ({ctypes.get_last_error()})")
+            # a top-level window that is never shown: Windows tells those when the session ends (a message-only
+            # window isn't told)
+            hwnd = user32.CreateWindowExW(0, name, "Agent HQ PowerShell helper", 0, 0, 0, 0, 0, None, None, cls.hInstance, None)
+            if not hwnd:
+                raise OSError(f"CreateWindow failed ({ctypes.get_last_error()})")
+            self.hwnd = hwnd
+            self.ready.set()
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception as exc:
+            log(f"can't hear Windows shutting down ({exc}); a shut down will look like the PC going offline")
+        finally:
+            self.hwnd = None
+            self.ready.set()
+
+
+# ---------------------------------------------------------------------------------------------
 # PC health (Dec 25 2026). Once a day the HQ asks for the checks you would otherwise run by hand in PowerShell:
 # devices Windows says have a problem, a disk that doesn't report Healthy or is almost full, hardware errors, blue
 # screens and shutdowns without warning in the last 7 days, and whether an update is waiting for a restart.
@@ -916,7 +1075,27 @@ class Helper:
         self.files = Files()
         self.started = wall()  # when this helper started: at log-on, so about when you signed in
         self.linked = 0.0           # when its connection to the HQ last opened
+        self.hold_until = 0.0       # no reconnecting before this (monotonic): it just said "bye" to the HQ
         threading.Thread(target=self._reaper, daemon=True).start()
+
+    def session_ending(self, lparam: int, idle: float | None = None, wait: float = 1.5) -> dict:
+        """Windows is ending the session (SessionEnd): say "bye" to the HQ before this helper is closed, and don't
+        reconnect for BYE_HOLD seconds, since a new connection would tell the HQ the PC is back. Returns in about
+        `wait` seconds at most: Windows gives a program 5 to finish. Said once: {} if it was just said."""
+        if time.monotonic() < self.hold_until:
+            return {}
+        msg = bye_message(lparam, idle_seconds() if idle is None else idle)
+        self.hold_until = time.monotonic() + BYE_HOLD
+        link = self.link
+        if link:
+            link.send_text(json.dumps(msg))
+            end = time.monotonic() + wait
+            while link.backlog() and time.monotonic() < end:
+                time.sleep(0.02)
+            time.sleep(min(0.2, wait))  # the I/O thread took it off the queue; give it a moment on the wire
+        log(f"Windows is {'signing you out' if msg['why'] == 'logoff' else 'shutting down or restarting'}"
+            f" (last key or mouse {msg.get('idle', '?')} s ago): {'told the HQ' if link else 'no connection to tell the HQ'}")
+        return msg
 
     def send(self, msg: dict) -> None:
         link = self.link
@@ -1035,11 +1214,27 @@ class Helper:
         import money  # next to this file; it imports pnl-ledger the same way the Money bot does
         answer = money.log_bet(bet)
         if answer.get("ok"):
-            try:
-                self.tasks.act("restart", "AgentHQ - Money")  # it re-sends the Money tab in a few seconds
-            except Exception:
-                pass
+            self.refresh_money(money)
         return answer
+
+    def refresh_money(self, money) -> None:
+        """Re-send the Money tab after a bet is logged. The Money bot does it when its task is set up and on (restarting
+        it runs its check now). On a PC where that task is off or missing, the bet went into this PC's ledger all the
+        same, so the same check runs once from here, in the background: until Dec 26 2026 the Money tab, and the
+        "Logged" mark on the pick, then stayed as they were."""
+        try:
+            if self.tasks.act("restart", "AgentHQ - Money").get("ok"):  # it re-sends the Money tab in a few seconds
+                return
+        except Exception:
+            pass
+
+        def once():
+            try:
+                money.run_once(quiet=True)
+            except Exception as exc:
+                log(f"couldn't refresh the Money tab after logging a bet ({type(exc).__name__}: {exc})")
+
+        threading.Thread(target=once, name="money-refresh", daemon=True).start()
 
     def open(self, sid: str, msg: dict) -> None:
         with self.lock:
@@ -1090,7 +1285,7 @@ class Helper:
         wait = 2
         while True:
             try:
-                link = WebSocket(self.url, {"Authorization": f"Bearer {self.token}"})
+                link = WebSocket(self.url, {"Authorization": f"Bearer {self.token}", **host_header()})
             except Refused as exc:
                 log(f"the HQ refused this PC: {explain(exc)}")
                 time.sleep(60)
@@ -1110,14 +1305,45 @@ class Helper:
             try:
                 link.run(self.handle)
             except (OSError, Closed) as exc:
-                log(f"lost the HQ connection ({exc}); reconnecting")
+                if time.monotonic() < self.hold_until:
+                    log("the HQ closed the connection after the goodbye")
+                else:
+                    log(f"lost the HQ connection ({exc}); reconnecting")
             finally:
                 self.link = None
                 link.close()
             time.sleep(1)
+            if time.monotonic() < self.hold_until:
+                # still running after saying "bye": if Windows doesn't close this helper, it wasn't shutting down
+                # after all, and connecting again puts that right with the HQ
+                while time.monotonic() < self.hold_until:
+                    time.sleep(1)
+                log("still running after the goodbye, so Windows didn't close this session: connecting again")
+
+
+def pc_name() -> str:
+    """This PC's name for the HQ: letters, digits, dot, dash and underscore, at most 40 (it travels in a header)."""
+    try:
+        return re.sub(r"[^A-Za-z0-9._-]", "-", platform.node())[:40]
+    except Exception:
+        return ""
+
+
+def host_header() -> dict:
+    """Sent as this helper connects. The HQ lets one PC hold the connection: with a name it can tell this PC connecting
+    again (which replaces its old connection) from a second PC (which waits, and is listed on the Two PCs desk)."""
+    name = pc_name()
+    return {"X-HQ-Host": name} if name else {}
 
 
 def explain(exc: Refused) -> str:
+    if exc.status == 409:
+        try:
+            other = str(json.loads(exc.body).get("holder") or "")
+        except (ValueError, AttributeError):
+            other = ""
+        return (f"another PC{f' ({other})' if other else ''} is the HQ's PC right now, so this one waits and asks again "
+                'each minute. Only one can be: turn the "AgentHQ - PowerShell helper" task off on one of them.')
     if exc.status == 401:
         return "SHELL_TOKEN doesn't match the Worker's. Run scripts\\new-shell-token.ps1, then restart this helper in a new terminal."
     if exc.status == 503:
@@ -1145,7 +1371,10 @@ def main() -> int:
             return 1
     log(f"PowerShell helper started ({shell_command()}). Press Ctrl+C to stop.")
     try:
-        Helper(url, token).run()
+        helper = Helper(url, token)
+        if SessionEnd(helper.session_ending).start():
+            log("will tell the HQ when Windows shuts down, restarts or signs you out")
+        helper.run()
     except KeyboardInterrupt:
         log("PowerShell helper stopped")
     return 0

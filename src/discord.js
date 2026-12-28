@@ -56,6 +56,44 @@ export function defang(md) {
     .replace(/<@[!&]?\d+>/g, "@someone");
 }
 
+// Discord draws no tables: a Markdown table arrives as rows of pipes, which nobody can read on a phone (Job Hunter's
+// matches, Dec 25 2026). Each row becomes one line that reads by itself: its first cell in bold, then every other
+// cell with its column's name ("- **1.** Fit: High · Title: ... · Company: ..."). A first column that only numbers
+// the rows gives the number. Lines of pipes with no header rule under them aren't a table, and a table inside a
+// ``` block is left alone: there it's shown as typed. The HQ page still draws the real table.
+const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const NUMBER_COLUMN = /^(#|no\.?|rank|)$/i;
+const tableCells = (line) => {
+  let t = line.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
+  return t.split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, "|").trim());
+};
+export function tables(md) {
+  const lines = String(md ?? "").split("\n");
+  const out = [];
+  const isRow = (l) => typeof l === "string" && l.includes("|") && !/^\s*(```|~~~)/.test(l);
+  let fenced = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) fenced = !fenced;
+    const rule = lines[i + 1];
+    if (fenced || !isRow(lines[i]) || !isRow(rule) || !TABLE_RULE.test(rule)) { out.push(lines[i]); continue; }
+    const head = tableCells(lines[i]);
+    const numbered = NUMBER_COLUMN.test(head[0]);
+    let j = i + 2;
+    for (; j < lines.length && isRow(lines[j]); j++) {
+      const row = tableCells(lines[j]);
+      const first = (row[0] || "").replace(/^\*\*(.+)\*\*$/, "$1");
+      const rest = row.slice(1).map((c, k) => (c ? `${head[k + 1] ? `${head[k + 1]}: ` : ""}${c}` : "")).filter(Boolean);
+      const lead = first ? `**${first}${numbered ? "." : ""}**` : "";
+      if (lead || rest.length) out.push(`- ${numbered ? [lead, rest.join(" \u00b7 ")].filter(Boolean).join(" ") : [lead, ...rest].filter(Boolean).join(" \u00b7 ")}`);
+    }
+    if (j === i + 2) out.push(head.filter(Boolean).join(" \u00b7 ")); // a header and no rows: its names, as a line
+    i = j - 1;
+  }
+  return out.join("\n");
+}
+
 const linkButton = (label, url) => ({ type: 2, style: 5, label, url });
 const button = (label, id) => ({ type: 2, style: 2, label, custom_id: id });
 
@@ -110,7 +148,7 @@ export function pieces(text, max = MAX) {
 // pieces (Dec 24 2026): the HQ posts those in a thread under the message, so all of it can be read in Discord.
 export const MORE_MAX = 5;
 function fit(body, used) {
-  const text = defang(body).trim();
+  const text = tables(defang(body)).trim();
   const room = MAX - used - 40;
   if (text.length <= room) return { text, more: [] };
   const shown = text.slice(0, room).replace(/\n[^\n]*$/, "");
@@ -135,14 +173,16 @@ export function digestPost(title, body, url, ping = "") {
 // Chief's answer to a question asked from Discord. bot: the bot it was asked to (Chief answers for it, from its desk,
 // report, log and files, and the message says so).
 // more: the custom_id of an "Ask a follow-up" button under it (the HQ answers that press with a box to type in).
-export function answerPost(q, answer, url, bot = "", more = "") {
+export function answerPost(q, answer, url, bot = "", more = "", extra = [], note = "") {
   const head = bot ? `\u{1F4AC} **You asked:** ${plain(q, 200)}\n` : `\u{1F4AC} **Chief answered:** ${plain(q, 200)}\n`;
-  const foot = bot ? `\n-# Chief answered for ${plain(bot, 60)}, from its desk, report, log and files` : "";
-  let text = defang(answer).trim();
+  const foot = (bot ? `\n-# Chief answered for ${plain(bot, 60)}, from its desk, report, log and files` : "")
+    + (note ? `\n-# ${plain(note, 160)}` : ""); // what an extra button does (Restart, when Chief's answer says to restart a bot)
+  let text = tables(defang(answer)).trim();
   const room = MAX - head.length - foot.length - 40;
   if (text.length > room) text = `${text.slice(0, room).replace(/\n[^\n]*$/, "")}\n\u2026`;
   const row = [linkButton("Open Chief", url)];
   if (more) row.push(button("Ask a follow-up", cut(more, 100)));
+  row.push(...extra.slice(0, 3)); // a row holds 5 buttons
   return { content: head + text + foot, url, components: [{ type: 1, components: row }] };
 }
 

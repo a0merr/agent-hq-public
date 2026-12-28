@@ -51,4 +51,10 @@ assert.deepEqual(summaryPush({ counts: { ran: 0, reports: 0 }, names: { waiting:
 assert.equal(summaryPush({ counts: { ran: 1, reports: 0 }, names: { waiting: ["Money"], errors: [], missed: [] } }).body,
   "Waiting on you: Money. Overnight: 1 bot ran.");
 
+// your PC is off because you turned it off: said, without counting as something that needs you
+assert.deepEqual(summaryPush({ counts: { ran: 0, reports: 0 }, names: { waiting: [], errors: [], missed: [], paused: ["Money", "Inbox"] } }),
+  { title: "Morning summary: all quiet", body: "Your PC is off, as you left it: 2 bots paused. Nothing ran overnight.", url: "/?summary=1" });
+assert.deepEqual(summaryPush({ counts: { ran: 1, reports: 0 }, names: { waiting: ["Money"], errors: [], missed: [], paused: [] } }),
+  { title: "Morning summary: 1 thing needs you", body: "Waiting on you: Money. Your PC is off, as you left it. Overnight: 1 bot ran.", url: "/?summary=1" });
+
 console.log("alerts.mjs: all checks passed");

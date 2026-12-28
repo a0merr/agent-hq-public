@@ -59,6 +59,10 @@ with tempfile.TemporaryDirectory() as d:
     assert by["AgentHQ - Inbox"]["bots"] == ["Inbox", "Calendar"]
     assert by["AgentHQ - Job deadlines"]["bots"] == ["Applications"]
     assert by["AgentHQ - Job Hunter"]["bots"] == ["Job Hunter"]
+    # the scanner's task runs two desks: Restart on either card restarts the one task
+    state["AgentHQ - Price scanner"] = "Running"
+    assert {x["name"]: x for x in t.list()}["AgentHQ - Price scanner"]["bots"] == ["Price scanner", "Kalshi paper desk"]
+    del state["AgentHQ - Price scanner"]
 
     # Restart: a running task is ended, then started again
     calls.clear()
@@ -214,6 +218,52 @@ h.tasks, h.files, sent = FakeTasks(), None, []
 h.send = sent.append
 h.task({"t": "task", "id": "b1", "action": "bet", "bet": {"ticker": "KXHIGHNY-26DEC18-B45.5", "side": "no"}, "email": "a@b.c"})
 assert logged == [{"ticker": "KXHIGHNY-26DEC18-B45.5", "side": "no"}] and ("restart", "AgentHQ - Money") in restarts and sent[-1]["ok"], (logged, restarts, sent)
+# ... and on a PC where the Money bot's task is off or missing (its bots run on another PC), the bet is in this PC's
+# ledger all the same: the Money check runs once from the helper itself, in the background, so the Money tab and the
+# "Logged" mark on the pick still update
+import threading
+ran, said = [], []
+money.run_once = lambda quiet=False: ran.append(quiet)
+real_log = hq_shell.log
+hq_shell.log = said.append
+
+
+def bet_with(tasks, n=1):
+    h = hq_shell.Helper.__new__(hq_shell.Helper)
+    h.tasks, h.files, sent = tasks, None, []
+    h.send = sent.append
+    h.task({"t": "task", "id": "b2", "action": "bet", "bet": {"ticker": "KXHIGHNY-26DEC18-B45.5", "side": "no"}, "email": "a@b.c"})
+    for t in [t for t in threading.enumerate() if t.name == "money-refresh"]:
+        t.join(5)
+    return sent[-1]
+
+
+class TaskOff:
+    def act(self, action, name):
+        return {"ok": False, "error": "The task is disabled."}
+
+
+class TaskBroken:
+    def act(self, action, name):
+        raise OSError("Task Scheduler isn't answering")
+
+
+assert bet_with(FakeTasks())["ok"] and ran == [], "the Money bot is on: restarting it is the refresh"
+assert bet_with(TaskOff())["ok"] and ran == [True], ran
+assert bet_with(TaskBroken())["ok"] and ran == [True, True], ran
+money.log_bet = lambda bet: {"ok": False, "error": "The ledger didn't take it."}
+assert bet_with(TaskOff())["ok"] is False and ran == [True, True], "nothing logged, nothing to refresh"
+money.log_bet = lambda bet: {"ok": True, "note": "Logged bet #10."}
+
+
+def boom(quiet=False):
+    raise RuntimeError("no ledger here")
+
+
+money.run_once = boom
+assert bet_with(TaskOff())["note"] == "Logged bet #10.", "a refresh that fails never undoes the answer: the bet is logged"
+assert [x for x in said if "refresh" in x] == ["couldn't refresh the Money tab after logging a bet (RuntimeError: no ledger here)"], said
+hq_shell.log = real_log
 
 # ---- why the PC went off: Windows' own shutdown events, as the HQ gets them ----
 # The wording is Windows' own (copied from a real System log, with the PC and account renamed).

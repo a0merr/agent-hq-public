@@ -228,6 +228,7 @@ export default {
       await pcWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc watch", err));
       await pcBackWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("pc back", err));
       await missedWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("missed runs", err));
+      await twoPcSync(env, "", Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("two PCs", err));
       await outputWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("empty output", err));
       await discordCron(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("discord", err));
       await publishWatch(env, Math.max(Date.now(), event.scheduledTime || 0)).catch((err) => console.error("publish watch", err));
@@ -663,8 +664,14 @@ async function checkin(request, env, url, ctx) {
     rec.info.nextRun = Math.round(next);
     rec.info.schedule = clean(body.schedule, 60) || undefined;
   }
+  // "host": the PC this bot runs on (scripts/agent_hq.py sends the computer's name). Its card shows it, and a desk
+  // that keeps reporting from two PCs gets flagged (twoPcSync)
+  const host = clean(body.host, 40);
+  if (host) rec.host = host;
   const res = await upsert(env.DB, rec, now, false, alertStates(env));
   if (res.alert) background(ctx, Promise.all([sendAlert(env, rec, url.origin), alertPush(env, rec, url.origin, now)]));
+  // rare (only the check-in that starts or ends "two PCs" for this desk), so it's done before answering
+  if (res.pcChanged) await twoPcSync(env, url.origin, now).catch((err) => console.error("two PCs", err));
   const pub = cleanPublish(body.publish, now);
   if (pub) {
     await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
@@ -993,7 +1000,9 @@ async function waitingRoute(request, env) {
     if (none) empty.push({ id: a.id, name: a.name, what: none.what, days: none.days, last: none.from });
   }
   waiting.sort((x, y) => y.updated - x.updated);
-  return json({ waiting, missed, empty, now });
+  // your PC is off because you turned it off: its bots are paused, and there is nothing to restart
+  const you = missed.length ? await pcOffByYou(env, now) : null;
+  return json({ waiting, missed: you ? [] : missed, empty, now, ...(you ? { paused: missed.length } : {}) });
 }
 
 // After Approve / Decline on a pick (or Mark applied): the item leaves the desk's list right away. A waiting
@@ -1078,6 +1087,11 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
   if (r.status === "working" && r.progress) detail.progress = r.progress; // the bar lasts while it works
   else delete detail.progress;
   for (const k of r.clear || []) delete detail[k];
+  let pcChanged = false;
+  if (r.host) { // which PC it reported from, and whether it has been going back and forth between two
+    detail.pc = pcSeen(old.pc, r.host, now);
+    pcChanged = twoPcs(old.pc, now) !== twoPcs(detail.pc, now);
+  }
   if (r.output) { // when it last produced something, and since when it has reported at all
     const o = old.output || {};
     detail.output = { what: r.output.what, days: r.output.days, last: r.output.count,
@@ -1138,7 +1152,7 @@ async function upsert(db, r, now, throttle, alertOn = new Set()) {
   if (changed && Math.random() < 0.05) {
     await db.prepare(`DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ${KEEP_EVENTS}`).run();
   }
-  return { result: changed ? "changed" : "updated", alert, same };
+  return { result: changed ? "changed" : "updated", alert, same, pcChanged };
 }
 
 // ---------- terminal ----------
@@ -1275,9 +1289,11 @@ const numOrNull = (v) => (v === null || v === undefined || v === "" || !Number.i
 const firstN = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
 const moneyTotals = (t) => ({ income: cents(t?.income), expenses: cents(t?.expenses), bets: cents(t?.bets), net: cents(t?.net),
   hours: Math.round((numOrNull(t?.hours) || 0) * 100) / 100 });
+const KALSHI_TICKER = /^(?=.{1,60}$)KX[A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9.]+)?$/; // a whole Kalshi market ticker, and nothing else
+// ticker: the bet's Kalshi market, when the ledger names one (the page marks a listed pick of that market and side as logged)
 const moneyBet = (b) => ({ system: clean(b?.system, 40), market: clean(b?.market, 120), side: clean(b?.side, 12),
   price: numOrNull(b?.price), stake: cents(b?.stake), status: clean(b?.status, 10), pnl: numOrNull(b?.pnl) === null ? null : cents(b.pnl),
-  date: clean(b?.date, 10) });
+  date: clean(b?.date, 10), ...(KALSHI_TICKER.test(String(b?.ticker ?? "")) ? { ticker: String(b.ticker) } : {}) });
 
 export function cleanMoney(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -1333,8 +1349,12 @@ async function moneyRoute(request, env) {
 }
 
 const REPORTS_KEPT = 10;
+export const REPORT_SUMMARY_MAX = 1200;
 
 // POST /api/checkin?type=report  {name or id, title, body}  a run's full report (Markdown)
+// For Discord (Dec 26 2026), so a room's channel isn't a copy of the HQ: "summary" is a short version posted there in
+// place of the whole report (a few lines; no thread), and "discord": false keeps this one out of the channel (a report
+// that only refreshes the last one). The HQ keeps and shows the whole report either way, and so does /report.
 async function writeReport(request, env, url, ctx) {
   let body;
   try {
@@ -1348,6 +1368,7 @@ async function writeReport(request, env, url, ctx) {
   const now = Date.now();
   const title = clean(body.title, 140) || `${who} report`;
   const text = hideSecrets(String(body.body).replace(/\r\n?/g, "\n")).slice(0, 200_000);
+  const summary = typeof body.summary === "string" ? hideSecrets(body.summary.replace(/\r\n?/g, "\n")).trim().slice(0, REPORT_SUMMARY_MAX) : "";
   const row = await env.DB.prepare("INSERT INTO reports (agent_id, ts, title, body) VALUES (?, ?, ?, ?) RETURNING id")
     .bind(a, now, title, text).first();
   await env.DB.batch([
@@ -1358,12 +1379,12 @@ async function writeReport(request, env, url, ctx) {
       .bind(a, a, REPORTS_KEPT - 1),
   ]);
   // to Discord, in the desk's room as the desk (Chief's briefs and weekly review too; not GoodPicks's pick lists)
-  if (discordOn(env)) {
+  if (discordOn(env) && body.discord !== false) {
     const desk = await env.DB.prepare("SELECT name, grp FROM agents WHERE id = ?").bind(a).first();
     if (desk && reportToDiscord(a, desk.grp)) {
       const base = env.HQ_URL || url.origin;
       const msg = a === "chief" ? briefPost(title, briefText(text), `${base}/?tab=chief`)
-        : reportPost(title, briefText(text), `${base}/?agent=${encodeURIComponent(a)}`);
+        : reportPost(title, summary || briefText(text), `${base}/?agent=${encodeURIComponent(a)}`);
       const where = { room: desk.grp, as: desk.name };
       // under Chief's brief: the next thing on your lists that one press can finish (nextAfterBrief)
       background(ctx, longPost(env, msg, title, where).then((sent) => (sent && a === "chief" ? nextAfterBrief(env, base, where) : sent)));
@@ -1593,23 +1614,32 @@ async function chiefBot(request, env, url, ctx) {
     const row = await env.DB.prepare("SELECT id, q, device FROM chief_asks WHERE id = ?").bind(id).first();
     if (!row) return json({ error: "No question with that number." }, 404);
     await env.DB.prepare("UPDATE chief_asks SET status = 'answered', answer = ?, updated = ? WHERE id = ?").bind(text, now, id).run();
+    let offered = ""; // what became of a restart Chief suggested with its answer, for chief.py to tell it
     if (row.device === DISCORD_DEVICE) { // asked from Discord: the answer goes back to that channel, from Chief or the bot
       const k = `discord_ask:${id}`;
       const v = (await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first())?.v || "";
       let at = {};
       try { at = v.startsWith("{") ? JSON.parse(v) : { c: v }; } catch { at = {}; }
       const q = at.q || row.q.replace(DISCORD_NOTE, "");
-      const post = answerPost(q, text, `${env.HQ_URL || url.origin}/?tab=chief`, at.as || "", `more:${id}${at.desk ? `:${at.desk}` : ""}`);
+      // Chief says the fix is restarting a bot (chief.py answer --restart): a Restart button under the answer, if that
+      // task is one Discord may start (restartOffer). Chief itself still only answers.
+      const offer = restartOffer(env, body.restart);
+      if (body.restart) offered = offer ? "button" : "not on Discord's list";
+      const post = answerPost(q, text, `${env.HQ_URL || url.origin}/?tab=chief`, at.as || "", `more:${id}${at.desk ? `:${at.desk}` : ""}`,
+        offer ? [offer.button] : [], offer ? "Restart asks you first, then your PC does it. Chief only suggested it." : "");
       if (me(env)) { post.content = `<@${me(env)}> ${post.content}`; post.ping = me(env); } // you asked: it buzzes
       background(ctx, discordPost(env, post, { channel: at.c || "", thread: at.t || "", room: at.room || "Office", as: at.as || "Chief" })
         .finally(() => env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(k).run()));
-    }
+      // where this answer went and when: a quick /ask in the same place goes to Chief with it (lastAnswer)
+      await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
+        .bind(LAST_ANSWER, JSON.stringify({ id, c: String(at.c || ""), t: String(at.t || ""), at: now })).run();
+    } else if (body.restart) offered = "asked from the HQ";
     if (!isQuiet(await quietSettings(env), now, zone)) {
       const first = text.split("\n").find((l) => l.trim()) || "";
       background(ctx, pushMessage(env, { title: "Chief answered", body: clip(`${clean(row.q, 80)}: ${clean(first, 120)}`, 180),
         url: "/?tab=chief", tag: `chief-${id}` }, url.origin));
     }
-    return json({ ok: true });
+    return json({ ok: true, ...(offered ? { restart: offered } : {}) });
   }
   return json({ error: "Send {action: list, claim or answer}." }, 400);
 }
@@ -1865,7 +1895,54 @@ async function quietRoute(request, env, url) {
 // The PowerShell helper (scripts/hq_shell.py) keeps a connection to the relay and says "ping" every minute.
 async function pcPresence(env) {
   const p = await (await relayStub(env).fetch("https://relay/status")).json();
-  return { online: !!p.pc, seen: Number(p.seen) || null };
+  const host = clean(p.host, 40); // which PC has the connection, when its helper says (Dec 26 2026)
+  // rival: another PC's helper that the relay is refusing the connection, because this one has it (twoHelpers reads it)
+  return { online: !!p.pc, seen: Number(p.seen) || null, bye: pcBye(p.bye), ...(host ? { host } : {}), rival: p.rival || null };
+}
+
+// ---------- a PC you turned off yourself (Dec 25 2026) ----------
+// A PC shut down from the Start menu at 1 AM was reported like one that crashed: a "PC offline" ping when quiet hours
+// ended and seven "missed runs" in the morning summary, for something you did on purpose. Now the PC's helper says
+// "bye" as Windows ends the session (scripts/hq_shell.py SessionEnd; the relay keeps it, src/shell.js), with how long
+// ago a key or the mouse was last touched. A shut down, restart or sign-out with someone at the keyboard is yours:
+// one quiet line in Discord, a calm line in the Inbox, and its bots count as paused, not as having missed their runs.
+// Everything else alerts as before: a crash, a power cut, sleep and a lost connection never say "bye", and a shut down
+// of an idle PC (an update at 3 AM, a script) says it with nobody there.
+export const BYE_IDLE_MS = 5 * 60_000; // a key or the mouse within this long before it: someone was at the PC
+export const BYE_NEAR_MS = 5 * 60_000; // the "bye" is from when the PC was last heard, not from some earlier time
+export const BYE_BOTS_MS = 2 * 60_000; // its bots still checking in this long after: the PC didn't go off after all
+// What the relay kept of it, checked: {at, why: "off" (shut down or restart) | "logoff", idle: seconds or null}.
+function pcBye(raw) {
+  const at = Number(raw?.at);
+  if (!raw || typeof raw !== "object" || !(at > 0)) return null;
+  const idle = Number(raw.idle);
+  return { at, why: raw.why === "logoff" ? "logoff" : "off", idle: raw.idle !== null && raw.idle !== undefined && Number.isFinite(idle) && idle >= 0 ? idle : null };
+}
+// {at, why} when the PC is off because you turned it off; null for every other way of being gone, and when it's on.
+// p: pcPresence's answer; bots: its Python bots' latest check-in (pcBots).
+export function offByYou(p, bots, now = Date.now()) {
+  const b = p?.bye;
+  if (!p || p.online || !p.seen || !b) return null;
+  if (Math.abs(b.at - p.seen) > BYE_NEAR_MS || b.at > now + 60_000) return null;
+  if (b.idle === null || b.idle * 1000 > BYE_IDLE_MS) return null; // nobody was at the keyboard: not your doing
+  if (bots && bots > b.at + BYE_BOTS_MS) return null; // the PC is on: only its helper left
+  return { at: b.at, why: b.why };
+}
+// The same, asked of the relay now. Never throws: when it can't be told, the PC isn't called "off by you".
+async function pcOffByYou(env, now = Date.now()) {
+  if (!shellOn(env)) return null;
+  try {
+    return offByYou(await pcPresence(env), await pcBots(env), now);
+  } catch {
+    return null;
+  }
+}
+const youDid = (you) => (you.why === "logoff" ? "you signed out" : "you turned it off");
+const youDidPc = (you) => (you.why === "logoff" ? "you signed out of your PC" : "you turned your PC off");
+// how many desks run on a schedule (they say when their next run is)
+async function scheduledBots(env) {
+  const rows = (await env.DB.prepare("SELECT detail FROM agents").all()).results;
+  return rows.map((r) => parseDetail(r.detail)).filter((d) => d.kind !== "subagent" && Number(d.nextRun) > 0).length;
 }
 
 // The PC's Python bots (scheduled tasks on it) checking in means the PC itself is on, even when the helper's
@@ -1878,7 +1955,7 @@ async function pcBots(env) {
   return Number(row?.t) || null;
 }
 
-// GET /api/pc: {on, online, seen} for the page's "PC offline" warning
+// GET /api/pc: {on, online, seen} for the page's "PC offline" warning; you: {at, why} when you turned it off yourself
 async function pcRoute(request, env) {
   if (!(await isViewer(request, env))) return json({ error: "Log in to see the office." }, 401);
   if (!shellOn(env)) return json({ on: false });
@@ -1887,7 +1964,10 @@ async function pcRoute(request, env) {
     // the findings with their names are for a logged-in person: a script holding the agent token gets them from
     // GET /api/status instead, without the names
     const health = (await isPerson(request, env)) ? await pcHealthNew(env) : null;
-    return json({ on: true, ...(await pcPresence(env)), bots: await pcBots(env),
+    const p = await pcPresence(env);
+    const bots = await pcBots(env);
+    const you = offByYou(p, bots); // off because you turned it off: the page says so calmly, and calls its bots paused
+    return json({ on: true, online: p.online, seen: p.seen, ...(p.host ? { host: p.host } : {}), bots, ...(you ? { you } : {}),
       ...(last && Date.now() - last.on < OUTAGE_SHOWN_MS ? { last } : {}), ...(health ? { health } : {}) });
   } catch {
     return json({ on: true, online: false, seen: null, bots: null, error: "The relay isn't reachable right now." });
@@ -1912,8 +1992,8 @@ async function watchToDiscord(env, icon, title, body, path, label, hush = false,
 }
 
 // Is your PC there to answer? {since, helper} when the HQ can't reach it (helper: its bots still check in, so it's on
-// and only the PowerShell helper is disconnected, as in pcWatch); null when it can, when it never connected, or when
-// that can't be told within `ms` (Discord wants its reply within 3 seconds).
+// and only the PowerShell helper is disconnected, as in pcWatch; you: you turned it off yourself, offByYou); null when
+// it can, when it never connected, or when that can't be told within `ms` (Discord wants its reply within 3 seconds).
 async function pcAway(env, now = Date.now(), ms = 1000) {
   if (!shellOn(env)) return null;
   let timer;
@@ -1921,7 +2001,9 @@ async function pcAway(env, now = Date.now(), ms = 1000) {
     const p = await Promise.race([pcPresence(env), new Promise((_, no) => { timer = setTimeout(() => no(new Error("slow")), ms); })]);
     if (p.online || !p.seen) return null;
     const bots = await pcBots(env);
-    return { since: sinceWhen(p.seen, now, env.HQ_TZ || "America/New_York"), helper: !!bots && now - bots < PC_BOTS_FRESH_MS && bots > p.seen };
+    const you = offByYou(p, bots, now);
+    return { since: sinceWhen(you ? you.at : p.seen, now, env.HQ_TZ || "America/New_York"), helper: !!bots && now - bots < PC_BOTS_FRESH_MS && bots > p.seen,
+      ...(you ? { you } : {}) };
   } catch {
     return null;
   } finally {
@@ -1931,10 +2013,12 @@ async function pcAway(env, now = Date.now(), ms = 1000) {
 // What a question asked from Discord is told then, instead of "within a few minutes": Chief runs on your PC.
 const pcAwayNote = (away, what) => (away.helper
   ? `The HQ can't reach your PC right now, though its bots are checking in. ${what} comes here at Chief's next check (every 15 minutes).`
-  : `Your PC has been offline since ${away.since}, so nothing can answer yet. ${what} comes here once it's back on.`);
+  : away.you ? `Your PC has been off since ${away.since} (${youDid(away.you)}), so nothing can answer yet. ${what} comes here once it's back on.`
+    : `Your PC has been offline since ${away.since}, so nothing can answer yet. ${what} comes here once it's back on.`);
 
 // Called by the cron: one phone alert when your PC has been offline for PC_OFFLINE_HOURS (3 by default,
 // "off" for none), once per time it goes offline, and not in quiet hours (it comes after them instead).
+// Not when you turned it off yourself (offByYou): then it's one quiet line in Discord, and nothing on your phone.
 export async function pcWatch(env, now = Date.now()) {
   if (!shellOn(env) || !env.DB || String(env.PC_OFFLINE_HOURS ?? "").toLowerCase() === "off") return "off";
   const hours = Math.max(0.25, num(env.PC_OFFLINE_HOURS, 3));
@@ -1950,14 +2034,28 @@ export async function pcWatch(env, now = Date.now()) {
     return "online";
   }
   if (!p.seen) return "never seen";
-  if (now - p.seen < hours * 3600_000) return "not long";
-  const told = await env.DB.prepare("SELECT v FROM meta WHERE k = 'pc_alerted'").first();
-  if (Number(told?.v) === p.seen) return "already told";
   const tz = env.HQ_TZ || "America/New_York";
+  const bots = await pcBots(env);
+  const told = await env.DB.prepare("SELECT v FROM meta WHERE k = 'pc_alerted'").first();
+  // You turned it off yourself: no phone alert and no ping, now or after quiet hours. One line in Discord that
+  // doesn't buzz, at the next check, so the channel says why its bots went quiet. Kept under its own mark, so if it
+  // turns out the PC is still on (its bots keep checking in), the alert below still comes.
+  const you = offByYou(p, bots, now);
+  if (you) {
+    if (told?.v === `you:${p.seen}`) return "you turned it off";
+    const n = await scheduledBots(env);
+    const when = sinceWhen(you.at, now, tz);
+    await watchToDiscord(env, "\u{1F5A5}\uFE0F", you.why === "logoff" ? "You signed out of your PC" : "You turned your PC off",
+      `Off since ${when} (${you.why === "logoff" ? "signed out" : "shut down or restarted"}). ${n ? `Its ${plural(n, "scheduled bot")} ${n === 1 ? "is" : "are"}` : "Its bots are"} `
+      + "paused until you sign in again. No alert follows this: those are for a crash, sleep or a lost connection.", "/?tab=checkup", "Open the Inbox", true);
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('pc_alerted', ?)").bind(`you:${p.seen}`).run();
+    return "you turned it off";
+  }
+  if (now - p.seen < hours * 3600_000) return "not long";
+  if (Number(told?.v) === p.seen) return "already told";
   if (isQuiet(await quietSettings(env), now, tz)) return "quiet";
   const since = sinceWhen(p.seen, now, tz);
   const gone = Math.floor((now - p.seen) / 3600_000);
-  const bots = await pcBots(env);
   const helperOnly = bots && now - bots < PC_BOTS_FRESH_MS && bots > p.seen; // the PC is on; its helper isn't
   const msg = helperOnly ? {
     title: "The PowerShell helper isn't connected",
@@ -1981,7 +2079,7 @@ export async function pcWatch(env, now = Date.now()) {
 // The helper sends a kind and a "by" from fixed lists, a program's file name and an account name; this checks them
 // again and writes every sentence itself, so no words from the PC's log reach Discord, the page or Chief.
 const PC_GONE = "pc_gone"; // meta: {seen: the PC's last ping, back: when the cron first saw it online again}
-const PC_OUTAGES = "pc_outages"; // meta: the last few, newest first: [{off, on, why}]
+const PC_OUTAGES = "pc_outages"; // meta: the last few, newest first: [{off, on, why, you?: "off" | "logoff" when you turned it off yourself}]
 const OUTAGES_KEPT = 8;
 export const OUTAGE_MIN_MS = 5 * 60_000; // shorter than this isn't worth a line
 export const OUTAGE_ASK_MS = 45 * 60_000; // how long the cron keeps asking a PC that is back but doesn't answer
@@ -1995,7 +2093,8 @@ async function pcOutages(env) {
   if (!env.DB) return [];
   try {
     const list = JSON.parse((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(PC_OUTAGES).first())?.v || "[]");
-    return Array.isArray(list) ? list.filter((o) => o && Number(o.off) > 0 && Number(o.on) > 0).map((o) => ({ off: Number(o.off), on: Number(o.on), why: clean(o.why, 500) })) : [];
+    return Array.isArray(list) ? list.filter((o) => o && Number(o.off) > 0 && Number(o.on) > 0).map((o) => ({ off: Number(o.off), on: Number(o.on), why: clean(o.why, 500),
+      ...(o.you === "off" || o.you === "logoff" ? { you: o.you } : {}) })) : []; // you: you turned it off yourself (offByYou)
   } catch {
     return [];
   }
@@ -2088,13 +2187,17 @@ export async function pcBackWatch(env, now = Date.now()) {
   const gone = parseDetail((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(PC_GONE).first())?.v);
   const keep = (v) => env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_GONE, JSON.stringify(v)).run();
   if (!p.online) {
-    if (p.seen && Number(gone.seen) !== p.seen) await keep({ seen: p.seen });
+    // off because you turned it off yourself (offByYou): noted with it, so the record of this time away says so, and
+    // Chief's brief doesn't call a shut down you chose a problem (Dec 25 2026: it opened with "the PC was off" that day)
+    const mine = offByYou(p, await pcBots(env), now)?.why || "";
+    if (p.seen && (Number(gone.seen) !== p.seen || (gone.you || "") !== mine)) await keep({ seen: p.seen, ...(mine ? { you: mine } : {}) });
     return "offline";
   }
   const off = Number(gone.seen);
   if (!off) return "online";
+  const you = gone.you === "off" || gone.you === "logoff" ? gone.you : "";
   const sawBack = Number(gone.back) || now;
-  if (!gone.back) await keep({ seen: off, back: now });
+  if (!gone.back) await keep({ seen: off, back: now, ...(you ? { you } : {}) });
   const answer = await pcWhy(env, off);
   if (!answer && now - sawBack < OUTAGE_ASK_MS) return "back, no answer yet";
   await env.DB.prepare("DELETE FROM meta WHERE k = ?").bind(PC_GONE).run();
@@ -2103,7 +2206,7 @@ export async function pcBackWatch(env, now = Date.now()) {
   if (on - off < OUTAGE_MIN_MS) return "too short";
   const tz = env.HQ_TZ || "America/New_York";
   const why = outageWhy(off, on, answer, now, tz);
-  const list = [{ off, on, why }, ...(await pcOutages(env)).filter((o) => o.off !== off)].slice(0, OUTAGES_KEPT);
+  const list = [{ off, on, why, ...(you ? { you } : {}) }, ...(await pcOutages(env)).filter((o) => o.off !== off)].slice(0, OUTAGES_KEPT);
   await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(PC_OUTAGES, JSON.stringify(list)).run();
   await watchToDiscord(env, "\u{1F5A5}\uFE0F", "Your PC is back",
     `Off from ${sinceWhen(off, now, tz)} to ${sinceWhen(on, now, tz)} (${spanText(on - off)}). ${why}`, "/?tab=checkup", "Open the Inbox", true);
@@ -2348,6 +2451,87 @@ async function pcTaskList(env) {
 // A scheduled bot missed a run while your PC is on, so the bot itself probably stopped (pcWatch covers
 // a PC that's off or asleep). One phone alert per missed run, held through quiet hours, and only once
 // the PC has been back 30 minutes, so bots catching up after it wakes aren't flagged.
+// ---------- one bot, two PCs (Dec 26 2026) ----------
+// The bots moved to a second PC, and one of them was then started on the first PC again. Had the second PC come back
+// up, that bot would have run twice: two check-ins a minute on one desk, two posts in Discord, and nothing saying so.
+// So a bot's check-in names its PC ("host"), and a desk whose check-ins go back and forth between two PCs is put on a
+// "Two PCs" desk in the Ops room that waits on you (the Inbox, a phone alert, Discord) until one copy is turned off.
+//
+// Moving a bot is one change of PC and is never flagged, nor is moving it back later. Back and forth means three
+// changes within TWO_PC_WINDOW_MS, or two changes within TWO_PC_QUICK_MS of each other: two PCs running the same
+// daily bot check in seconds apart, once a day.
+//
+// The PowerShell helper doesn't check in: it holds a connection to the relay, one PC at a time. The PC that has it
+// keeps it and a second PC's helper is refused (src/shell.js), asking again every minute. A PC whose connection has
+// only died is dropped after three minutes, so a helper still being refused after TWO_HELPER_MIN_MS means the first
+// one is alive: two helpers, and "PowerShell helper" goes on the same desk until the second stops asking.
+export const TWO_PC_WINDOW_MS = 2 * 3600_000;
+export const TWO_PC_QUICK_MS = 5 * 60_000;
+export const TWO_HELPER_MIN_MS = 5 * 60_000;
+export const TWO_HELPER_FRESH_MS = 3 * 60_000;
+const TWO_PC_ID = "two-pcs";
+const TWO_PC_CLEAR = "No bot is running on two PCs";
+
+// detail.pc: {h: the PC it last reported from, t: when, prev: {h, t} the PC before, flips: changes of PC in a row
+// (each within the window of the one before), flipAt: the last change, gap: the time between the last two changes}
+export function pcSeen(pc, host, now) {
+  if (!pc || typeof pc !== "object" || !pc.h) return { h: host, t: now };
+  if (pc.h === host) return { ...pc, t: now };
+  const gap = now - (Number(pc.flipAt) || 0);
+  const again = gap < TWO_PC_WINDOW_MS;
+  return { h: host, t: now, prev: { h: pc.h, t: Number(pc.t) || now }, flips: again ? (Number(pc.flips) || 0) + 1 : 1,
+    flipAt: now, gap: again ? gap : undefined };
+}
+
+export function twoPcs(pc, now) {
+  if (!pc || typeof pc !== "object" || now - (Number(pc.flipAt) || 0) >= TWO_PC_WINDOW_MS) return false;
+  const flips = Number(pc.flips) || 0;
+  return flips >= 3 || (flips >= 2 && Number(pc.gap) <= TWO_PC_QUICK_MS);
+}
+
+// What pcPresence says about a second helper, as a line for the desk; null when there isn't one.
+export function twoHelpers(p, now) {
+  const r = p?.online ? p.rival : null;
+  const name = (v) => (typeof v === "string" ? clean(v, 40) : ""); // what the relay says is checked, like anything else
+  const holder = name(r?.holder);
+  if (!holder || !(now - r.last < TWO_HELPER_FRESH_MS) || !(r.last - r.first >= TWO_HELPER_MIN_MS)) return null;
+  const other = name(r.h) || "another PC (an older helper, which doesn't give its name)";
+  return { name: "PowerShell helper", sub: `${holder} has the HQ's connection; ${other} keeps asking for it` };
+}
+
+// Puts every desk that is going back and forth, and a second PowerShell helper, on the "Two PCs" desk, or clears that
+// desk once there is none. Called when a check-in starts or ends it for a desk, and by the cron (it ends by time
+// passing, not by a check-in; a second helper is only seen by the cron).
+export async function twoPcSync(env, origin, now = Date.now()) {
+  if (!env.DB) return "off";
+  await ensureSchema(env.DB);
+  const rows = (await env.DB.prepare("SELECT id, name, status, message, detail FROM agents").all()).results;
+  const both = rows.map((a) => ({ name: a.name, pc: parseDetail(a.detail).pc })).filter((m) => twoPcs(m.pc, now))
+    .map((m) => ({ name: m.name, sub: `From ${m.pc.h} and ${m.pc.prev?.h || "another PC"}, in turn` }));
+  // a relay that can't be reached says nothing about the helper: the bots are still listed
+  const helper = shellOn(env) ? await pcPresence(env).then((p) => twoHelpers(p, now), () => null) : null;
+  if (helper) both.push(helper);
+  both.sort((x, y) => x.name.localeCompare(y.name));
+  const desk = rows.find((a) => a.id === TWO_PC_ID);
+  const base = { id: TWO_PC_ID, name: "Two PCs", grp: "Ops", system: "HQ" };
+  if (!both.length) { // a desk you marked seen is idle already, but still says which bots: that goes too
+    if (!desk || desk.message === TWO_PC_CLEAR) return "none";
+    // "seen" ends with it: Mark seen keeps it quiet for as long as it goes on, and if it starts again you're told again
+    await upsert(env.DB, { ...base, status: "idle", message: TWO_PC_CLEAR, info: { note: "" }, clear: ["seen"] }, now, false);
+    return "cleared";
+  }
+  const names = both.map((m) => m.name);
+  const rec = { ...base, status: "needs_approval", hold: true,
+    message: clean(`${names.length === 1 ? "1 bot is" : `${names.length} bots are`} running on two PCs: ${names.join(", ")}`, 140),
+    info: { note: "Two computers are each running a copy of the same bot." },
+    ask: cleanAsk({ do: "Turn that bot's task off on one of the two PCs (Task Scheduler, or Disable-ScheduledTask), so only one copy runs. This clears by itself once the second copy has stopped: within about two hours for a bot, 20 minutes for the PowerShell helper.",
+      items: both.slice(0, 25).map((m) => ({ t: m.name, s: m.sub })),
+      more: Math.max(0, both.length - 25) || undefined }) };
+  const res = await upsert(env.DB, rec, now, false, alertStates(env));
+  if (res.alert) await Promise.all([sendAlert(env, rec, origin), alertPush(env, rec, origin, now)]);
+  return `flagged ${names.length}`;
+}
+
 export async function missedWatch(env, now = Date.now()) {
   if (!shellOn(env) || !env.DB) return "off";
   let p;
@@ -2705,6 +2889,8 @@ export function cleanAsk(raw) {
     const act = String(it?.a ?? "");
     const key = String(it?.k ?? "");
     if (ITEM_ACTIONS.includes(act) && /^[a-f0-9]{16}$/.test(key)) Object.assign(item, { a: act, k: key }); // Mark applied
+    const bet = betHint(it?.b);
+    if (bet) item.b = bet; // a Kalshi pick: its card gets "Log my bet"
     return item;
   }).filter((it) => it.t);
   const ask = {};
@@ -3093,7 +3279,14 @@ export async function buildSummary(env, now = Date.now()) {
 
   // same rule as the page: the next run came and went (30 min grace) with no check-in
   // several bots missing a run at once is one event (the PC was off, usually): one line, not one a bot (Dec 24 2026)
-  const missedBots = agents.filter((a) => missedRun(a, a.detail, now, env));
+  // your PC is off because you turned it off (offByYou): those bots are paused, which is not a missed run
+  const lateBots = agents.filter((a) => missedRun(a, a.detail, now, env));
+  const you = await pcOffByYou(env, now);
+  const pausedBots = you ? lateBots : [];
+  const missedBots = you ? [] : lateBots;
+  const paused = !you ? [] : [pausedBots.length
+    ? `- **${plural(pausedBots.length, "bot")} paused** since ${when(you.at)}: ${youDidPc(you)}. ${nameList(pausedBots.map((a) => a.name), 8)} ${pausedBots.length === 1 ? "catches" : "catch"} up when you sign in again.`
+    : `- **Your PC is off** since ${when(you.at)}: ${youDid(you)}. Its bots run again when you sign in.`];
   const missed = missedBots.length > 2
     ? [`- **${missedBots.length} bots missed a run** since ${when(Math.min(...missedBots.map((a) => Number(a.detail.nextRun))))}: ${missedBots.map((a) => a.name).join(", ")}. They catch up the next time you log on.`]
     : missedBots.map((a) => `- **${a.name}** missed its ${when(Number(a.detail.nextRun))} run. It catches up the next time you log on.`);
@@ -3140,6 +3333,7 @@ export async function buildSummary(env, now = Date.now()) {
   const sections = [];
   if (needs.length) sections.push({ heading: "Needs you", lines: needs });
   if (missed.length) sections.push({ heading: "Missed runs", lines: missed });
+  if (paused.length) sections.push({ heading: "Paused", lines: paused });
   if (empty.length) sections.push({ heading: "Running but producing nothing", lines: empty });
   if (overLimit.length) sections.push({ heading: "Spending limits", lines: overLimit });
   sections.push({ heading: `Since ${sinceText}`, lines: overnight.length ? overnight : ["- No bot finished a run."] });
@@ -3180,17 +3374,20 @@ export async function buildSummary(env, now = Date.now()) {
     ] });
   }
   const healthy = agents.length - needs.length;
-  const headline = needs.length || missed.length || empty.length
+  const headline = needs.length || missed.length || empty.length || pausedBots.length
     ? [needs.length ? `${needs.length} need${needs.length === 1 ? "s" : ""} you` : "", missed.length ? plural(missedBots.length, "missed run") : "",
+      pausedBots.length ? `${plural(pausedBots.length, "bot")} paused` : "",
       empty.length ? `${empty.length} producing nothing` : ""].filter(Boolean).join(", ")
     : `All quiet: ${plural(healthy, "bot")} healthy`;
-  const counts = { needs: needs.length, missed: missedBots.length, empty: empty.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length };
+  const counts = { needs: needs.length, missed: missedBots.length, empty: empty.length, ran: overnight.length, reports: reports.length, agents: agents.length, overLimit: overLimit.length,
+    ...(you ? { paused: pausedBots.length } : {}) };
   // names for the phone: who's waiting, who broke, who missed a run
   const names = {
     waiting: needy.filter((a) => a.state === "needs_approval").map((a) => a.name),
     errors: needy.filter((a) => a.state === "error").map((a) => a.name),
     missed: missedBots.map((a) => a.name),
     empty: empty.map((l) => (l.match(/\*\*(.+?)\*\*/) || [])[1]).filter(Boolean),
+    ...(you ? { paused: pausedBots.map((a) => a.name) } : {}),
   };
   const markdown = [`# Morning summary, ${day}`, "", `${headline}.`, ""]
     .concat(...sections.map((x) => [`## ${x.heading}`, ...x.lines, ""])).join("\n");
@@ -3216,6 +3413,8 @@ export function summaryPush(sum) {
   if (n.waiting.length) lines.push(`Waiting on you: ${nameList(n.waiting)}.`);
   if (n.errors.length) lines.push(`Stopped with an error: ${nameList(n.errors)}.`);
   if (n.missed.length) lines.push(`Missed a run: ${nameList(n.missed)}.`);
+  // your PC is off because you turned it off: said, but it isn't one of the things that need you
+  if (n.paused) lines.push(n.paused.length ? `Your PC is off, as you left it: ${plural(n.paused.length, "bot")} paused.` : "Your PC is off, as you left it.");
   const overnight = [sum.counts.ran ? `${plural(sum.counts.ran, "bot")} ran` : "", sum.counts.reports ? plural(sum.counts.reports, "new report") : ""]
     .filter(Boolean).join(", ");
   lines.push(overnight ? `Overnight: ${overnight}.` : todo ? "" : "Nothing ran overnight.");
@@ -3598,16 +3797,22 @@ async function discordRoute(request, env, url, ctx) {
       const typed = String(option(i, "bot") ?? "").trim();
       const bot = typed ? await findDesk(env, typed) : null;
       if (typed && !bot) return json(reply("No bot by that name. Start typing and pick one from the list, or leave bot empty to ask Chief."));
-      const room = bot ? "" : await roomOfChannel(env, where);
+      // typed in a thread (under an earlier answer, say): the answer comes there too, and the room is the thread's parent
+      const inThread = [10, 11, 12].includes(Number(i.channel?.type)) && /^\d{15,22}$/.test(String(i.channel?.parent_id || ""));
+      const home = inThread ? String(i.channel.parent_id) : where;
+      const room = bot ? "" : await roomOfChannel(env, home);
       const about = bot ? askToBot(bot) : room ? await askInRoom(env, room) : "";
-      const queued = await queueAsk(env, DISCORD_NOTE + about + q, DISCORD_DEVICE, "", now);
+      // soon after Chief's last answer in this channel or thread: it goes with that question and answer (lastAnswer)
+      const before = await lastAnswer(env, home, inThread ? where : "", now);
+      const queued = await queueAsk(env, DISCORD_NOTE + about + followUp(before, before ? Math.max(1, now - before.at) : 0) + q, DISCORD_DEVICE, "", now);
       if (queued.error) return json(reply(queued.error));
-      await remember(queued.row.id, bot ? { as: bot.name, room: bot.grp, q, desk: bot.id } : { q });
-      threadFor(queued.row.id, "", bot ? `${bot.name}: ${q}` : q);
+      await remember(queued.row.id, { ...(bot ? { as: bot.name, room: bot.grp, desk: bot.id } : {}), q, c: home, ...(inThread ? { t: where } : {}) });
+      if (!inThread) threadFor(queued.row.id, "", bot ? `${bot.name}: ${q}` : q);
       background(ctx, startChief(env)); // Discord wants an answer within 3 seconds; the PC can take one or two
       const who = bot ? plainLine(bot.name, 60) : "Chief";
       const away = await pcAway(env, now);
-      return json(reply(`\u{1F4AC} Asked ${who}: ${plainLine(q, 300)}\n-# ${away ? pcAwayNote(away, "The answer") : "The answer comes here, usually within a few minutes while your PC is on."}`, { only: false }));
+      return json(reply(`\u{1F4AC} Asked ${who}: ${plainLine(q, 300)}\n-# ${before ? "Sent with your last question and Chief's answer, so it knows what this follows. " : ""}`
+        + `${away ? pcAwayNote(away, "The answer") : "The answer comes here, usually within a few minutes while your PC is on."}`, { only: false }));
     }
     return json(reply("I don't know that command."));
   }
@@ -3698,7 +3903,10 @@ async function discordRoute(request, env, url, ctx) {
 //   /next  the next listed thing you can finish with one press: Mark applied (an application you submitted) or
 //          Draft application (a match). One at a time, with Skip.
 // Still only in the HQ: approving or declining picks, bets, Stop, PowerShell, and every task not on that list.
-export const DISCORD_TASKS_DEFAULT = ["AgentHQ - Job Hunter", "AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards"];
+// The Price scanner joined the list Dec 26 2026: it only reads public prices and forecasts (no credits, no
+// orders), and a restart is how its desks (the scanner, the Kalshi paper desk) pick up a change.
+export const DISCORD_TASKS_DEFAULT = ["AgentHQ - Job Hunter", "AgentHQ - Job deadlines", "AgentHQ - Inbox", "AgentHQ - Money", "AgentHQ - Boards",
+  "AgentHQ - Price scanner"];
 export function discordTasks(env) {
   const v = String(env.DISCORD_TASKS ?? "").trim();
   if (v.toLowerCase() === "off") return [];
@@ -3866,8 +4074,39 @@ async function discordAct(i, env, ctx, base) {
 // Follow-up questions (Dec 24 2026): each /ask used to start from nothing. An answer in Discord has an "Ask a follow-up"
 // button; the follow-up goes to Chief with the question and the answer it follows (the question as you typed it,
 // without the notes the HQ put in front of it for Chief).
+//
+// A quick /ask (Dec 25 2026): "OK, do it then." typed as a new /ask 19 minutes after an answer reached Chief with nothing
+// before it, because only the button carried the earlier question. Now an /ask in the same channel, or in the answer's
+// thread, within ASK_THREAD_MS of Chief's last answer there goes with that question and answer too (lastAnswer), and
+// the note tells Chief the HQ attached them, so a question that stands on its own is still answered on its own.
+export const ASK_THREAD_MS = 30 * 60_000;
+const LAST_ANSWER = "discord_answered"; // meta: Chief's last answer in Discord, {id, c: channel, t: thread, at}
+// {q, answer, at} of that answer if it went to this channel (or this thread) less than ASK_THREAD_MS ago, else null
+async function lastAnswer(env, channel, thread, now) {
+  const last = parseDetail((await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(LAST_ANSWER).first())?.v);
+  const at = Number(last.at);
+  if (!(Number(last.id) > 0) || !(at > 0) || now < at || now - at >= ASK_THREAD_MS) return null;
+  if (!channel || (thread ? last.t !== thread : last.c !== channel)) return null;
+  const row = await env.DB.prepare("SELECT q, answer FROM chief_asks WHERE id = ? AND device = ? AND status = 'answered'")
+    .bind(Number(last.id), DISCORD_DEVICE).first();
+  return row ? { q: row.q, answer: row.answer, at } : null;
+}
+// A Restart button under one of Chief's answers (Dec 25 2026). For a question from Discord Chief only answers, so when
+// the fix was a restart you got steps back and had to go do them. Now Chief can say so with its answer (chief.py answer
+// --restart "<bot>": the task from its roster), and the answer gets the button a missed-run alert has: it asks first,
+// then the PC does it. Checked here, never left to Chief: only a task on DISCORD_TASKS gets a button, and the name
+// beside it is plain characters. {button} or null.
+export function restartOffer(env, raw) {
+  const task = raw && typeof raw === "object" && typeof raw.task === "string" ? raw.task : "";
+  if (!/^AgentHQ - [\w .&()'-]{1,70}$/.test(task) || !discordTasks(env).includes(task)) return null;
+  const label = taskLabel(task);
+  const bot = typeof raw.bot === "string" ? raw.bot : "";
+  const runs = /^[\w .&()'-]{1,40}$/.test(bot) && bot.toLowerCase() !== label.toLowerCase() ? ` (runs ${bot})` : "";
+  return { button: pressable(`Restart ${label}${runs}`.slice(0, 80), `ask:restart:${task}`) };
+}
+
 const FOLLOW_UP = /^more:(\d{1,12})(?::([a-z0-9][a-z0-9-]{0,63}))?$/;
-export function followUp(before) {
+export function followUp(before, soon = 0) {
   if (!before) return "";
   let q0 = String(before.q || "");
   if (q0.startsWith(DISCORD_NOTE)) q0 = q0.slice(DISCORD_NOTE.length);
@@ -3876,7 +4115,10 @@ export function followUp(before) {
     if (end < 1) break;
     q0 = q0.slice(end + 3);
   }
-  return `(A follow-up. Before this you were asked: "${clean(q0, 300)}" and you answered: "${clean(before.answer, 1500)}".) `;
+  // soon: how long after that answer a plain /ask came (ms). The HQ attached it then, not the owner, and says so.
+  const how = soon > 0 ? `It was sent ${plural(Math.max(1, Math.round(soon / 60_000)), "minute")} after your last answer in the same place, `
+    + "so the HQ attached that exchange: it most likely continues it, and if it plainly stands on its own, answer it on its own. " : "";
+  return `(A follow-up. ${how}Before this you were asked: "${clean(q0, 300)}" and you answered: "${clean(before.answer, 1500)}".) `;
 }
 
 // Start Chief's question run on the PC now (a fixed task; nothing else can be run from Discord). False if the PC is off.
@@ -4001,11 +4243,14 @@ async function statusText(env, now, base) {
   // what the lists below can't show (Dec 24 2026): a PC that's off, bots that missed a run or produce nothing
   const away = await pcAway(env, now);
   const desks = rows.map((a) => ({ a, d: parseDetail(a.detail) })).filter((x) => x.d.kind !== "subagent");
-  const missed = desks.filter((x) => missedRun(x.a, x.d, now, env)).map((x) => plainLine(x.a.name, 40));
+  const late = desks.filter((x) => missedRun(x.a, x.d, now, env)).map((x) => plainLine(x.a.name, 40));
+  const missed = away?.you ? [] : late; // off because you turned it off: its bots are paused, not missing runs
   const empty = desks.map((x) => ({ x, n: noOutput(x.a, x.d, now) })).filter((m) => m.n)
     .map((m) => `${plainLine(m.x.a.name, 40)} (no ${plainLine(m.n.what, 30)} in ${m.n.days} days)`);
   const trouble = [];
-  if (away) {
+  if (away?.you) {
+    trouble.push(`\u{1F5A5}\uFE0F **Your PC is off** since ${away.since}: ${youDid(away.you)}. ${late.length ? `${plural(late.length, "bot")} paused` : "Its bots are paused"} until you sign in again.`);
+  } else if (away) {
     trouble.push(away.helper ? `\u{1F5A5}\uFE0F **The HQ can't reach your PC** since ${away.since}, though its bots are checking in: Run now and PowerShell won't work.`
       : `\u{1F5A5}\uFE0F **Your PC has been offline** since ${away.since}, so the bots on it aren't running.`);
   }
@@ -4309,6 +4554,19 @@ async function pcOpen(request, env, url) {
 }
 
 // POST /api/bet  from the Money tab's "Log a Kalshi bet"
+// Log my bet (Dec 26 2026): a pick a desk lists can say which Kalshi market, side and price (in cents) it is, as
+// "b" on its item (the paper desk's picks do). The card then has "Log my bet" beside it, which opens the Money tab's
+// bet form with the market, side and name filled in, so a bet you placed is logged without copying a ticker. It only
+// fills in a form: what you log is checked like any other bet (cleanBet), and nothing here places a bet.
+export function betHint(b) {
+  if (!b || typeof b !== "object") return null;
+  const ticker = String(b.ticker || "").toUpperCase();
+  const side = String(b.side || "").toLowerCase();
+  if (!KALSHI_TICKER.test(ticker) || !["yes", "no"].includes(side)) return null;
+  const price = Number(b.price);
+  return { ticker, side, ...(Number.isInteger(price) && price >= 1 && price <= 99 ? { price } : {}) };
+}
+
 export function cleanBet(b) {
   if (!b || typeof b !== "object") return null;
   const ticker = String(b.ticker || "").toUpperCase().match(/\b(KX[A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9.]+)?)\b/)?.[1];

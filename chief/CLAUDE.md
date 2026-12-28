@@ -24,6 +24,7 @@ python ../scripts/chief.py week                 # the week in review (Sunday's e
 python ../scripts/chief.py asked                # what your earlier briefs put under Needs you, by day (/brief uses it)
 python ../scripts/chief.py asks                 # The owner's questions from the HQ's Ask Chief box (/answer handles them)
 python ../scripts/chief.py answer <n> "<text>"  # post your answer to question n (answer <n> -  reads it from stdin)
+python ../scripts/chief.py answer <n> --restart "<bot>" "<text>"  # a Discord question whose fix is a restart: The owner gets a Restart button
 ```
 
 The snapshot's **Project boards** are each room's own numbers (GoodPicks's model, Career's applications, the Kalshi

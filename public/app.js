@@ -11,6 +11,12 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+// the office's measurements, glass walls and walking routes (no drawing; test/floorplan.mjs checks them)
+import {
+  WW, DW, EW, OWNER_W, ROOM_PAD, DOOR_W, deskRows, deskSlots, deskSpot, CHAIR_Z, couchRows, COUCH_X, couchZ, COUCH_SEATS,
+  standSpot, deskWay, couchWay, standWay, wayIn, planOffice, stops, paneSpans, glassWalls, treeSpots,
+  DIVIDER_Z, DIVIDER_T, dividerSpan, CHIEF_W, CHIEF_SEATS, chiefDesk, chiefWay,
+} from "./floorplan.js";
 
 // means: what the legend along the bottom of the office says when you point at that colour
 const STATES = {
@@ -40,10 +46,15 @@ function liveUrl(a) {
 }
 const nameOf = (a) => (isSub(a) ? String(a.detail.type || a.name).split(":").pop().replace(/ \(subagent\)$/, "") : a.name);
 
+// The three lightings. The second line of each is the building's glass and frames, the grounds outside (lawn,
+// path, trees) and how brightly the lamps glow.
 const THEMES = {
-  night: { bg: 0x05070d, floor: 0x0d1a33, grid: 0x1c3862, wall: 0x0e1d3b, hemi: 0.78, sun: 0.9, bloom: 0.7, mix: 0.68, neon: 0x38bdf8, neonI: 2.6 },
-  day: { bg: 0xdfe6ef, floor: 0xc6d0dc, grid: 0xaebbcc, wall: 0x9db0c8, hemi: 1.25, sun: 1.7, bloom: 0.1, mix: -0.45, neon: 0x0ea5e9, neonI: 1.2 },
-  office: { bg: 0x11161d, floor: 0x2a313b, grid: 0x394350, wall: 0x353e4b, hemi: 1.05, sun: 1.15, bloom: 0.3, mix: 0.35, neon: 0xf1f5f9, neonI: 1.6 },
+  night: { bg: 0x05070d, floor: 0x0d1a33, grid: 0x1c3862, wall: 0x0e1d3b, hemi: 0.78, sun: 0.9, bloom: 0.7, mix: 0.68, neon: 0x38bdf8, neonI: 2.6,
+    sunHex: 0xcfe0ff, glass: 0x7dd3fc, glassA: 0.13, frame: 0x2c4576, grass: 0x0a2a1c, path: 0x1a2a47, trunk: 0x2b2118, tree: 0x0f5a3c, tree2: 0x0c4a45, rug: 0x1c2f5e, wood: 0x33261c, lampI: 2.1 },
+  day: { bg: 0xdfe6ef, floor: 0xc6d0dc, grid: 0xaebbcc, wall: 0x9db0c8, hemi: 1.25, sun: 1.7, bloom: 0.1, mix: -0.45, neon: 0x0ea5e9, neonI: 1.2,
+    sunHex: 0xfff3dc, glass: 0xd3ecff, glassA: 0.3, frame: 0x5d6b82, grass: 0x8fbf6c, path: 0xd8d2c4, trunk: 0x7a5636, tree: 0x4c9a57, tree2: 0x6aa84f, rug: 0x8fa3c4, wood: 0xb08a5e, lampI: 0.15 },
+  office: { bg: 0x11161d, floor: 0x2a313b, grid: 0x394350, wall: 0x353e4b, hemi: 1.05, sun: 1.15, bloom: 0.3, mix: 0.35, neon: 0xf1f5f9, neonI: 1.6,
+    sunHex: 0xffffff, glass: 0xc7d2e0, glassA: 0.16, frame: 0x4b5666, grass: 0x1f3a2a, path: 0x3c4450, trunk: 0x4a3828, tree: 0x2f6b47, tree2: 0x3b7350, rug: 0x3d4a5e, wood: 0x5c4630, lampI: 1.2 },
 };
 
 const REFRESH_MS = 15_000;
@@ -259,8 +270,27 @@ const G = {
   couchBack: new RoundedBoxGeometry(3.3, 0.66, 0.3, 3, 0.1),
   couchArm: new RoundedBoxGeometry(0.3, 0.55, 1.05, 3, 0.1),
   ring: new THREE.RingGeometry(0.55, 0.7, 40),
+  // the grounds: few sides, since there are dozens of trees
+  trunk: new THREE.CylinderGeometry(0.4, 0.5, 1, 7),
+  crown: new THREE.IcosahedronGeometry(0.5, 1),
+  post: new THREE.CylinderGeometry(0.5, 0.5, 1, 8),
 };
+// The lawn fades out toward its edge, so it meets the background in every lighting.
+const LAWN_FADE = (() => {
+  const c = document.createElement("canvas");
+  c.width = c.height = 256;
+  const g = c.getContext("2d");
+  g.fillStyle = "#000";
+  g.fillRect(0, 0, 256, 256);
+  const fade = g.createRadialGradient(128, 128, 58, 128, 128, 127);
+  fade.addColorStop(0, "#fff");
+  fade.addColorStop(1, "#000");
+  g.fillStyle = fade;
+  g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+})();
 const M = {
+  lawn: new THREE.MeshStandardMaterial({ color: 0x0a2a1c, roughness: 1, transparent: true, alphaMap: LAWN_FADE, depthWrite: false }),
   desk: new THREE.MeshStandardMaterial({ color: 0x1b2333, roughness: 0.6 }),
   dark: new THREE.MeshStandardMaterial({ color: 0x0b0f17, roughness: 0.4 }),
   white: new THREE.MeshStandardMaterial({ color: 0xe8eef7, roughness: 0.5 }),
@@ -281,6 +311,19 @@ const M = {
   neon: new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 3.2 }),
   alert: new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 2.2 }), // the "!" over a robot waiting on you
   grid: new THREE.LineBasicMaterial({ color: 0x183056, transparent: true, opacity: 0.7 }),
+  // the building's glass and frames, and the grounds; applyTheme colours them for each lighting
+  glass: new THREE.MeshStandardMaterial({ color: 0x7dd3fc, roughness: 0.12, transparent: true, opacity: 0.11, depthWrite: false }),
+  frame: new THREE.MeshStandardMaterial({ color: 0x22355c, roughness: 0.45, metalness: 0.25 }),
+  rug: new THREE.MeshStandardMaterial({ color: 0x1c2f5e, roughness: 0.95 }),
+  wood: new THREE.MeshStandardMaterial({ color: 0x33261c, roughness: 0.7 }),
+  felt: new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.9 }),
+  screenGlow: new THREE.MeshStandardMaterial({ color: 0x0b1a33, emissive: 0x3b82f6, emissiveIntensity: 0.9, roughness: 0.3 }),
+  pane: new THREE.MeshStandardMaterial({ color: 0x16284a, emissive: 0xffd9a0, emissiveIntensity: 0.5, roughness: 0.25 }), // the back wall's windows, from outside
+  lamp: new THREE.MeshStandardMaterial({ color: 0xfff1c9, emissive: 0xffd37a, emissiveIntensity: 2.6 }),
+  path: new THREE.MeshStandardMaterial({ color: 0x1a2a47, roughness: 0.95 }),
+  trunk: new THREE.MeshStandardMaterial({ color: 0x2b2118, roughness: 0.9 }),
+  tree: new THREE.MeshStandardMaterial({ color: 0x0f5a3c, roughness: 0.9 }),
+  tree2: new THREE.MeshStandardMaterial({ color: 0x0c4a45, roughness: 0.9 }),
 };
 const PACKET_GEO = new THREE.SphereGeometry(0.075, 12, 8);
 const SHARED_GEO = new Set([...Object.values(G), PACKET_GEO]);
@@ -356,12 +399,6 @@ let sign = null;
 let layoutKey = "";
 let firstPlacement = true;
 
-const WW = 9; // west wing width (break room, studio)
-const DW = 10; // department room width
-const EW = 10; // east wing width (server, meeting, kitchen, restrooms)
-const SD = 7; // south strip depth (owner's office, reception)
-const ROOM_PAD = 0.35; // each room sits in from its slot, leaving dark walkways between rooms
-
 function zone(parent, x, z, w, d, color, name, small = false, floor = null) {
   x += ROOM_PAD; z += ROOM_PAD; w -= ROOM_PAD * 2; d -= ROOM_PAD * 2;
   const base = new THREE.Color(color);
@@ -403,7 +440,7 @@ function desk(parent, x, z, chairColor) {
   block(parent, chair, x - 0.28, z + 0.38, 0.56, 0.52, 0.4, 0.08);
   block(parent, chair, x - 0.28, z + 0.86, 0.56, 0.08, 0.48, 0.55);
   block(parent, M.dark, x - 0.04, z + 0.6, 0.08, 0.08, 0, 0.4);
-  return { screenMat, seat: new THREE.Vector3(x, 0.46, z + 0.64), face: 0 }; // robot sits facing the monitor
+  return { screenMat, seat: new THREE.Vector3(x, 0.46, z + CHAIR_Z), face: 0 }; // robot sits facing the monitor
 }
 
 // one material per chair color, so a room's chairs merge into one mesh (cleared on every rebuild)
@@ -434,7 +471,7 @@ function couch(parent, x, z) {
   parent.add(mesh(G.couchBack, M.couch, x, 0.68, z - 0.42));
   for (const sx of [-1, 1]) parent.add(mesh(G.couchArm, M.couch, x + sx * 1.62, 0.5, z - 0.02));
   for (const dx of [-1.02, 0, 1.02]) parent.add(mesh(G.cushion, M.cushion, x + dx, 0.43, z + 0.04));
-  return [-1.02, 0, 1.02].map((dx) => ({ pos: new THREE.Vector3(x + dx, 0.5, z + 0.05), face: Math.PI })); // facing the viewer
+  return COUCH_SEATS.map(({ dx, dz }) => ({ pos: new THREE.Vector3(x + dx, 0.5, z + dz), face: Math.PI })); // facing the viewer
 }
 
 function buildBreakRoom(parent, d) {
@@ -454,10 +491,17 @@ function buildBreakRoom(parent, d) {
     for (let i = 0; i < 6; i++) block(parent, M.book[(i + s * 2) % M.book.length], sx + 0.12 + i * 0.3, sz + 0.1, 0.2, 0.28, s * 0.52 + 0.04, 0.32 + ((i + s) % 3) * 0.05);
   }
   // couches in rows, facing the viewer
-  const rows = Math.max(1, Math.floor((d - 3) / 2.6));
+  const rows = couchRows(d);
+  block(parent, M.rug, 0.6, couchZ(0) - 0.7, WW - 1.3, couchZ(rows - 1) - couchZ(0) + 2.5, 0.06, 0.02, false);
   for (let r = 0; r < rows; r++) {
-    for (const cx of [2.4, 6.6]) breakSeats.push(...couch(parent, cx, 2.6 + r * 2.6));
+    for (const cx of COUCH_X) breakSeats.push(...couch(parent, cx, couchZ(r)));
+    // a side table with a lamp between the two couches
+    block(parent, M.wood, 4.28, couchZ(r) - 0.3, 0.44, 0.44, 0, 0.46);
+    parent.add(mesh(G.lamp, M.lamp, 4.5, 0.6, couchZ(r) - 0.08, 1.7, 1.7, 1.7, false));
   }
+  // vending machine against the back wall, right of the TV
+  block(parent, M.dark, 6.3, 0.3, 1.0, 0.7, 0, 1.75);
+  block(parent, M.screenGlow, 6.38, 1.0, 0.62, 0.02, 0.45, 1.15, false);
   plant(parent, 0.7, d - 0.8, 0.9);
   plant(parent, WW - 0.7, 0.8, 0.9);
   block(parent, M.white, WW - 1.1, d - 1.4, 0.5, 0.5, 0, 1.2); // water cooler
@@ -473,16 +517,92 @@ function buildStudio(parent, z, d) {
   parent.add(mesh(G.cyl, M.dark, 4.4, 0.6, z + d - 1.6, 0.05, 1.2, 0.05)); // camera tripod
   block(parent, M.dark, 4.15, z + d - 1.85, 0.5, 0.4, 1.2, 0.32);
   block(parent, M.desk, 3.2, z + 1.0, 2.4, 1.0, 0, 0.75); // presenter desk
+  // green backdrop behind it, on two stands
+  block(parent, M.felt, 2.3, z + 0.6, 4.2, 0.06, 0.25, 1.75);
+  for (const px of [2.3, 6.44]) block(parent, M.dark, px, z + 0.58, 0.06, 0.1, 0, 2.05);
 }
 
 function buildOwnerOffice(parent, x, z, d) {
-  zone(parent, x, z, 9, d, "#eab308", "Owner's Office");
+  zone(parent, x, z, OWNER_W, d, "#eab308", "Owner's Office");
   block(parent, M.desk, x + 2.5, z + 1.8, 3.6, 1.4, 0, 0.8);
   block(parent, M.dark, x + 3.9, z + 3.6, 0.8, 0.8, 0, 1.2);
   for (let i = 0; i < 14; i++) block(parent, M.book[i % M.book.length], x + 6.7 + (i % 7) * 0.28, z + 0.3 + Math.floor(i / 7) * 0.0, 0.22, 0.5, 0.05 + Math.floor(i / 7) * 0.75, 0.62);
   block(parent, M.desk, x + 6.6, z + 0.2, 2.1, 0.7, 0, 0.04);
   block(parent, M.desk, x + 6.6, z + 0.2, 2.1, 0.7, 0.72, 0.04);
   plant(parent, x + 0.8, z + d - 0.8);
+  block(parent, M.rug, x + 1.5, z + 1.1, 5.6, 3.9, 0.06, 0.02, false);
+  block(parent, M.dark, x + 3.75, z + 2.2, 1.1, 0.07, 0.86, 0.6); // the owner's screen, facing the chair
+  block(parent, M.screenGlow, x + 3.8, z + 2.27, 1.0, 0.01, 0.9, 0.52, false);
+  for (const gx of [x + 3.0, x + 5.1]) { // two chairs for visitors, across the desk
+    block(parent, M.wood, gx, z + 1.05, 0.5, 0.5, 0.38, 0.08);
+    block(parent, M.wood, gx, z + 1.0, 0.5, 0.08, 0.46, 0.5);
+    block(parent, M.dark, gx + 0.21, z + 1.26, 0.08, 0.08, 0, 0.38);
+  }
+  parent.add(mesh(G.post, M.frame, x + 8.0, 0.8, z + d - 0.9, 0.07, 1.6, 0.07)); // floor lamp
+  parent.add(mesh(G.lamp, M.lamp, x + 8.0, 1.65, z + d - 0.9, 2.4, 2.4, 2.4, false));
+}
+
+// Who sits in Chief's office: Chief, and the bot of its room that answers for it ("Chief asks").
+function chiefCrew(agents) {
+  const chief = agents.find((a) => a.id === "chief") || agents.find((a) => a.name === "Chief");
+  if (!chief) return [];
+  return [chief, ...agents.filter((a) => a !== chief && a.group === chief.group && /^chief\b/i.test(a.name))].slice(0, CHIEF_SEATS);
+}
+
+// Chief's office, between yours and reception: its desks, and its latest brief on a screen facing them.
+let chiefScreen = null;
+const CHIEF_HEX = "#a78bfa";
+function buildChiefOffice(parent, plan, crew, d) {
+  const x = plan.chief.x, z = plan.hallZ;
+  zone(parent, x, z, CHIEF_W, d, CHIEF_HEX, "Chief's Office");
+  block(parent, M.dark, x + 2.5, z + 0.8, 3.4, 0.08, 0.85, 1.45); // the screen's frame, on two legs
+  for (const px of [x + 2.9, x + 5.42]) block(parent, M.dark, px, z + 0.8, 0.08, 0.08, 0, 0.85);
+  chiefScreen = canvasScreen(parent, x + 4.2, 1.575, z + 0.89, 3.24, 1.29, 512, 204);
+  chiefScreen.key = "";
+  clickScreens.push({ mesh: chiefScreen.plane, tab: "tab-chief" }); // click the screen: the Chief tab
+  drawChiefScreen();
+  block(parent, M.rug, x + 2.2, z + 1.3, 4.0, Math.min(d - 2.0, 5.2), 0.06, 0.02, false);
+  const seats = crew.slice(0, plan.chief.seats).map((agent, i) => {
+    const at = chiefDesk(plan, i);
+    const dsk = desk(parent, at.x, at.z, CHIEF_HEX);
+    return { agent, ...dsk, way: chiefWay(dsk.seat, plan) };
+  });
+  plant(parent, x + CHIEF_W - 1.0, z + d - 0.9, 0.8); // front corner, clear of the way in down the left side
+  parent.add(mesh(G.post, M.frame, x + 6.15, 0.8, z + 1.0, 0.07, 1.6, 0.07)); // floor lamp beside the screen
+  parent.add(mesh(G.lamp, M.lamp, x + 6.15, 1.65, z + 1.0, 2.4, 2.4, 2.4, false));
+  return seats;
+}
+
+// The screen in Chief's office: its latest brief's "Needs you" lines (or its first lines) and when it was written.
+function drawChiefScreen() {
+  if (!chiefScreen) return;
+  const brief = chiefView.data?.brief;
+  const lines = brief ? briefLines(brief.body, 4) : [];
+  const when = brief ? new Date(brief.ts).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) : "";
+  const key = JSON.stringify([brief?.id ?? null, lines, when]);
+  if (key === chiefScreen.key) return;
+  chiefScreen.key = key;
+  const { g, canvas: c, tex } = chiefScreen;
+  g.fillStyle = "#0b0f1f";
+  g.fillRect(0, 0, c.width, c.height);
+  g.textBaseline = "alphabetic";
+  g.textAlign = "left";
+  g.font = font(700, 15);
+  g.fillStyle = "#c4b5fd";
+  g.fillText("CHIEF'S BRIEF", 16, 26);
+  g.textAlign = "right";
+  g.fillStyle = "#94a3b8";
+  g.fillText(when, c.width - 16, 26);
+  g.textAlign = "left";
+  g.font = font(600, 17);
+  (brief ? (lines.length ? lines : ["Nothing needs you"]) : ["No brief yet"]).forEach((l, i) => {
+    let t = l;
+    while (g.measureText(t).width > c.width - 32 && t.length > 8) t = t.slice(0, -2);
+    if (t !== l) t = t.replace(/.$/, "\u2026");
+    g.fillStyle = i === 0 ? "#e2e8f0" : "#94a3b8";
+    g.fillText(t, 16, 64 + i * 36);
+  });
+  tex.needsUpdate = true;
 }
 
 function buildReception(parent, x, z, w, d) {
@@ -505,6 +625,12 @@ function buildReception(parent, x, z, w, d) {
   plant(parent, x + 1, z + d - 1);
   plant(parent, x + w - 1, z + 1);
   plant(parent, x + w - 1, z + d - 1);
+  if (w >= 13) { // a couch, a rug and a low table to wait at, left of the counter (closer to the wall when it's narrow)
+    const wx = x + (w >= 16 ? 4.3 : 2.75);
+    block(parent, M.rug, wx - 2.3, z + 1.5, 4.6, 3.4, 0, 0.02, false);
+    couch(parent, wx, z + 2.3);
+    block(parent, M.wood, wx - 0.8, z + 3.5, 1.6, 0.7, 0, 0.36);
+  }
 }
 
 function drawSign() {
@@ -546,12 +672,20 @@ function buildMeetingRoom(parent, x, z, d) {
     const a = (i / 8) * Math.PI * 2;
     block(parent, M.meeting, cx + Math.cos(a) * 2.3 - 0.25, cz + Math.sin(a) * 1.6 - 0.25, 0.5, 0.5, 0.4, 0.5);
   }
+  if (d >= 6.5) { // a screen on a stand at the head of the table
+    block(parent, M.dark, cx - 1.5, z + 0.8, 3.0, 0.08, 0.85, 1.25);
+    block(parent, M.screenGlow, cx - 1.42, z + 0.88, 2.84, 0.01, 0.92, 1.11, false);
+    for (const px of [cx - 1.0, cx + 0.92]) block(parent, M.dark, px, z + 0.8, 0.08, 0.08, 0, 0.85);
+  }
 }
 
 function buildKitchen(parent, x, z, w, d) {
   zone(parent, x, z, w, d, "#a5b4fc", "Kitchen", true);
   block(parent, M.white, x + 0.4, z + 0.4, w - 0.8, 0.7, 0, 0.95);
   block(parent, M.white, x + 0.4, z + 0.4, 0.8, 1.0, 0, 1.9); // fridge
+  block(parent, M.dark, x + 1.6, z + 0.5, 0.42, 0.42, 0.95, 0.5); // coffee machine, its light on
+  block(parent, M.led[1], x + 1.75, z + 0.92, 0.1, 0.02, 1.3, 0.05, false);
+  block(parent, M.key, x + 2.5, z + 0.5, 0.7, 0.45, 0.95, 0.38); // microwave
   parent.add(mesh(G.cyl, M.white, x + w / 2, 0.75, z + d - 1.8, 1.5, 0.06, 1.5));
   for (const [dx, dz] of [[-1.1, 0], [1.1, 0], [0, -1.1], [0, 1.1]]) block(parent, M.dark, x + w / 2 + dx - 0.2, z + d - 1.8 + dz - 0.2, 0.4, 0.4, 0, 0.45);
 }
@@ -563,22 +697,28 @@ function buildRestrooms(parent, x, z, w, d) {
   block(parent, M.white, x + 0.5, z + d - 1.0, w - 1.0, 0.5, 0, 0.85); // sinks
 }
 
-function buildDepartment(parent, x, z, d, name, color, members) {
+// front: the room is in the row on the hall (its robots leave by the doors in the hall wall; see deskWay)
+function buildDepartment(parent, x, z, d, name, color, members, front) {
   zone(parent, x, z, DW, d, color, name);
   const back = new THREE.MeshStandardMaterial({ color: 0x0b1424, roughness: 0.8 });
-  block(parent, back, x + 0.45, z + 0.43, DW - 0.9, 0.12, 0, 1.0); // glass partition at the back
+  // the divider at the back, where the room's board hangs; it stops short of the walkway on the room's left
+  const [divA, divB] = dividerSpan(x);
+  block(parent, back, divA, z + DIVIDER_Z, divB - divA, DIVIDER_T, 0, 1.0);
   if (/^money$/i.test(name)) buildMoneyScreen(parent, x, z);
   else if (/^goodpicks$/i.test(name) || boardsIn(roomKey(name)).length) buildBoardScreen(parent, x, z, roomKey(name));
   // every slot gets a desk, so a room with one robot still looks like a working office
-  const slots = Math.max(members.length, deskRows(d) * 3);
+  const slots = deskSlots(members.length, d);
   const spare = new THREE.Color(color).multiplyScalar(0.55); // empty desks' chairs, a shade darker
   const seats = [];
   for (let i = 0; i < slots; i++) {
-    const dx = x + 1.8 + (i % 3) * 3.2;
-    const dz = z + 1.6 + Math.floor(i / 3) * 2.7;
+    const at = deskSpot(x, z, i);
     const agent = members[i];
-    if (agent) seats.push({ agent, ...desk(parent, dx, dz, color) });
-    else ambientDesk(desk(parent, dx, dz, spare), color);
+    if (agent) {
+      const dsk = desk(parent, at.x, at.z, color);
+      seats.push({ agent, ...dsk, way: deskWay(dsk.seat, x, front) });
+    } else {
+      ambientDesk(desk(parent, at.x, at.z, spare), color);
+    }
   }
   plant(parent, x + 0.95, z + d - 0.75, 0.8); // front corners, clear of the walking lanes
   plant(parent, x + DW - 0.95, z + d - 0.75, 0.8);
@@ -1002,9 +1142,6 @@ function demoBet() {
   celebrate(won ? [b] : [], won ? [] : [b]);
 }
 
-// rows of desks that fit in a department room of depth d (matches roomDepth in rebuildOffice)
-const deskRows = (d) => Math.max(1, Math.floor((d - 3) / 2.7) + 1);
-
 // an empty desk's monitor shows a dim screensaver in the room's color
 function ambientDesk(dsk, color) {
   dsk.screenMat.emissive.set(color);
@@ -1015,11 +1152,29 @@ function ambientDesk(dsk, color) {
 // an empty department slot: room to grow
 function buildOpenDesks(parent, x, z, d) {
   zone(parent, x, z, DW, d, "#64748b", "Open desks", true);
-  for (let i = 0; i < deskRows(d) * 3; i++) ambientDesk(desk(parent, x + 1.8 + (i % 3) * 3.2, z + 1.6 + Math.floor(i / 3) * 2.7, "#475569"), "#64748b");
+  for (let i = 0; i < deskRows(d) * 3; i++) {
+    const at = deskSpot(x, z, i);
+    ambientDesk(desk(parent, at.x, at.z, "#475569"), "#64748b");
+  }
   plant(parent, x + DW - 0.95, z + d - 0.95, 0.8);
 }
 
-function buildShell(parent, W, D) {
+// A glass partition along x (alongX) or along z, at the fixed coordinate `at`, from a to b: a pane, a rail on top
+// and a post every few steps. `doors` are openings, each [middle, width] (floorplan.js says where they go).
+const GLASS_H = 1.15;
+function glassRun(parent, alongX, at, a, b, doors = [], hgt = GLASS_H) {
+  // a box `len` long starting at s along the run, `t` thick across it
+  const put = (mat, s, len, y0, h, t, shadow) => (alongX ? block(parent, mat, s, at - t / 2, len, t, y0, h, shadow) : block(parent, mat, at - t / 2, s, t, len, y0, h, shadow));
+  for (const [s, e] of paneSpans(a, b, doors)) {
+    put(M.glass, s, e - s, 0.06, hgt - 0.06, 0.04, false);
+    put(M.frame, s, e - s, hgt, 0.06, 0.09, true);
+    for (const p of stops(s, e - 0.07, 2.3)) put(M.frame, p, 0.07, 0, hgt, 0.09, true);
+  }
+}
+
+const WALL_H = 1.9;
+
+function buildShell(parent, W, D, doorX) {
   block(parent, M.floor, -0.3, -0.3, W + 0.6, D + 0.6, -0.25, 0.25, false);
   // floor grid
   const pts = [];
@@ -1028,11 +1183,32 @@ function buildShell(parent, W, D) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
   parent.add(new THREE.LineSegments(geo, M.grid));
-  // walls: back, left, right full height; front is a low curb so you can see in
-  block(parent, M.wall, -0.3, -0.3, W + 0.6, 0.3, 0, 1.9);
-  block(parent, M.wall, -0.3, -0.3, 0.3, D + 0.6, 0, 1.9);
-  block(parent, M.wall, W, -0.3, 0.3, D + 0.6, 0, 1.9);
-  block(parent, M.wall, -0.3, D, W + 0.6, 0.3, 0, 0.35);
+  // back wall: solid, with the city in its windows (buildSkyline) and lit panes on the outside
+  block(parent, M.wall, -0.3, -0.3, W + 0.6, 0.3, 0, WALL_H);
+  block(parent, M.frame, 0, 0, W, 0.07, 0.3, 0.07, false); // window sill
+  for (const x of stops(0, W - 0.08, 2.6)) block(parent, M.frame, x, 0, 0.08, 0.05, 0.37, 1.31, false); // mullions
+  for (const x of stops(0.5, W - 2.3, 2.6)) block(parent, M.pane, x, -0.33, 1.8, 0.04, 0.55, 1.05, false);
+  // side walls: a solid base, a beam on top, glass between them and a post every few steps
+  for (const wx of [-0.3, W]) {
+    block(parent, M.wall, wx, -0.3, 0.3, D + 0.6, 0, 0.55);
+    block(parent, M.wall, wx, -0.3, 0.3, D + 0.6, 1.66, WALL_H - 1.66);
+    block(parent, M.glass, wx + 0.12, 0, 0.06, D, 0.55, 1.11, false);
+    for (const z of [...stops(0, D, 2.6), D + 0.22]) block(parent, M.wall, wx, z - 0.08, 0.3, 0.16, 0.55, 1.11);
+  }
+  // front: a low glass wall you can see over, open at the door
+  const doorL = doorX - DOOR_W / 2, doorR = doorX + DOOR_W / 2;
+  for (const [a, b] of [[-0.3, doorL], [doorR, W + 0.3]]) {
+    block(parent, M.wall, a, D, b - a, 0.3, 0, 0.35);
+    block(parent, M.glass, a, D + 0.12, b - a, 0.06, 0.35, 0.65, false);
+    block(parent, M.frame, a, D + 0.09, b - a, 0.12, 1.0, 0.06);
+    for (const x of stops(a, b - 0.08, 2.6)) block(parent, M.frame, x, D + 0.09, 0.08, 0.12, 0.35, 0.65);
+  }
+  // the front door: a frame with a strip of light across the top, and a mat inside
+  for (const px of [doorL - 0.2, doorR]) block(parent, M.wall, px, D, 0.2, 0.3, 0, 2.3);
+  block(parent, M.wall, doorL - 0.2, D, DOOR_W + 0.4, 0.3, 2.3, 0.24);
+  block(parent, M.neon, doorL, D + 0.3, DOOR_W, 0.04, 2.37, 0.08, false);
+  block(parent, M.neon, doorL, D - 0.04, DOOR_W, 0.04, 2.37, 0.08, false);
+  block(parent, M.rug, doorX - 1.1, D - 1.45, 2.2, 1.2, 0, 0.03, false);
   // neon strips along the top of the walls and the floor line
   block(parent, M.neon, 0, 0, W, 0.06, 1.75, 0.07, false);
   block(parent, M.neon, 0, 0, W, 0.06, 0.25, 0.05, false);
@@ -1087,6 +1263,50 @@ function buildSkyline(parent, W) {
   parent.add(plane);
 }
 
+// Glass between the rooms, where floorplan.js puts it (clear of the robots' ways, a door wherever one crosses),
+// and a solid wall for the restrooms, with a door from the kitchen.
+function buildPartitions(parent, plan) {
+  for (const w of glassWalls(plan)) glassRun(parent, w.alongX, w.at, w.a, w.b, w.doors);
+  const { D, ex, sD, mD } = plan;
+  const rz = sD + mD;
+  block(parent, M.white, ex + EW / 2 - 0.05, rz, 0.1, 2.5, 0, 1.4);
+  if (D - ROOM_PAD - rz - 3.6 > 0.2) block(parent, M.white, ex + EW / 2 - 0.05, rz + 3.6, 0.1, D - ROOM_PAD - rz - 3.6, 0, 1.4);
+}
+
+// The grounds: a lawn that fades into the background, a path from the front door with lamps along it, hedges
+// under the front windows, and trees around the building (floorplan.js says where).
+function buildGrounds(parent, W, D, doorX) {
+  const R = Math.max(W, D) * 1.7;
+  const lawn = new THREE.Mesh(new THREE.CircleGeometry(R, 48), M.lawn);
+  lawn.rotation.x = -Math.PI / 2;
+  lawn.position.set(W / 2, -0.03, D / 2);
+  lawn.receiveShadow = true;
+  lawn.renderOrder = -1; // drawn before the glass, which is see-through too
+  parent.add(lawn);
+  // path, a landing at the door and a round end
+  const len = 10;
+  block(parent, M.path, doorX - 1.4, D + 0.3, 2.8, len, -0.03, 0.04, false);
+  block(parent, M.path, doorX - 2.6, D + 0.3, 5.2, 1.5, -0.03, 0.041, false);
+  parent.add(mesh(G.cyl, M.path, doorX, -0.01, D + 0.3 + len, 5.6, 0.042, 5.6, false));
+  for (let z = D + 2.6; z < D + len; z += 2.6) {
+    for (const sx of [-1, 1]) {
+      parent.add(mesh(G.post, M.frame, doorX + sx * 1.75, 0.3, z, 0.09, 0.6, 0.09));
+      parent.add(mesh(G.lamp, M.lamp, doorX + sx * 1.75, 0.66, z, 1.7, 1.7, 1.7, false));
+    }
+  }
+  // hedges under the front windows, either side of the door
+  for (const [a, b] of [[0.6, doorX - DOOR_W / 2 - 1.5], [doorX + DOOR_W / 2 + 1.5, W - 0.6]]) {
+    if (b - a > 1) block(parent, M.tree, a, D + 0.55, b - a, 0.7, -0.03, 0.62);
+  }
+  // trees: a trunk, a crown and a smaller crown on top, leaning a little
+  for (const { x, z, s, alt, dx, dz } of treeSpots(W, D, doorX)) {
+    const mat = alt ? M.tree : M.tree2;
+    parent.add(mesh(G.trunk, M.trunk, x, 0.8 * s, z, 0.5 * s, 1.7 * s, 0.5 * s));
+    parent.add(mesh(G.crown, mat, x, 2.5 * s, z, 2.7 * s, 2.6 * s, 2.7 * s));
+    parent.add(mesh(G.crown, mat, x + dx, 3.5 * s, z + dz, 1.9 * s, 1.8 * s, 1.9 * s));
+  }
+}
+
 function rebuildOffice() {
   office.traverse((o) => {
     if (o.isCSS2DObject) o.element.remove();
@@ -1105,6 +1325,7 @@ function rebuildOffice() {
   puffs = [];
   chairMats.clear(); // disposed with the office above
   tvScreen = null;
+  chiefScreen = null;
   moneyScreen = null;
   boardScreens = {};
   confetti = null;
@@ -1112,20 +1333,20 @@ function rebuildOffice() {
   ambientScreens = [];
   sign = null;
 
-  const groups = groupsOf(app.agents.filter((a) => !isSub(a)));
-  const cols = Math.max(2, Math.min(3, groups.length)); // at least two department slots wide
-  const rows = Math.max(1, Math.ceil(groups.length / cols));
-  const roomDepth = (n) => Math.max(7, Math.ceil(n / 3) * 2.7 + 1.6);
-  const rowDepths = Array.from({ length: rows }, (_, r) =>
-    Math.max(7, ...groups.slice(r * cols, r * cols + cols).map(([, m]) => roomDepth(m.length))));
-  const deptDepth = rowDepths.reduce((s, v) => s + v, 0);
-  const D = Math.max(deptDepth + SD, 22);
-  const W = WW + cols * DW + EW;
-  hallZ = deptDepth; // the walkway between the departments and the south rooms
+  // Chief and the bot that answers for it get Chief's office when the building has room for one (planOffice
+  // decides); then their department is laid out without them, and is left out when nobody else is in it
+  const staff = app.agents.filter((a) => !isSub(a));
+  const crew = chiefCrew(staff);
+  const others = staff.filter((a) => !crew.includes(a));
+  const sizes = (list) => groupsOf(list).map(([, members]) => members.length);
+  const plan = planOffice(sizes(staff), crew.length ? { seats: crew.length, sizes: sizes(others) } : null);
+  const groups = groupsOf(plan.chief ? others : staff);
+  const { cols, rows, rowDepths, deptDepth, D, W, breakD, ex, sD, mD, doorX } = plan;
+  hallZ = plan.hallZ; // the walkway between the departments and the south rooms
 
-  buildShell(office, W, D);
+  buildShell(office, W, D, doorX);
+  buildGrounds(office, W, D, doorX);
 
-  const breakD = Math.round(D * 0.62);
   buildBreakRoom(office, breakD);
   buildStudio(office, breakD, D - breakD);
 
@@ -1137,7 +1358,7 @@ function rebuildOffice() {
       const entry = groups[r * cols + c];
       if (entry) {
         const color = ROOM_COLORS[(r * cols + c) % ROOM_COLORS.length];
-        seats.push(...buildDepartment(office, WW + c * DW, z, rowDepths[r], entry[0], color, entry[1]));
+        seats.push(...buildDepartment(office, WW + c * DW, z, rowDepths[r], entry[0], color, entry[1], r === rows - 1));
       } else {
         buildOpenDesks(office, WW + c * DW, z, rowDepths[r]);
       }
@@ -1147,16 +1368,15 @@ function rebuildOffice() {
 
   // south strip
   buildOwnerOffice(office, WW, deptDepth, D - deptDepth);
-  buildReception(office, WW + 9, deptDepth, cols * DW - 9, D - deptDepth);
+  if (plan.chief) seats.push(...buildChiefOffice(office, plan, crew, D - deptDepth));
+  buildReception(office, plan.receptionX, deptDepth, ex - plan.receptionX, D - deptDepth);
 
   // east wing
-  const ex = WW + cols * DW;
-  const sD = Math.round(D * 0.28);
-  const mD = Math.round(D * 0.34);
   buildServerRoom(office, ex, 0, sD);
   buildMeetingRoom(office, ex, sD, mD);
   buildKitchen(office, ex, sD + mD, EW / 2, D - sD - mD);
   buildRestrooms(office, ex + EW / 2, sD + mD, EW / 2, D - sD - mD);
+  buildPartitions(office, plan);
 
   mergeStatic(office);
 
@@ -1258,7 +1478,9 @@ function makeBot(agent, seat, scale = BOT_SCALE) {
   const name = h("span", { class: "name" }, nameOf(agent));
   const msg = h("span", { class: "msg" });
   const dot = h("span", { class: "dot" });
-  const el = h("div", { class: isSub(agent) ? "bot-tag sub" : "bot-tag" }, dot, name, badge(agent.system), msg);
+  // how long ago it finished, shown while it is "Answered" (tickTimes keeps it counting)
+  const done = live(agent.updatedAt, { before: "\u2713 ", after: " ago", attrs: { class: "done" } });
+  const el = h("div", { class: isSub(agent) ? "bot-tag sub" : "bot-tag" }, dot, name, done, badge(agent.system), msg);
   const tag = tagObject(el, 0, TAG_Y, 0, 0.5, 1);
   g.add(tag);
 
@@ -1266,7 +1488,7 @@ function makeBot(agent, seat, scale = BOT_SCALE) {
   g.traverse((o) => { o.userData.agentId = agent.id; });
   office.add(g);
   return {
-    id: agent.id, g, head, alert, eyeMat, lampMat, arms, legs, el, tag, name, msg, dot, desk: seat, state: null,
+    id: agent.id, g, head, alert, eyeMat, lampMat, arms, legs, el, tag, name, msg, dot, done, desk: seat, state: null,
     path: [], target: null, sitting: true, phase: Math.random() * 6,
     moment: null, fidget: null, nextFidget: 2 + Math.random() * 8, nextPuff: 0,
     scale, standY: 0.31 * scale, grow: 1,
@@ -1300,28 +1522,28 @@ function breakTakers() {
     .map((a) => [score(a.id), a.id]).sort((p, q) => p[0] - q[0]).slice(0, BREAK_MAX).map(([, id]) => id));
 }
 
-// Each spot says how to reach it without walking through furniture: along its lane (the gap behind a row of
-// chairs, or in front of a couch) to its aisle, and up the aisle to the hallway. A desk's aisle is the gap to
-// its left (for the left column, the walkway between rooms); the break room's is the walkway on its right.
+// Each spot says how to reach it without walking through furniture or walls: along its lane (the gap behind a
+// row of chairs, or in front of a couch) to its aisle, and up the aisle to the hallway. floorplan.js has the
+// rules (deskWay, couchWay): a front-row desk's aisle is the gap to its left; behind the front row it is the
+// walkway on the room's left; the break room's is the walkway on its right.
 // A robot leaves a desk chair sideways first (exitX), so it doesn't walk through the chair back.
 function seatFor(bot, away, restIndex) {
   if (away) {
     const s = breakSeats[restIndex];
-    if (s) return { pos: s.pos, face: s.face, sit: true, aisleX: WW, laneZ: s.pos.z + 1.2 };
+    if (s) return { pos: s.pos, face: s.face, sit: true, ...couchWay(s.pos) };
     // more resting robots than seats: stand in rows near the TV
-    const i = restIndex - breakSeats.length;
-    const pos = new THREE.Vector3(1.2 + (i % 6) * 1.2, STAND_Y, 1.2 + Math.floor(i / 6) * 1.1);
-    return { pos, face: Math.PI, sit: false, aisleX: WW, laneZ: pos.z };
+    const at = standSpot(restIndex - breakSeats.length);
+    const pos = new THREE.Vector3(at.x, STAND_Y, at.z);
+    return { pos, face: Math.PI, sit: false, ...standWay(pos) };
   }
   const pos = bot.desk.seat;
-  return { pos, face: bot.desk.face, sit: true, aisleX: pos.x - 1.6, laneZ: pos.z + 0.7, exitX: pos.x - 0.7 };
+  return { pos, face: bot.desk.face, sit: true, ...bot.desk.way };
 }
 
 // the way in to a spot from the hallway, ending on the spot
 function approach(spot) {
-  const { pos, aisleX, laneZ, exitX } = spot;
-  const v = (x, z) => new THREE.Vector3(x, 0, z);
-  return [v(aisleX, hallZ), v(aisleX, laneZ), ...(exitX != null ? [v(exitX, laneZ), v(exitX, pos.z)] : [v(pos.x, laneZ)]), pos.clone()];
+  const corners = wayIn(spot.pos, spot, hallZ);
+  return [...corners.slice(0, -1).map(([x, z]) => new THREE.Vector3(x, 0, z)), spot.pos.clone()];
 }
 
 function placeBots() {
@@ -1482,6 +1704,11 @@ function setBotState(bot, agent, st) {
   bot.dot.style.setProperty("--c", STATES[st].hex);
   bot.el.classList.toggle("on", agent.id === app.selected);
   bot.el.classList.toggle("rest", RESTING.has(st)); // resting robots get a smaller label
+  bot.el.classList.toggle("finished", st === "answered");
+  if (bot.done.dataset.ts !== String(agent.updatedAt)) {
+    bot.done.dataset.ts = agent.updatedAt;
+    bot.done.textContent = `\u2713 ${ago(agent.updatedAt)} ago`;
+  }
   if (bot.state === st) return;
   const prev = bot.state;
   bot.state = st;
@@ -1733,6 +1960,13 @@ function applyTheme() {
   M.neon.color.setHex(t.neon);
   M.neon.emissive.setHex(t.neon);
   M.neon.emissiveIntensity = t.neonI;
+  sun.color.setHex(t.sunHex);
+  M.glass.color.setHex(t.glass);
+  M.glass.opacity = t.glassA;
+  for (const k of ["frame", "path", "trunk", "tree", "tree2", "rug", "wood"]) M[k].color.setHex(t[k]);
+  M.lawn.color.setHex(t.grass);
+  M.lamp.emissiveIntensity = t.lampI;
+  M.pane.emissiveIntensity = t.lampI * 0.35; // lit windows at night, plain glass by day
   const black = new THREE.Color(0x000000);
   const white = new THREE.Color(0xffffff);
   for (const { mat, base, fixed } of roomFloors) mat.color.copy(base).lerp(t.mix >= 0 ? black : white, Math.abs(t.mix) * (fixed ? 0.3 : 1));
@@ -1785,13 +2019,21 @@ labels.domElement.addEventListener("pointermove", (e) => {
   labels.domElement.style.cursor = hoverId || pickScreen() ? "pointer" : "grab";
 });
 labels.domElement.addEventListener("pointerleave", () => { hoverId = null; });
-// On the whole-office view only the robots that need you keep a name tag (point at any other to see its name);
-// zoomed in, every robot that isn't resting has one.
+// On the whole-office view the robots that need you keep a name tag, and so do the ones that just finished, with
+// how long ago (point at any other to see its name); zoomed in, every robot that isn't resting has one.
+// A phone's office is too small for the finished ones' tags as well; there they show once you zoom in.
+// "Just finished" is the Answered state, which the Worker keeps for ANSWERED_IDLE_MIN (30 minutes unless set).
 const ATTENTION = new Set(["needs_approval", "error"]);
+let farView = null; // the labels are marked "far" on the whole-office view, where the styles keep them small
 function updateTagVisibility() {
   const zoomed = !home || camera.position.distanceTo(controls.target) < home.dist * 0.5;
+  if (farView !== !zoomed) {
+    farView = !zoomed;
+    labels.domElement.classList.toggle("far", farView);
+  }
   for (const b of bots.values()) {
-    const show = ATTENTION.has(b.state) || b.id === app.selected || b.id === hoverId || (zoomed && !RESTING.has(b.state));
+    const finished = b.state === "answered" && !b.parentId && !isPhone; // a session's subagents come and go too fast to tag
+    const show = ATTENTION.has(b.state) || finished || b.id === app.selected || b.id === hoverId || (zoomed && !RESTING.has(b.state));
     if (b.tag.visible !== show) b.tag.visible = show;
   }
 }
@@ -1942,10 +2184,12 @@ renderer.setAnimationLoop(() => {
 
 // Robots side by side have tags in the same spot on screen. Each frame, a tag that would cover a tag
 // nearer the bottom of the screen moves up until it's clear, at any zoom, with a thin line back down to
-// its robot. The selected robot's tag never moves; resting robots' tags also stay off the room signs.
-// A room sign under a desk robot's tag slides sideways (up to ROOM_SLIDE px) to the nearest clear spot;
-// one that still covers a name tag fades behind it.
-const ROOM_SLIDE = 160;
+// its robot. The selected robot's tag never moves; the tags of robots that need you are placed next, so they
+// stay by their robots and the others (one that just finished, say) move for them; resting robots' tags
+// move first, and also stay off the room signs.
+// A room sign under a desk robot's tag slides sideways (up to ROOM_SLIDE px; less on a phone, where that far
+// is another room) to the nearest clear spot; one that still covers a name tag fades behind it.
+const ROOM_SLIDE = 160, ROOM_SLIDE_PHONE = 48;
 const overlaps = (a, b, gap = 2) => a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
 function spreadTags() {
   const rooms = [];
@@ -1962,8 +2206,8 @@ function spreadTags() {
     if (!r.width) continue;
     const shift = b.shift || 0;
     const rest = b.el.classList.contains("rest");
-    // 0: the selected robot's tag stays put; 1: robots at desks; 2: resting robots (move first)
-    const rank = b.el.classList.contains("on") ? 0 : rest ? 2 : 1;
+    // 0: the selected robot's tag stays put; 1: robots that need you; 2: other robots at desks; 3: resting robots
+    const rank = b.el.classList.contains("on") ? 0 : rest ? 3 : ATTENTION.has(b.state) ? 1 : 2;
     tags.push({ b, rank, avoidRooms: rest, left: r.left, right: r.right, bottom: r.bottom + shift, h: r.height, shift });
   }
   tags.sort((p, q) => (p.rank - q.rank) || (q.bottom - p.bottom)); // by rank, then from the bottom up
@@ -1999,8 +2243,8 @@ function spreadTags() {
     const clear = (dx) => !desks.some((p) => overlaps(p, at(dx), 2)) && !slid.some((s) => overlaps(s, at(dx), 6));
     let dx = 0;
     if (!clear(0)) {
-      dx = rm.dx && clear(rm.dx) ? rm.dx : 0; // keep last frame's spot while it works, so signs don't jitter
-      for (let step = 8; !dx && step <= ROOM_SLIDE; step += 8) dx = clear(-step) ? -step : clear(step) ? step : 0;
+      dx = rm.dx && Math.abs(rm.dx) <= (isPhone ? ROOM_SLIDE_PHONE : ROOM_SLIDE) && clear(rm.dx) ? rm.dx : 0; // keep last frame's spot while it works, so signs don't jitter
+      for (let step = 8; !dx && step <= (isPhone ? ROOM_SLIDE_PHONE : ROOM_SLIDE); step += 8) dx = clear(-step) ? -step : clear(step) ? step : 0;
     }
     if (dx !== rm.dx) {
       rm.el._dx = dx;
@@ -2075,6 +2319,7 @@ function renderCard() {
     ["Report", d.report],
     ["Schedule", d.schedule ? scheduleText(a, d) : null],
     ["On your PC", taskFor(a) ? taskText(taskFor(a)) : null],
+    ["Computer", botPcText(d.pc)],
     ["App", d.app],
     ["Daily limit", limitFact(a)],
     ["Folder", d.folder],
@@ -2216,7 +2461,36 @@ const itemView = (it) => h("li", {},
   linkOk(it.u) ? extLink(it.u, `${it.t}\u00a0\u2197`, "ask-t") : h("span", { class: "ask-t" }, it.t),
   it.s ? h("span", { class: "ask-s" }, it.s) : null,
   fileButtons(fileOf(it)),
-  itemButtons(it));
+  itemButtons(it),
+  betButton(it));
+
+// Log my bet, next to a Kalshi pick a desk lists (the paper desk's picks say their market, side and price: it.b).
+// It opens the Money tab's bet form with the market, side and name filled in. You enter what you paid, how many
+// contracts and the fee, then Log bet. Nothing is logged until then, and nothing here ever places a bet.
+function betButton(it) {
+  if (!it.b?.ticker || (pcTasks.off && !app.demo)) return null;
+  loadPanel(moneyView, () => "/api/money", demoMoney, 300_000, renderMoney); // which picks are in the ledger already
+  const logged = betLogged(it.b);
+  return h("span", { class: "ask-file" },
+    logged ? h("span", { class: "ask-done", title: "Your ledger has a bet on this market and side" }, "\u2713 Logged") : null,
+    h("button", { type: "button", class: "btn",
+      title: "You placed this bet yourself: log it in your P&L ledger. This never places a bet.",
+      onclick: () => startBet(it) }, logged ? "Log another" : "Log my bet"));
+}
+
+// Is a bet on this market and side in your ledger? The Money tab's open bets and latest results name their Kalshi market.
+function betLogged(b) {
+  const m = moneyView.data?.money;
+  return [...(m?.open || []), ...(m?.recent || [])].some((x) => x.ticker === b.ticker && String(x.side).toLowerCase() === b.side);
+}
+
+function startBet(it) {
+  betBox.fill(it.b, it.t);
+  showTab("tab-money", true);
+  if (app.selected) select(null); // the card lies over the panel: close it, or the form is behind it
+  betBox.scrollIntoView({ block: "start", behavior: reduceMotion ? "auto" : "smooth" });
+  betBox.querySelector('input[name="price"]')?.focus({ preventScroll: true });
+}
 
 // A list a bot keeps on its card whatever its status (the Applications desk's "To submit")
 function listView(a) {
@@ -4057,7 +4331,8 @@ function buildBetBox() {
   const ticker = input("ticker", { type: "text", required: "", spellcheck: "false", placeholder: "KXHIGHNY-26DEC18-B45.5, or paste the market's link" });
   const label = input("label", { type: "text", maxlength: "100", placeholder: "NYC high Dec 18: NO 45 to 46 (optional)" });
   const side = h("select", { name: "side" }, h("option", { value: "no" }, "NO"), h("option", { value: "yes" }, "YES"));
-  const price = input("price", { type: "number", min: "1", max: "99", step: "1", required: "", inputmode: "numeric", placeholder: "96" });
+  const PRICE_HINT = "96";
+  const price = input("price", { type: "number", min: "1", max: "99", step: "1", required: "", inputmode: "numeric", placeholder: PRICE_HINT });
   const contracts = input("contracts", { type: "number", min: "1", step: "1", required: "", inputmode: "numeric", placeholder: "20" });
   const fee = input("fee", { type: "number", min: "0", step: "0.01", inputmode: "decimal", placeholder: "0.00" });
   const note = input("note", { type: "text", maxlength: "100", placeholder: "Me 10 + Friend 10 (optional)" });
@@ -4096,6 +4371,7 @@ function buildBetBox() {
     status.textContent = data.ok ? `${data.note || "Logged."} The Money tab updates in a few seconds.` : data.error || "That didn't work.";
     if (data.ok) {
       for (const el of [ticker, label, price, contracts, fee, note]) el.value = "";
+      price.placeholder = PRICE_HINT;
       total.textContent = "";
       rid = "";
       setTimeout(() => { moneyView.at = 0; loadMoney(); }, 6000);
@@ -4108,10 +4384,24 @@ function buildBetBox() {
     total,
     h("div", { class: "actions" }, submit),
     status);
-  return h("details", { class: "bet-box" },
+  const box = h("details", { class: "bet-box" },
     h("summary", {}, "Log a Kalshi bet"),
     h("p", { class: "bet-help" }, "After you place a bet, log it here. It goes in your P&L ledger on your PC and settles by itself when Kalshi grades the market. This only records it; it never places a bet."),
     form);
+  // From "Log my bet" beside a pick: the market, side and name are the pick's. The price is left for you to enter
+  // (the desk's price is only shown as a hint), because what you paid is rarely what the desk read hours earlier;
+  // so are the contracts and the fee.
+  box.fill = (b, what) => {
+    ticker.value = b.ticker;
+    side.value = b.side === "yes" ? "yes" : "no";
+    label.value = String(what || "").slice(0, 100);
+    price.value = contracts.value = fee.value = "";
+    price.placeholder = b.price ? String(b.price) : PRICE_HINT;
+    update();
+    status.textContent = `Filled in from the pick${b.price ? `, which the desk read at ${b.price}\u00a2` : ""}. Enter the price you paid, how many contracts and the fee, then Log bet.`;
+    box.open = true;
+  };
+  return box;
 }
 
 function renderMoney() {
@@ -4221,6 +4511,17 @@ const missedWhy = (a) => {
   if (taskFor(a)?.state === "Running") return "It's running on your PC but hasn't reported since, so it may be stuck. Restart it on its card.";
   return "Your PC is on but it hasn't checked in since. If it doesn't catch up soon, it has stopped: restart it on its card.";
 };
+// the PC a bot last reported from, and whether its check-ins are going back and forth between two (the Worker's twoPcs)
+const twoPcs = (pc, now = Date.now()) => {
+  if (!pc || now - (Number(pc.flipAt) || 0) >= 2 * 3600_000) return false;
+  const flips = Number(pc.flips) || 0;
+  return flips >= 3 || (flips >= 2 && Number(pc.gap) <= 5 * 60_000);
+};
+const botPcText = (pc) => {
+  if (!pc?.h) return null;
+  if (!twoPcs(pc)) return pc.h;
+  return h("span", {}, h("b", { class: "warn" }, `${pc.h} and ${pc.prev?.h || "another PC"}`), ", in turn: two copies are running. Turn one off.");
+};
 // a bot that reports output, still running, with nothing produced for its "days" (the Worker's noOutput)
 const noOutput = (a, now = Date.now()) => {
   const o = a.detail?.output;
@@ -4232,6 +4533,8 @@ const noOutput = (a, now = Date.now()) => {
 };
 function scheduleText(a, d) {
   const missed = missedRun(a);
+  // your PC is off because you turned it off: its bots are paused, which isn't a missed run
+  if (missed && pcOffByYou()) return `${d.schedule}. Paused while your PC is off; it runs when you sign in again.`;
   if (missed) return h("span", {}, `${d.schedule}. `, h("b", { class: "warn" }, `Missed ${runTime(missed)}`), ", it runs when you next log on.");
   return d.nextRun ? `${d.schedule}. Next: ${runTime(d.nextRun)}` : d.schedule;
 }
@@ -4240,7 +4543,9 @@ function scheduleText(a, d) {
 // Is your PC there? (GET /api/pc) Its PowerShell helper says "ping" to the HQ every minute; three missed
 // and the PC counts as offline: asleep, off or without internet. Bots on it don't run until it's back.
 
-const pcState = { at: 0, on: false, online: true, seen: null, bots: null, last: null, health: null };
+// you: {at, why} when it's off because you turned it off yourself (its helper said so as Windows closed, with you
+// at the keyboard; offByYou in src/index.js). Then nothing here is an alert, and its bots are paused, not missing runs.
+const pcState = { at: 0, on: false, online: true, seen: null, bots: null, last: null, health: null, you: null };
 // The last time it was offline and why ({off, on, why}): the HQ asks the PC what Windows logged once it is back
 // (pcBackWatch in src/index.js) and sends it here for 12 hours.
 const PC_WAS_OFF_MS = 12 * 3600_000;
@@ -4263,12 +4568,15 @@ async function loadPc() {
     // what the daily PC health check found that you haven't said Got it to: {t, known, items: [{k, s}]}
     const found = (Array.isArray(p.health?.items) ? p.health.items : []).filter((i) => i && typeof i.k === "string" && typeof i.s === "string").map((i) => ({ k: i.k, s: i.s }));
     const health = found.length ? { t: Number(p.health.t) || 0, known: Number(p.health.known) || 0, items: found } : null;
-    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null, last, health });
+    const you = p.you && Number(p.you.at) > 0 ? { at: Number(p.you.at), why: p.you.why === "logoff" ? "logoff" : "off" } : null;
+    Object.assign(pcState, { on: !!p.on, online: p.online !== false, seen: Number(p.seen) || null, bots: Number(p.bots) || null, last, health, you });
   } catch {
     return; // the HQ itself is unreachable: the connection label already says so
   }
   renderPc();
+  renderChips(); // "N need you" counts the Inbox's lines, and what the PC says changes them (paused bots aren't missed runs)
   renderCheckup();
+  renderCard(); // an open card's Schedule line says "Paused" or "Missed" by it too
 }
 
 // never connected (PowerShell not set up) doesn't count as offline
@@ -4276,8 +4584,17 @@ const pcOffline = () => !app.demo && pcState.on && !pcState.online && !!pcState.
 
 // the PC's Python bots still checking in after the helper went quiet: the PC is on, only the helper is gone
 const helperOnly = () => !!pcState.bots && Date.now() - pcState.bots < 30 * 60_000 && pcState.bots > pcState.seen;
+// off because you turned it off yourself: {at, why}, else null
+const pcOffByYou = () => (pcOffline() && !helperOnly() ? pcState.you : null);
+const pcYouDid = (you) => (you.why === "logoff" ? "you signed out" : "you turned it off");
 
 function pcText() {
+  const you = pcOffByYou();
+  if (you) {
+    const n = app.agents.filter((a) => missedRun(a)).length;
+    return `Off since ${pcClock(you.at)}. ${n ? `${n} bot${n === 1 ? " is" : "s are"} paused and catch${n === 1 ? "es" : ""} up` : "Its bots are paused and run again"} when you sign in. `
+      + "Nothing is wrong: a crash, sleep or a lost connection would show here as an alert.";
+  }
   const since = new Date(pcState.seen);
   const today = since.toDateString() === new Date().toDateString();
   const when = since.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
@@ -4290,8 +4607,10 @@ function renderPc() {
   const off = pcOffline();
   b.hidden = !off;
   if (!off) return;
-  b.textContent = helperOnly() ? `PowerShell helper offline ${ago(pcState.seen)}` : `PC offline ${ago(pcState.seen)}`;
-  b.title = `${pcText()} Click for the Inbox.`;
+  const you = pcOffByYou();
+  b.classList.toggle("calm", !!you); // not an alert: you turned it off
+  b.textContent = you ? `PC off ${ago(you.at)}, by you` : helperOnly() ? `PowerShell helper offline ${ago(pcState.seen)}` : `PC offline ${ago(pcState.seen)}`;
+  b.title = `${you ? `Your PC is off: ${pcYouDid(you)}. ` : ""}${pcText()} Click for the Inbox.`;
 }
 $("pc-off").addEventListener("click", () => $("tab-checkup").click());
 setInterval(() => { if (pcOffline()) renderPc(); }, 60_000); // keeps "offline 2h" current
@@ -4299,7 +4618,10 @@ setInterval(() => { if (pcOffline()) renderPc(); }, 60_000); // keeps "offline 2
 // Everything the Inbox lists: [agent, state, title, detail, show what it's waiting on]
 function checkupItems(now = Date.now()) {
   const items = [];
-  if (pcOffline()) items.push([{ id: "pc" }, "error", helperOnly() ? "The PowerShell helper isn't connected" : "Your PC is offline", pcText()]);
+  // off because you turned it off: a line to read, which doesn't count as needing you
+  const you = pcOffByYou();
+  if (you) items.push([{ id: "pc" }, "idle", `Your PC is off: ${pcYouDid(you)}`, pcText()]);
+  else if (pcOffline()) items.push([{ id: "pc" }, "error", helperOnly() ? "The PowerShell helper isn't connected" : "Your PC is offline", pcText()]);
   // back now: when it was off and why, there to read for 12 hours (it doesn't count as needing you)
   const was = pcWasOff(now);
   if (was) items.push([{ id: "pc" }, "idle", `Your PC was off from ${pcClock(was.off, now)} to ${pcClock(was.on, now)}`, was.why]);
@@ -4310,7 +4632,7 @@ function checkupItems(now = Date.now()) {
   for (const a of app.agents) {
     const st = stateOf(a);
     const age = now - a.updatedAt;
-    const missed = missedRun(a, now);
+    const missed = you ? 0 : missedRun(a, now); // paused with the PC you turned off: counted on its line above
     if (missed) items.push([a, "needs_approval", `${a.name} missed its ${runTime(missed)} run`, missedWhy(a)]);
     const none = noOutput(a, now);
     if (none) items.push([a, "needs_approval", `${a.name} has made no ${none.what} in ${none.days} days`,
@@ -4340,7 +4662,7 @@ function renderCheckup() {
   const items = checkupItems(now);
   // redraw only when something changed, so an open list doesn't jump on every refresh
   const key = JSON.stringify([items.map(([a, st, title, sub, ask]) => [a.id, st, title, sub, ask ? a.detail?.ask ?? null : null]),
-    app.agents.length, [...checkupOpen], seenState, snoozeState, fileState, pcTasks.off, pcOffline() && pcState.seen,
+    app.agents.length, [...checkupOpen], seenState, snoozeState, fileState, pcTasks.off, pcOffline() && pcState.seen, pcState.you?.at ?? 0,
     itemState.busy, itemState.note, [...itemState.done], whyKey(), healthState.busy, healthState.note, (pcState.health?.items || []).map((i) => i.k)]);
   if (key === checkupKey && panel.childElementCount) return;
   checkupKey = key;
@@ -4627,6 +4949,7 @@ function render() {
   renderUsage();
   renderMoney();
   drawTv();
+  drawChiefScreen();
   updateServerLoad();
   if (moneyScreen) loadPanel(moneyView, () => "/api/money", demoMoney, 300_000, renderMoney); // the Money room's board
   renderActivity();
@@ -5083,6 +5406,7 @@ async function loadChief(force = false) {
   renderChief();
   renderChiefSlot();
   drawTv();
+  drawChiefScreen();
   renderCard(); // a "Why did it fail?" answer shows on the bot's card
   renderCheckup();
 }

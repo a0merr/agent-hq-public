@@ -2,7 +2,7 @@
 // Run:  node test/missed.mjs   (Node 22.13+)
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import worker, { _resetSchemaForTests, missedWatch, buildSummary, RUNNING_GRACE_MS } from "../src/index.js";
+import worker, { _resetSchemaForTests, missedWatch, buildSummary, summaryPush, RUNNING_GRACE_MS } from "../src/index.js";
 
 class Stmt {
   constructor(db, sql) { this.db = db; this.sql = sql; this.args = []; }
@@ -171,6 +171,57 @@ assert.equal(many.counts.missed, 4);
 assert.match(many.headline, /4 missed runs/);
 assert.deepEqual(many.names.missed, ["Applications", "GoodPicks scheduler", "Job deadlines", "Money"]);
 pcTasks = null;
+
+// Your PC is off because you turned it off (Dec 25 2026: its helper said "bye" as Windows closed, with you at the
+// keyboard). The same four bots are paused, not missing runs: the summary says so once, and nothing counts as missed.
+{
+  const then = next8 + 40 * MIN;
+  const off = next8 - 6 * HOUR;
+  presence = { pc: false, seen: off - 20_000, bye: { at: off, why: "off", idle: 5 } };
+  const s = await buildSummary(env, then);
+  assert.equal(s.sections.find((x) => x.heading === "Missed runs"), undefined);
+  const pl = s.sections.find((x) => x.heading === "Paused").lines;
+  assert.equal(pl.length, 1);
+  assert.match(pl[0], /^- \*\*4 bots paused\*\* since .+ (AM|PM): you turned your PC off\. Applications, GoodPicks scheduler, Job deadlines and Money catch up when you sign in again\.$/);
+  assert.deepEqual([s.counts.missed, s.counts.paused], [0, 4]);
+  assert.match(s.headline, /4 bots paused/);
+  assert.doesNotMatch(s.headline, /missed/);
+  assert.deepEqual([s.names.missed, s.names.paused], [[], ["Applications", "GoodPicks scheduler", "Job deadlines", "Money"]]);
+  assert.match(s.markdown, /## Paused\n- \*\*4 bots paused\*\*/);
+  const push = summaryPush(s);
+  assert.match(push.body, /Your PC is off, as you left it: 4 bots paused\./);
+  assert.doesNotMatch(`${push.title} ${push.body}`, /[Mm]issed/);
+  assert.equal(await missedWatch(env, then), "pc offline", "and the missed-run alert stays out of it, as for any PC that's off");
+  // signed out, with one bot due
+  presence = { pc: false, seen: off - 20_000, bye: { at: off, why: "logoff", idle: 0 } };
+  db.prepare("UPDATE agents SET updated_at = ? WHERE id IN ('applications', 'goodpicks-scheduler', 'job-deadlines')").run(then);
+  const one = await buildSummary(env, then);
+  assert.match(one.sections.find((x) => x.heading === "Paused").lines[0], /^- \*\*1 bot paused\*\* since .+: you signed out of your PC\. Money catches up when you sign in again\.$/);
+  // nothing due yet: the summary still says why nothing ran
+  const early = await buildSummary(env, next8 - 60 * MIN);
+  assert.match(early.sections.find((x) => x.heading === "Paused").lines[0], /^- \*\*Your PC is off\*\* since .+ (AM|PM): you signed out\. Its bots run again when you sign in\.$/);
+  assert.deepEqual([early.counts.paused, early.names.paused], [0, []]);
+  assert.doesNotMatch(early.headline, /paused/);
+  assert.match(summaryPush(early).body, /Your PC is off, as you left it\./);
+  // the same PC gone without a goodbye (a crash, sleep, no internet), or shut down with nobody there: missed runs, as before
+  for (const bye of [undefined, { at: off, why: "off", idle: 7200 }]) {
+    presence = { pc: false, seen: off - 20_000, ...(bye ? { bye } : {}) };
+    const m2 = await buildSummary(env, then);
+    assert.equal(m2.sections.find((x) => x.heading === "Paused"), undefined);
+    assert.match(m2.sections.find((x) => x.heading === "Missed runs").lines[0], /\*\*Money\*\* missed its/);
+    assert.deepEqual([m2.counts.missed, "paused" in m2.counts, "paused" in m2.names], [1, false, false]);
+  }
+  // the phone's approval page (it asks now, so with a run that came due two hours ago): nothing to restart while paused
+  const due = Date.now() - 2 * HOUR;
+  db.prepare("UPDATE agents SET updated_at = ?, detail = json_set(detail, '$.nextRun', ?) WHERE id = 'money'").run(due - HOUR, due);
+  presence = { pc: false, seen: due - HOUR, bye: { at: due - HOUR + 20_000, why: "off", idle: 5 } };
+  let w = await (await call("/api/waiting", { headers: viewer })).json();
+  assert.deepEqual([w.missed, w.paused], [[], 1]);
+  presence = { pc: false, seen: due - HOUR };
+  w = await (await call("/api/waiting", { headers: viewer })).json();
+  assert.deepEqual([w.missed.map((x) => x.name), "paused" in w], [["Money"], false]);
+  presence = { pc: true, seen: Date.now() };
+}
 
 // no PowerShell relay: no way to know the PC is on, so no alert
 assert.equal(await missedWatch({ ...env, SHELL: "off" }, next4 + 120 * MIN), "off");

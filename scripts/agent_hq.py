@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
 import urllib.parse
 import urllib.request
@@ -83,11 +84,19 @@ def log_lines(name: str, lines: list, *, timeout: float = 5) -> bool:
     return _post("/api/checkin?type=log", {"name": name, "lines": list(lines)[:50]}, timeout)
 
 
-def post_report(name: str, title: str, body: str, *, timeout: float = 15) -> bool:
-    """Upload a run's full report (Markdown) so it opens from the bot's Report button. The office keeps the last 10."""
+def post_report(name: str, title: str, body: str, *, timeout: float = 15, summary: str = "", discord: bool = True) -> bool:
+    """Upload a run's full report (Markdown) so it opens from the bot's Report button. The office keeps the last 10.
+    In Discord the report goes to the bot's room. summary: a few lines posted there in place of the whole report
+    (up to 1,200 characters). discord=False keeps this one out of the channel: for a report that only refreshes the
+    last one. The HQ shows the whole report either way."""
     if "PYTEST_CURRENT_TEST" in os.environ or not str(body).strip():
         return False
-    return _post("/api/checkin?type=report", {"name": name, "title": str(title)[:140], "body": str(body)[:200_000]}, timeout)
+    data = {"name": name, "title": str(title)[:140], "body": str(body)[:200_000]}
+    if str(summary).strip():
+        data["summary"] = str(summary).strip()[:1200]
+    if not discord:
+        data["discord"] = False
+    return _post("/api/checkin?type=report", data, timeout)
 
 
 def post_side(name: str, side: dict | None, *, timeout: float = 15) -> bool:
@@ -100,6 +109,14 @@ def post_board(key: str, data: dict, *, timeout: float = 15) -> bool:
     """A project's board: the screen on its room's wall (headline, up to 4 tiles, progress, ticker lines).
     data: {title, room, desk, headline, tiles: [{label, value, tone}], progress: {label, done, of}, lines: [{t, tone}]}"""
     return _post("/api/checkin?type=board", {"key": key, "data": data}, timeout)
+
+
+def _host() -> str:
+    """This computer's name. Agent HQ shows it on the bot's card and flags a bot that reports from two PCs in turn."""
+    try:
+        return platform.node()[:40]
+    except Exception:
+        return ""
 
 
 def checkin(name: str, status: str, *, group: str = "General", system: str = "Python",
@@ -129,6 +146,8 @@ def checkin(name: str, status: str, *, group: str = "General", system: str = "Py
     if status not in STATUSES:
         return False
     body = {"name": name, "group": group, "system": system, "status": status, "message": str(message)[:140]}
+    if _host():
+        body["host"] = _host()
     if detail:
         body["detail"] = str(detail)[:500]
     if not log:

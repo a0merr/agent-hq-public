@@ -107,6 +107,18 @@ assert "Windows Update restarted it." not in text, "a month-old one isn't news"
 _a, _b = _dt.fromtimestamp((_now - 2 * 3600_000) / 1000), _dt.fromtimestamp((_now - 3600_000) / 1000)
 assert f"- {_a:%a %b %d, %I:%M %p} to " in text and (f" to {_b:%I:%M %p}: " in text or f" to {_b:%a %b %d, %I:%M %p}: " in text), text
 assert chief.format_outages({"outages": "nope"}) == "" and chief.format_outages({}) == ""
+assert "PLANNED" not in text, "an outage the HQ didn't mark as yours isn't called planned"
+# one the HQ marked as turned off at the keyboard (Dec 25 2026): Chief is told it was planned, so a brief doesn't raise it
+st["outages"] = [{"off": _now - 9 * 3600_000, "on": _now - 3600_000, "why": "It was shut down from the Start menu, signed in as sam.", "you": "off"},
+                 {"off": _now - 40 * 3600_000, "on": _now - 39 * 3600_000, "why": "It went to sleep.", "you": "maybe"},
+                 {"off": _now - 60 * 3600_000, "on": _now - 59 * 3600_000, "why": "No reason recorded.", "you": "logoff"}]
+rows = chief.format_outages(st).split("\n- ")[1:]
+assert rows[0].endswith("signed in as sam. PLANNED: turned off by the owner at the keyboard. Not a failure and nothing for Needs you; "
+                        "the runs due in that time were paused, not missed."), rows[0]
+assert "PLANNED" not in rows[1], "only the HQ's own two marks count"
+assert "PLANNED: signed out by the owner at the keyboard." in rows[2], rows[2]
+brief_md = (Path(chief.__file__).resolve().parent.parent / "chief" / ".claude" / "commands" / "brief.md").read_text(encoding="utf-8")
+assert "A PLANNED time offline never goes under Needs you" in brief_md and "marks **PLANNED**" in brief_md
 st.pop("outages")
 # the PC health check's findings, as the HQ wrote them (without device or disk names): Chief can say what's wrong with the PC
 assert "PC health" not in chief.format_status(st), "never checked, no heading"

@@ -10,6 +10,9 @@ Write the owner's brief.
      (or `run` if it isn't running). If the log shows a code error (a traceback), hand the fix to its project's agent with
      `chief.py delegate <project> "<what broke, the error line, what done looks like>"`: at most one handoff per brief.
    - A bot that refused to start because a copy runs outside Task Scheduler: don't touch it, tell the owner.
+   - A time the PC was offline that the snapshot marks **PLANNED** was the owner turning it off: the runs due then
+     were paused, not missed. A bot that has run again since sign-in needs nothing; restart one only if it still
+     hasn't.
    - Never approve, decline, apply, send, post, bet, commit or ship.
 3. Write the brief. Before 3 PM it's the **morning brief** (focus: what needs them today); after, the **evening brief**
    (focus: what got done, what's left for tomorrow). Keep it under 25 lines:
@@ -28,6 +31,10 @@ Write the owner's brief.
    These stay under Needs you however old: anything with a date in the next 7 days, a bot in Error or with NO
    OUTPUT, a `NEEDS YOU:` line, and text that asked you to do something. Something that happened again (the PC
    was off again, a bot failed again) is new each time.
+   A PLANNED time offline never goes under Needs you, isn't an unplanned shut down, and is no reason to bring up
+   drivers or power settings. At most one line under **Agents** (Office): when it was off, and any run that
+   hasn't caught up yet. One that isn't marked PLANNED (a crash, sleep, a lost connection, a restart nobody was
+   at the keyboard for) still goes under Needs you with its reason.
    `notes.md` may say a thing is dropped, or snoozed until a date: leave a dropped thing out of the brief, and a
    snoozed one out until that date, when it goes under Needs you again and its days count from that date.
    **Agents** - one line per room: green/red, the one thing worth knowing.
