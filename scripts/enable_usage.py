@@ -54,7 +54,7 @@ def main():
     url = setting("HQ_URL").rstrip("/")
     if not remove:
         if not url:
-            print("HQ_URL isn't set. Set it the same way as for the hooks (see the README), then run this again.")
+            print("HQ_URL isn't set. Set it the same way as for the hooks (see docs/MANUAL.md), then run this again.")
             return 1
         if not setting("HQ_TOKEN"):
             print("HQ_TOKEN isn't set for your Windows user, so Claude Code would have nothing to send. Set it, then run this again.")

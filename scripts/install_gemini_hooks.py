@@ -46,7 +46,7 @@ def main():
         try:
             data = json.loads(target.read_text(encoding="utf-8-sig") or "{}")
         except json.JSONDecodeError as e:
-            print(f"{target} isn't plain JSON ({e}); it may have comments. Add the hooks by hand from the README. Nothing was changed.")
+            print(f"{target} isn't plain JSON ({e}); it may have comments. Add the hooks by hand from docs/MANUAL.md. Nothing was changed.")
             return 1
         shutil.copy2(target, target.with_name("settings.json.bak-agent-hq"))
     hooks = data.setdefault("hooks", {})
