@@ -68,6 +68,8 @@ $botsFor = @{
 }
 $everyBot = @($botsFor.Values | ForEach-Object { $_ } | Sort-Object -Unique)
 
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Fail "Python was not found, so its tests cannot run. Nothing was deployed or committed." }
+
 # ---- another project: test, restart its bot, pick what to commit ----
 if ($Project) {
     $p = $projects[$Project.ToLower()]
